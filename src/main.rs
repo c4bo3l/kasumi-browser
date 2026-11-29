@@ -2750,13 +2750,67 @@ fn main() {
     settings.windowless_rendering_enabled = 0; // native child window, never OSR
     settings.no_sandbox = 1;
 
-    let cache_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/cef_cache"));
+    // Resolve a writable, absolute cache directory at runtime. The compile-time
+    // `target/cef_cache` path only exists in a development checkout, so fall
+    // back to a per-user cache directory for installed builds (which is
+    // essential on Windows, where a Unix-style build path is not absolute).
+    let dev_cache = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/cef_cache"));
+    let cache_dir = if dev_cache
+        .parent()
+        .map(|parent| parent.exists())
+        .unwrap_or(false)
+    {
+        dev_cache
+    } else {
+        let base = if cfg!(target_os = "windows") {
+            std::env::var("LOCALAPPDATA")
+                .or_else(|_| std::env::var("APPDATA"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(PathBuf::from))
+                        .unwrap_or_else(|| PathBuf::from("."))
+                })
+        } else if cfg!(target_os = "macos") {
+            std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join("Library").join("Caches"))
+                .unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            std::env::var("XDG_CACHE_HOME")
+                .or_else(|_| std::env::var("HOME").map(|h| format!("{}/.cache", h)))
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("."))
+        };
+        base.join("KasumiBrowser").join("cache")
+    };
     if let Err(e) = std::fs::create_dir_all(&cache_dir) {
         tracing::warn!("Could not create CEF cache dir: {}", e);
     }
     if let Some(s) = cache_dir.to_str() {
         settings.root_cache_path = CefString::from(s);
         settings.cache_path = CefString::from(s);
+    }
+
+    // On Windows, point CEF at the installed resources/locale files (which
+    // live next to the executable) so an installed build does not depend on the
+    // process working directory.
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                if let Some(dir_str) = exe_dir.to_str() {
+                    settings.resources_dir_path = CefString::from(dir_str);
+                    let locales_dir = exe_dir.join("locales");
+                    if let Some(loc_str) = locales_dir.to_str() {
+                        settings.locales_dir_path = CefString::from(loc_str);
+                    }
+                }
+            }
+            if let Some(exe_str) = exe.to_str() {
+                settings.browser_subprocess_path = CefString::from(exe_str);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

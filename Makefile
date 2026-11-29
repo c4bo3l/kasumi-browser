@@ -1,4 +1,4 @@
-.PHONY: dev dev-release watch check test fmt lint build release build-windows bundle clean help
+.PHONY: dev dev-release watch check test fmt lint build release build-windows build-windows-installer bundle clean help
 
 # Windows cross-compilation needs LLVM's clang-cl/lld-link/llvm-lib and a CEF
 # distribution for Windows, not the macOS one configured in .cargo/config.toml.
@@ -42,6 +42,26 @@ build-windows:
 bundle:
 	cargo run --release --bin bundle
 
+build-windows-installer: build-windows
+	rm -rf target/windows-staging
+	mkdir -p target/windows-staging
+	cp target/x86_64-pc-windows-msvc/release/kasumi-browser.exe target/windows-staging/
+	cp target/x86_64-pc-windows-msvc/release/libcef.dll target/windows-staging/
+	cp target/x86_64-pc-windows-msvc/release/chrome_elf.dll target/windows-staging/
+	cp target/x86_64-pc-windows-msvc/release/*.pak target/windows-staging/
+	cp target/x86_64-pc-windows-msvc/release/icudtl.dat target/windows-staging/
+	cp target/x86_64-pc-windows-msvc/release/v8_context_snapshot.bin target/windows-staging/
+	cp target/x86_64-pc-windows-msvc/release/d3dcompiler_47.dll target/windows-staging/
+	cp target/x86_64-pc-windows-msvc/release/vulkan-1.dll target/windows-staging/
+	cp target/x86_64-pc-windows-msvc/release/vk_swiftshader.dll target/windows-staging/
+	cp target/x86_64-pc-windows-msvc/release/vk_swiftshader_icd.json target/windows-staging/
+	cp target/x86_64-pc-windows-msvc/release/dxcompiler.dll target/windows-staging/
+	cp -r target/x86_64-pc-windows-msvc/release/locales target/windows-staging/
+	mkdir -p target/windows-staging/assets/icons/windows
+	cp assets/icons/windows/kasumi-browser.ico target/windows-staging/assets/icons/windows/ 2>/dev/null || true
+	mkdir -p target
+	/opt/local/bin/makensis -DSTAGING_DIR="$(CURDIR)/target/windows-staging" installer/kasumi-browser.nsi
+
 clean:
 	cargo clean
 	rm -rf target/cef_cache
@@ -58,5 +78,6 @@ help:
 	@echo "  make build        Run checks and tests"
 	@echo "  make release      Optimized release build"
 	@echo "  make build-windows  Cross-compile a Windows app with cargo-xwin"
+	@echo "  make build-windows-installer  Build a Windows NSIS installer (requires makensis)"
 	@echo "  make bundle       Build the macOS .app bundle"
 	@echo "  make clean        Remove build artifacts and CEF cache"

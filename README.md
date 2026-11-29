@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.18.0**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.18.1**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -149,6 +149,16 @@ make build-windows
 ```
 
 This writes `target/x86_64-pc-windows-msvc/release/kasumi-browser.exe`.
+
+### Windows installer (NSIS)
+
+A ready-to-run Windows installer can be produced on macOS or Linux with [NSIS](https://nsis.sourceforge.io/) (`makensis`):
+
+```bash
+make build-windows-installer
+```
+
+This stages the cross-built release (executable plus CEF runtime, locales, and icons) into `target/windows-staging/`, then compiles `installer/kasumi-browser.nsi` into `target/kasumi-browser-<version>-setup.exe`. The installer creates Start Menu/Desktop shortcuts, registers an Add/Remove Programs entry, and includes an uninstaller. Install `makensis` (e.g. `sudo port install nsis` on macOS) before running.
 
 App artwork lives in `assets/icons/source/`; platform-ready outputs are in `assets/icons/mac/`, `assets/icons/windows/`, and `assets/icons/linux/`.
 

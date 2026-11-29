@@ -4,11 +4,12 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
-## v0.18.0 — Unreleased
+## v0.18.1 — Unreleased
 
 ### Added
 
 - `F5` (Windows/Linux) and `Cmd/Ctrl+R` reload the active tab. `Ctrl/Shift+F5` and `Cmd/Ctrl+Shift+R` perform a hard reload that bypasses the cache. Shortcuts are captured consistently from the native macOS event monitor, the winit window, and CEF's pre-key event path, including the UTF-16 character fallback used by native child views. macOS leaves `F5` to the system brightness keys.
+- Windows NSIS installer (`make build-windows-installer`) stages the cross-built release and produces `target/kasumi-browser-<version>-setup.exe` with shortcuts, Add/Remove Programs entry, and uninstaller.
 
 ### Changed
 
