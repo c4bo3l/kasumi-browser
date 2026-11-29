@@ -2524,10 +2524,11 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             }
         }
 
-        // On macOS the external CEF pump runs from a main-thread CFRunLoop timer
-        // (see CefPumpTimer) because even `about_to_wait` is inside winit's
-        // single-entry event handler. Other platforms have no such guard issue.
-        #[cfg(not(target_os = "macos"))]
+        // macOS pumps from a CFRunLoop timer and Windows uses CEF's own
+        // multi-threaded message loop, so only Linux needs the external pump
+        // here. Pumping on Windows can re-enter Win32 dispatch inside winit's
+        // event handler and stall before `tm.tick()` spawns the browser.
+        #[cfg(target_os = "linux")]
         cef::do_message_loop_work();
 
         if let Some(tm) = self.tab_manager.as_mut() {
@@ -2781,8 +2782,19 @@ fn main() {
 
     // ── 5. Initialize CEF ────────────────────────────────────────────────────
     let mut settings = cef::Settings::default();
-    settings.external_message_pump = 1;
-    settings.multi_threaded_message_loop = 0;
+    // Windows uses CEF's own UI message loop. Calling `do_message_loop_work()`
+    // from winit's `about_to_wait` there re-enters Win32 dispatch and can stall
+    // before TabManager::tick(), leaving the child view black.
+    #[cfg(target_os = "windows")]
+    {
+        settings.external_message_pump = 0;
+        settings.multi_threaded_message_loop = 1;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        settings.external_message_pump = 1;
+        settings.multi_threaded_message_loop = 0;
+    }
     settings.windowless_rendering_enabled = 0; // native child window, never OSR
     settings.no_sandbox = 1;
 
