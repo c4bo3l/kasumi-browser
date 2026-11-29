@@ -1914,11 +1914,9 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         if self.window.is_some() {
             return; // already created
         }
+        tracing::info!("winit resumed — creating main window");
 
-        let db_path = PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/target/kasumi_browser.db"
-        ));
+        let db_path = runtime_data_dir().join("kasumi_browser.db");
         let preferences = StorageManager::load_preferences(&db_path);
 
         let attrs = Window::default_attributes()
@@ -1933,6 +1931,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                 return;
             }
         };
+        tracing::info!("Main window created");
 
         let Some(chrome) = ChromeRenderer::new(
             Arc::clone(&window),
@@ -2659,6 +2658,43 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
 }
 
 // ---------------------------------------------------------------------------
+// Runtime paths
+// ---------------------------------------------------------------------------
+
+/// Return a writable application data directory resolved at runtime.
+///
+/// A development checkout uses `target/` so all generated files stay together.
+/// An installed build must not use the compile-time `CARGO_MANIFEST_DIR`, which
+/// does not exist on the end user's machine (and is a Unix path on Windows).
+fn runtime_data_dir() -> PathBuf {
+    let dev_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target"));
+    if dev_dir.exists() {
+        return dev_dir;
+    }
+
+    let base = if cfg!(target_os = "windows") {
+        std::env::var("LOCALAPPDATA")
+            .or_else(|_| std::env::var("APPDATA"))
+            .map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var("HOME")
+            .map(|home| PathBuf::from(home).join("Library").join("Application Support"))
+    } else {
+        std::env::var("XDG_DATA_HOME")
+            .or_else(|_| std::env::var("HOME").map(|home| format!("{home}/.local/share")))
+            .map(PathBuf::from)
+    };
+
+    base.map(|path| path.join("KasumiBrowser"))
+        .unwrap_or_else(|_| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("."))
+        })
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -2754,36 +2790,7 @@ fn main() {
     // `target/cef_cache` path only exists in a development checkout, so fall
     // back to a per-user cache directory for installed builds (which is
     // essential on Windows, where a Unix-style build path is not absolute).
-    let dev_cache = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/cef_cache"));
-    let cache_dir = if dev_cache
-        .parent()
-        .map(|parent| parent.exists())
-        .unwrap_or(false)
-    {
-        dev_cache
-    } else {
-        let base = if cfg!(target_os = "windows") {
-            std::env::var("LOCALAPPDATA")
-                .or_else(|_| std::env::var("APPDATA"))
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.parent().map(PathBuf::from))
-                        .unwrap_or_else(|| PathBuf::from("."))
-                })
-        } else if cfg!(target_os = "macos") {
-            std::env::var("HOME")
-                .map(|h| PathBuf::from(h).join("Library").join("Caches"))
-                .unwrap_or_else(|_| PathBuf::from("."))
-        } else {
-            std::env::var("XDG_CACHE_HOME")
-                .or_else(|_| std::env::var("HOME").map(|h| format!("{}/.cache", h)))
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from("."))
-        };
-        base.join("KasumiBrowser").join("cache")
-    };
+    let cache_dir = runtime_data_dir().join("cache");
     if let Err(e) = std::fs::create_dir_all(&cache_dir) {
         tracing::warn!("Could not create CEF cache dir: {}", e);
     }
@@ -2854,6 +2861,7 @@ fn main() {
     let cef_pump_timer = CefPumpTimer::start();
 
     // ── 6. Initialize wgpu (blocking — before winit event loop) ─────────────
+    tracing::info!("Initializing wgpu adapter...");
     let wgpu_instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::all(),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
