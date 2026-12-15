@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.18.0**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.18.1**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -131,14 +131,24 @@ Requires stable Rust. `cef-rs` fetches matching CEF binaries automatically unles
 
 ```bash
 ./scripts/dev.sh              # build + run (make dev is equivalent)
-./scripts/dev.sh --clean      # clear CEF cache first
+./scripts/dev.sh --clean      # clear runtime and CEF caches first
 ./scripts/dev.sh --release    # optimized run
 ./scripts/dev.sh --watch      # restart on source changes
 cargo run --bin kasumi-browser
 cargo build --release
+make clean                    # removes build output, target/cache, and target/cef_cache
 ```
 
-On Windows use `scripts\dev.bat`.
+On Windows use `scripts\dev.bat` (`dev.bat --clean` also removes both `target\cache` and `target\cef_cache`).
+
+### Runtime data and cache paths
+
+- **Development builds** whose executable is inside the repository's `target/` directory store SQLite data in `target/kasumi_browser.db` and the CEF cache in `target/cache`.
+- **Installed/copied builds**, even when run on a machine that still has the repository checkout, use a per-user data directory:
+  - Windows: `%LOCALAPPDATA%\KasumiBrowser` (falling back to `%APPDATA%\KasumiBrowser`)
+  - macOS: `~/Library/Application Support/KasumiBrowser`
+  - Linux: `$XDG_DATA_HOME/KasumiBrowser` or `~/.local/share/KasumiBrowser`
+- The CEF cache lives in `<data dir>/cache`. If the platform environment variables are missing, the app falls back to `KasumiBrowser` inside the system temporary directory.
 
 ### Windows cross-build from macOS
 
@@ -148,7 +158,22 @@ Requires `cargo-xwin` and LLVM tools (`clang-cl`, `lld-link`, `llvm-lib`) on `PA
 make build-windows
 ```
 
-This writes `target/x86_64-pc-windows-msvc/release/kasumi-browser.exe`.
+This writes `target/x86_64-pc-windows-msvc/release/kasumi-browser.exe` with the MSVC static C runtime (`+crt-static`), so the installer does not need a separately installed VCRUNTIME. Windows CEF continues to run with `no_sandbox = 1` because the sandbox bootstrap/library is not staged in this distribution.
+
+### Windows installer (NSIS)
+
+A ready-to-run Windows installer can be produced on macOS, Linux, or Windows with [NSIS](https://nsis.sourceforge.io/) (`makensis`). Install it with `sudo port install nsis` or `brew install makensis` on macOS, `sudo apt-get install nsis` on Debian/Ubuntu, or `choco install nsis` on Windows. The Makefile defaults to `MAKENSIS ?= makensis`; override it if needed (`make windows-installer MAKENSIS=/path/to/makensis`).
+
+```bash
+make build-windows-installer   # build, stage, and compile in one step
+# or split the steps to sign the executable before packaging:
+make windows-staging           # cross-build and populate target/windows-staging/
+make windows-installer         # compile from the existing staging directory
+```
+
+`windows-staging` copies the release executable, CEF runtime DLLs/data, locales, and icon into `target/windows-staging/`. `windows-installer` passes the version from `Cargo.toml` (`-DAPPVERSION=...`) to `installer/kasumi-browser.nsi` and writes `target/kasumi-browser-<version>-setup.exe`.
+
+The NSIS installer is Unicode, uses the 64-bit registry view, creates all-users Start Menu and Desktop shortcuts, registers a 64-bit Add/Remove Programs entry with quoted `InstallLocation`, `UninstallString`, and `QuietUninstallString` values, and includes an uninstaller. Both install and uninstall refuse to proceed while `kasumi-browser.exe` is running. The uninstaller verifies that program files were removed before deleting shortcuts or registry entries, and asks whether to also remove the current user's data directory (`%LOCALAPPDATA%\KasumiBrowser`). If uninstalling as another administrator, the user-data prompt refers to that administrator profile; end users should run the uninstaller from their own account.
 
 App artwork lives in `assets/icons/source/`; platform-ready outputs are in `assets/icons/mac/`, `assets/icons/windows/`, and `assets/icons/linux/`.
 
@@ -207,12 +232,18 @@ xcrun stapler staple "$APP"
 spctl --assess --type execute --verbose=4 "$APP"
 ```
 
-**Windows:** sign every shipped `.exe` with the same Authenticode certificate:
+**Windows:** sign the staged application executable first, then build the installer so it packages the signed binary, then sign the installer itself with the same Authenticode certificate:
 
 ```powershell
+$version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+make windows-staging
 signtool sign /f $PFX /p $env:PFX_PASSWORD /fd SHA256 `
-  /tr http://timestamp.digicert.com /td SHA256 target\release\kasumi-browser.exe
-signtool verify /pa /v target\release\kasumi-browser.exe
+  /tr http://timestamp.digicert.com /td SHA256 target\windows-staging\kasumi-browser.exe
+signtool verify /pa /v target\windows-staging\kasumi-browser.exe
+make windows-installer
+signtool sign /f $PFX /p $env:PFX_PASSWORD /fd SHA256 `
+  /tr http://timestamp.digicert.com /td SHA256 "target\kasumi-browser-$version-setup.exe"
+signtool verify /pa /v "target\kasumi-browser-$version-setup.exe"
 ```
 
 **Linux:** publish checksums and GPG signatures rather than a single platform signing format.
@@ -228,9 +259,11 @@ cargo test --bins
 cargo build --release
 ```
 
-CI runs the same checks on macOS 15 Intel, Windows, and Linux.
+CI runs the same checks on macOS 15 Intel, Windows, and Linux, plus a Windows installer job that builds with the static CRT, stages the release, compiles the NSIS installer with `makensis`, asserts the setup executable exists, and verifies the executable has no `VCRUNTIME` dependency. A version-consistency step fails CI if `Cargo.toml`, `AGENTS.md`, `README.md`, `RELEASE_NOTES.md`, or the NSIS default version drift.
 
 ## Known issues
+
+On Windows, the floating command palette (`Cmd/Ctrl+K` or `Cmd/Ctrl+L`) currently does not open; the native transparent-overlay activation path still needs work.
 
 Windows and Linux native child-view, tooltip, download, bookmark, history-manager, media-permission, website-notification, find-in-page, printing, and browser-import flows still need hands-on verification. Linux printing also needs a desktop check with real CUPS destinations; it is implemented with a CEF `PrintHandler`, Kasumi's native print panel, and `lp`/`lpstat` spooling. Browser import needs confirmation against real Chrome, Edge, Firefox, and Safari profiles; Safari history is intentionally unsupported.
 

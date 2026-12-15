@@ -10,14 +10,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::browser::client::{is_internal_view_url, new_tab_disposition};
+use crate::events::{BrowserEvent, BrowserEventSender};
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use adblock::Engine;
 use cef::*;
-use crossbeam_channel::Sender;
-
-use crate::browser::client::{is_internal_view_url, new_tab_disposition};
-use crate::events::BrowserEvent;
 
 /// Built-in fallback starter rules covering prominent ad networks and telemetry
 const STARTER_RULES: &[&str] = &[
@@ -110,7 +108,7 @@ fn map_resource_type(rt: ResourceType) -> &'static str {
 wrap_resource_request_handler! {
     pub struct TabResourceRequestHandler {
         tab_id: u64,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
         engine: Arc<Engine>,
         enabled: Arc<AtomicBool>,
     }
@@ -170,7 +168,7 @@ wrap_resource_request_handler! {
 wrap_request_handler! {
     pub struct TabRequestHandler {
         resource_request_handler: ResourceRequestHandler,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
         tab_id: u64,
     }
 
@@ -222,7 +220,7 @@ wrap_request_handler! {
 
 pub fn create_tab_request_handler(
     tab_id: u64,
-    event_sender: Sender<BrowserEvent>,
+    event_sender: BrowserEventSender,
     engine: Arc<Engine>,
     enabled: Arc<AtomicBool>,
 ) -> RequestHandler {

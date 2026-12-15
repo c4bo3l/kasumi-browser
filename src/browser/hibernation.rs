@@ -35,10 +35,10 @@ use crate::config::{
     TAB_WATCHDOG_TICK_INTERVAL,
 };
 use crate::events::{
-    normalize_permission_origin, BrowserEvent, BrowserShortcut, DownloadEngine, DownloadInfo,
-    DownloadNotification, DownloadNotificationKind, DownloadState, FindOptions, FindSnippet,
-    MediaAccessPermissions, MediaPermissionCallback, ParallelDownloadEvent, PrintOptions, UiAction,
-    WebNotification,
+    normalize_permission_origin, BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine,
+    DownloadInfo, DownloadNotification, DownloadNotificationKind, DownloadState, FindOptions,
+    FindSnippet, MediaAccessPermissions, MediaPermissionCallback, ParallelDownloadEvent,
+    PrintOptions, UiAction, WebNotification,
 };
 use crate::storage::db::{
     BookmarkItem, HistoryItem, SessionTabSnapshot, SitePermission, StorageHandle,
@@ -278,6 +278,23 @@ pub fn should_hibernate_tab(
     match state {
         TabState::Background { since } => now.saturating_duration_since(*since) >= idle_timeout,
         _ => false,
+    }
+}
+
+/// CEF creates the native child window with `CreateWindowEx` on Windows and
+/// X11, both of which take physical pixels. macOS `NSView` frames take logical
+/// points. `WindowInfo.bounds` is only the initial size; platform view
+/// positioning converts the same way so later resizes stay aligned.
+fn cef_window_bounds(rect: ContentRect) -> cef::Rect {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let (x, y, width, height) = rect.to_physical();
+    #[cfg(target_os = "macos")]
+    let (x, y, width, height) = (rect.x, rect.y, rect.width.max(1), rect.height.max(1));
+    cef::Rect {
+        x: x as i32,
+        y: y as i32,
+        width: width.max(1) as i32,
+        height: height.max(1) as i32,
     }
 }
 
@@ -612,7 +629,7 @@ pub struct TabManager {
     next_tab_id: u64,
 
     // Lock-free event channels for CEF callbacks -> UI
-    event_sender: Sender<BrowserEvent>,
+    event_sender: BrowserEventSender,
     event_receiver: Receiver<BrowserEvent>,
 
     // Native window embedding coordinates
@@ -800,7 +817,7 @@ fn merge_print_defaults(previous: &PrintOptions, defaults: &PrintOptions) -> Pri
 
 impl TabManager {
     pub fn new(
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
         event_receiver: Receiver<BrowserEvent>,
         parent_window_view: *mut std::ffi::c_void,
         content_rect: ContentRect,
@@ -2133,8 +2150,9 @@ impl TabManager {
         }
     }
 
-    fn tick_native_downloads(&mut self, now: Instant) {
+    fn tick_native_downloads(&mut self, now: Instant) -> bool {
         let ids: Vec<u32> = self.parallel_downloads.keys().copied().collect();
+        let mut changed = false;
         for download_id in ids {
             let received = self.parallel_downloads.get(&download_id).map(|runtime| {
                 runtime
@@ -2161,6 +2179,19 @@ impl TabManager {
                 runtime.last_bytes = last_bytes;
                 runtime.last_speed_at = last_speed_at;
             }
+            let before = self
+                .downloads
+                .iter()
+                .find(|item| item.id == download_id)
+                .map(|info| {
+                    (
+                        info.received_bytes,
+                        info.total_bytes,
+                        info.percent_complete,
+                        info.current_speed,
+                        info.segments,
+                    )
+                });
             self.sync_native_download_info(download_id, false);
             let snapshot = self
                 .downloads
@@ -2171,9 +2202,20 @@ impl TabManager {
                     info.clone()
                 });
             if let Some(snapshot) = snapshot {
+                let after = (
+                    snapshot.received_bytes,
+                    snapshot.total_bytes,
+                    snapshot.percent_complete,
+                    snapshot.current_speed,
+                    snapshot.segments,
+                );
+                if before != Some(after) {
+                    changed = true;
+                }
                 self.persist_download(snapshot);
             }
         }
+        changed
     }
 
     fn pause_native_download(&mut self, download_id: u32) {
@@ -2771,9 +2813,10 @@ impl TabManager {
     }
 
     /// Hibernate a single background tab (rule: never hibernate active_tab_id).
-    pub fn hibernate_tab(&mut self, id: u64) {
+    /// Returns `true` when the tab state actually changed.
+    pub fn hibernate_tab(&mut self, id: u64) -> bool {
         if self.active_tab_id == Some(id) {
-            return;
+            return false;
         }
 
         if self
@@ -2782,7 +2825,7 @@ impl TabManager {
             .find(|tab| tab.id == id)
             .is_none_or(|tab| tab.state == TabState::Hibernated)
         {
-            return;
+            return false;
         }
 
         self.pending_navigation_checks.remove(&id);
@@ -2801,11 +2844,15 @@ impl TabManager {
             tab.is_loading = false;
             self.release_print_resources_for_tab(id);
             self.sync_session();
+            true
+        } else {
+            false
         }
     }
 
-    /// Hibernate all background tabs immediately.
-    pub fn hibernate_all_background(&mut self) {
+    /// Hibernate all background tabs immediately. Returns `true` when at least
+    /// one tab changed state.
+    pub fn hibernate_all_background(&mut self) -> bool {
         let active = self.active_tab_id;
         let to_hibernate: Vec<u64> = self
             .tabs
@@ -2814,9 +2861,11 @@ impl TabManager {
             .map(|t| t.id)
             .collect();
 
+        let mut changed = false;
         for id in to_hibernate {
-            self.hibernate_tab(id);
+            changed |= self.hibernate_tab(id);
         }
+        changed
     }
 
     /// Name of a workspace, falling back to the default if it was removed.
@@ -3195,7 +3244,9 @@ impl TabManager {
     }
 
     /// Create queued browsers on the UI thread, outside winit window events.
-    fn drain_browser_spawns(&mut self) {
+    /// Returns `true` when at least one browser creation was attempted.
+    fn drain_browser_spawns(&mut self) -> bool {
+        let mut spawned = false;
         while let Some((tab_id, url, mode)) = self.pending_browser_spawns.pop_front() {
             let still_needed = self.tabs.iter().any(|tab| {
                 tab.id == tab_id
@@ -3215,8 +3266,10 @@ impl TabManager {
                     attempt: 0,
                 },
             );
-            self.spawn_browser(tab_id, &url, mode == BrowserSpawnMode::Background);
+            let created = self.spawn_browser(tab_id, &url, mode == BrowserSpawnMode::Background);
+            spawned |= created;
         }
+        spawned
     }
 
     /// Reissue an initial navigation only when no commit was observed and the
@@ -3279,7 +3332,8 @@ impl TabManager {
 
     /// Spawns a CEF browser for a specific tab ID. `hidden` keeps a
     /// middle-clicked background tab from flashing over the active page.
-    fn spawn_browser(&mut self, tab_id: u64, url: &str, hidden: bool) {
+    /// Returns `true` when CEF accepted the creation request.
+    fn spawn_browser(&mut self, tab_id: u64, url: &str, hidden: bool) -> bool {
         // Private tabs receive CEF's in-memory request context. Keeping it on
         // the UI thread avoids sharing a request context across FFI handlers.
         let mut private_context = if self.is_private_tab(tab_id) {
@@ -3302,12 +3356,7 @@ impl TabManager {
             self.download_preferences.clone(),
             print_options_receiver,
         );
-        let bounds = cef::Rect {
-            x: self.content_rect.x as i32,
-            y: self.content_rect.y as i32,
-            width: self.content_rect.width as i32,
-            height: self.content_rect.height as i32,
-        };
+        let bounds = cef_window_bounds(self.content_rect);
         // CEF exposes different parent fields and handle types per platform.
         // `set_as_child` writes `parent_window` on Windows/Linux and
         // `parent_view` on macOS; Linux uses an XID instead of a pointer.
@@ -3351,11 +3400,14 @@ impl TabManager {
             private_context.as_mut(),
         );
 
-        if success == 1 {
+        let created = success == 1;
+        if created {
             tracing::info!("Spawned browser for tab {} (url: {})", tab_id, url);
         } else {
             tracing::error!("cef::browser_host_create_browser failed for tab {}", tab_id);
+            self.pending_navigation_checks.remove(&tab_id);
         }
+        created
     }
 
     /// Ask CEF to download favicon bitmaps. Called on the main UI thread only;
@@ -3462,12 +3514,16 @@ impl TabManager {
         }
     }
 
-    /// Drain incoming CEF callbacks and update tab states.
-    pub fn pump_events(&mut self) {
+    /// Drain incoming CEF callbacks and update tab states. Returns `true` if
+    /// any browser event was handled.
+    pub fn pump_events(&mut self) -> bool {
+        let mut handled = false;
         while let Ok(event) = self.event_receiver.try_recv() {
             self.handle_browser_event(event);
+            handled = true;
         }
         self.resolve_ready_auto_media_permissions();
+        handled
     }
 
     /// Consume a Cmd/Ctrl+F request forwarded from the CEF web view.
@@ -3833,6 +3889,7 @@ impl TabManager {
                 }
             }
             BrowserEvent::BrowserCreated { tab_id, browser } => {
+                tracing::info!("CEF browser created for tab {tab_id}");
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.browser = Some(browser);
                 }
@@ -5295,12 +5352,17 @@ impl TabManager {
         }
     }
 
-    /// Watchdog tick: checks RAM pressure and tab idle durations.
-    pub fn tick(&mut self) {
+    /// Watchdog tick: checks RAM pressure and tab idle durations. Returns
+    /// `true` only when visible chrome state (RAM readout, downloads, tab
+    /// hibernation, or a spawned browser) actually changed.
+    pub fn tick(&mut self) -> bool {
         let now = Instant::now();
+        let mut changed = false;
 
         // Create browsers only from `about_to_wait`, never from a window event.
-        self.drain_browser_spawns();
+        if self.drain_browser_spawns() {
+            changed = true;
+        }
         self.retry_blank_initial_navigations(now);
 
         // A part file can vanish before the writer renames it (for example if
@@ -5323,6 +5385,7 @@ impl TabManager {
                         info.clone()
                     });
                 if let Some(snapshot) = snapshot {
+                    changed = true;
                     self.persist_download(snapshot);
                 }
             }
@@ -5332,6 +5395,7 @@ impl TabManager {
         if now.duration_since(self.last_ram_check) >= RAM_CHECK_INTERVAL {
             self.last_ram_check = now;
             if let Some(system) = self.sys.as_mut() {
+                let before_process_mb = self.ram_process_mb;
                 system.refresh_memory();
                 self.ram_used_bytes = system.used_memory();
                 self.ram_total_bytes = system.total_memory();
@@ -5343,18 +5407,25 @@ impl TabManager {
                         self.ram_process_mb = proc.memory() / (1024 * 1024);
                     }
                 }
+                // Only the process RAM readout is visible in chrome; system
+                // pressure changes that do not trigger hibernation stay idle.
+                if self.ram_process_mb != before_process_mb {
+                    changed = true;
+                }
             }
         }
 
         // 2. Check tab timeouts every TAB_WATCHDOG_TICK_INTERVAL (1s)
         if now.duration_since(self.last_tick) < TAB_WATCHDOG_TICK_INTERVAL {
-            return;
+            return changed;
         }
         self.last_tick = now;
 
         // Native transfer speeds are sampled once per watchdog tick and then
         // mirrored into the downloads bubble by `update_chrome_state`.
-        self.tick_native_downloads(now);
+        if self.tick_native_downloads(now) {
+            changed = true;
+        }
 
         let ram_ratio = ram_pressure(self.ram_used_bytes, self.ram_total_bytes);
 
@@ -5364,8 +5435,10 @@ impl TabManager {
                 "Critical RAM pressure ({:.1}%). Hibernating all background tabs.",
                 ram_ratio * 100.0
             );
-            self.hibernate_all_background();
-            return;
+            if self.hibernate_all_background() {
+                changed = true;
+            }
+            return changed;
         }
 
         // High memory pressure: shrink timeout to 30s
@@ -5390,8 +5463,27 @@ impl TabManager {
                 id,
                 idle_timeout
             );
-            self.hibernate_tab(id);
+            if self.hibernate_tab(id) {
+                changed = true;
+            }
         }
+        changed
+    }
+
+    /// Earliest deadline at which the watchdog or a deferred UI task needs to
+    /// run again. Used by the Windows event-driven wait loop.
+    pub fn next_watchdog_deadline(&self) -> Instant {
+        let mut deadline = (self.last_tick + TAB_WATCHDOG_TICK_INTERVAL)
+            .min(self.last_ram_check + RAM_CHECK_INTERVAL);
+        for check in self.pending_navigation_checks.values() {
+            deadline = deadline.min(check.deadline);
+        }
+        for pending in self.pending_media_permissions.values() {
+            if let Some((resolve_at, _)) = pending.auto_resolve {
+                deadline = deadline.min(resolve_at);
+            }
+        }
+        deadline
     }
 
     /// Sync internal tab metadata into egui ChromeState for rendering.
@@ -5546,8 +5638,8 @@ impl TabManager {
 #[cfg(test)]
 mod tests {
     use super::{
-        closed_tab_from, fallback_favicon_url, idle_timeout_for_pressure, insertion_index,
-        is_blank_navigation_url, is_critical_pressure, merge_print_defaults,
+        cef_window_bounds, closed_tab_from, fallback_favicon_url, idle_timeout_for_pressure,
+        insertion_index, is_blank_navigation_url, is_critical_pressure, merge_print_defaults,
         needs_initial_navigation, next_navigation_retry_delay, normalize_workspace_selection,
         pinned_insert_index, preferred_favicon_url, ram_pressure, record_media_permission,
         record_site_permission_decision, remembered_permission_decision, restore_insert_index,
@@ -5559,9 +5651,9 @@ mod tests {
         TAB_IDLE_TIMEOUT_NORMAL, TAB_IDLE_TIMEOUT_PRESSURE,
     };
     use crate::events::{
-        BrowserEvent, BrowserShortcut, DownloadEngine, DownloadInfo, DownloadNotificationKind,
-        DownloadState, MediaAccessPermissions, MediaPermissionCallback, PrintOptions,
-        PrintPaperSize, TestPermissionCallback, UiAction, WebNotification,
+        BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine, DownloadInfo,
+        DownloadNotificationKind, DownloadState, MediaAccessPermissions, MediaPermissionCallback,
+        PrintOptions, PrintPaperSize, TestPermissionCallback, UiAction, WebNotification,
     };
     use crate::storage::db::{
         BookmarkItem, DbCommand, HistoryItem, SessionTabSnapshot, StorageHandle,
@@ -5617,7 +5709,7 @@ mod tests {
     fn permission_test_manager() -> TabManager {
         let (tx, rx) = crossbeam_channel::unbounded();
         TabManager::new(
-            tx,
+            BrowserEventSender::new(tx, || {}),
             rx,
             std::ptr::null_mut(),
             ContentRect {
@@ -5649,6 +5741,85 @@ mod tests {
             browser: None,
             favicon: None,
         });
+    }
+
+    #[test]
+    fn cef_browser_bounds_use_native_pixels_at_high_dpi() {
+        let rect = ContentRect {
+            x: 208,
+            y: 0,
+            width: 852,
+            height: 760,
+            scale_factor: 1.5,
+        };
+        let bounds = cef_window_bounds(rect);
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (312, 0, 1278, 1140)
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (208, 0, 852, 760)
+        );
+    }
+
+    #[test]
+    fn pump_events_reports_whether_any_event_was_handled() {
+        let mut manager = permission_test_manager();
+        assert!(!manager.pump_events());
+        manager
+            .event_sender
+            .send(BrowserEvent::RequestBlocked { tab_id: 9 })
+            .expect("send event");
+        assert!(manager.pump_events());
+        assert!(!manager.pump_events());
+    }
+
+    #[test]
+    fn idle_tick_does_not_request_a_redraw() {
+        let mut manager = permission_test_manager();
+        manager.sys = None;
+        let now = Instant::now();
+        manager.last_ram_check = now + Duration::from_secs(60);
+        manager.last_tick = now;
+        assert!(!manager.tick());
+        assert!(!manager.tick());
+    }
+
+    #[test]
+    fn tick_reports_visible_change_only_when_a_tab_hibernates() {
+        let mut manager = permission_test_manager();
+        manager.sys = None;
+        add_permission_test_tab(&mut manager, 1);
+        manager.active_tab_id = Some(1);
+        add_permission_test_tab(&mut manager, 2);
+        if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 2) {
+            tab.state = TabState::Background {
+                since: Instant::now() - Duration::from_secs(5),
+            };
+        }
+        manager.idle_timeout = Duration::from_secs(1);
+        manager.ram_used_bytes = 0;
+        manager.ram_total_bytes = 1;
+        let now = Instant::now();
+        manager.last_ram_check = now + Duration::from_secs(60);
+        manager.last_tick = now - Duration::from_secs(2);
+
+        assert!(manager.tick());
+        assert_eq!(
+            manager
+                .tabs
+                .iter()
+                .find(|tab| tab.id == 2)
+                .map(|tab| &tab.state),
+            Some(&TabState::Hibernated)
+        );
+        assert!(
+            !manager.tick(),
+            "a subsequent idle tick must not report a visible change"
+        );
     }
 
     #[test]
@@ -6076,7 +6247,7 @@ mod tests {
     fn terminal_downloads_queue_native_notifications_once() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut manager = TabManager::new(
-            tx,
+            BrowserEventSender::new(tx, || {}),
             rx,
             std::ptr::null_mut(),
             ContentRect {
@@ -6113,7 +6284,7 @@ mod tests {
     fn first_observed_terminal_download_still_notifies() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut manager = TabManager::new(
-            tx,
+            BrowserEventSender::new(tx, || {}),
             rx,
             std::ptr::null_mut(),
             ContentRect {
@@ -6525,7 +6696,7 @@ mod tests {
     fn workspaces_own_tabs_and_bookmark_folders() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut manager = TabManager::new(
-            tx,
+            BrowserEventSender::new(tx, || {}),
             rx,
             std::ptr::null_mut(),
             ContentRect {
@@ -6617,7 +6788,7 @@ mod tests {
         workspaces.push(work);
 
         let mut manager = TabManager::new(
-            tx,
+            BrowserEventSender::new(tx, || {}),
             rx,
             std::ptr::null_mut(),
             ContentRect {
@@ -6670,7 +6841,7 @@ mod tests {
     fn closing_the_last_tab_stays_in_the_same_workspace() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut manager = TabManager::new(
-            tx,
+            BrowserEventSender::new(tx, || {}),
             rx,
             std::ptr::null_mut(),
             ContentRect {
@@ -6710,7 +6881,7 @@ mod tests {
     fn restore_session_normalizes_unknown_workspace_ids() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut manager = TabManager::new(
-            tx,
+            BrowserEventSender::new(tx, || {}),
             rx,
             std::ptr::null_mut(),
             ContentRect {
@@ -6805,7 +6976,7 @@ mod tests {
     fn last_active_workspace_restores_and_default_stays_separate() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut manager = TabManager::new(
-            tx,
+            BrowserEventSender::new(tx, || {}),
             rx,
             std::ptr::null_mut(),
             ContentRect {
@@ -6852,7 +7023,7 @@ mod tests {
 
         let (restart_tx, restart_rx) = crossbeam_channel::unbounded();
         let restarted = TabManager::new(
-            restart_tx,
+            BrowserEventSender::new(restart_tx, || {}),
             restart_rx,
             std::ptr::null_mut(),
             ContentRect {
@@ -6874,7 +7045,7 @@ mod tests {
     fn restore_keeps_default_workspace_when_it_has_no_saved_tabs() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut manager = TabManager::new(
-            tx,
+            BrowserEventSender::new(tx, || {}),
             rx,
             std::ptr::null_mut(),
             ContentRect {
@@ -6926,7 +7097,7 @@ mod tests {
     fn deleting_the_default_workspace_reassigns_it() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut manager = TabManager::new(
-            tx,
+            BrowserEventSender::new(tx, || {}),
             rx,
             std::ptr::null_mut(),
             ContentRect {
@@ -7007,7 +7178,7 @@ mod tests {
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let (db_tx, mut db_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut manager = TabManager::new(
-            event_tx,
+            BrowserEventSender::new(event_tx, || {}),
             event_rx,
             std::ptr::null_mut(),
             ContentRect {

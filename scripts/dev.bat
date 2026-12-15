@@ -9,7 +9,8 @@ cd /d "%~dp0.."
 if "%RUST_LOG%"=="" set RUST_LOG=info
 
 if "%1"=="--clean" (
-    echo Cleaning CEF cache...
+    echo Cleaning runtime/CEF caches...
+    if exist target\cache rmdir /s /q target\cache
     if exist target\cef_cache rmdir /s /q target\cef_cache
     shift
 )

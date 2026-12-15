@@ -4,22 +4,50 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
-## v0.18.0 — Unreleased
+## v0.18.1 — Unreleased
 
 ### Added
 
 - `F5` (Windows/Linux) and `Cmd/Ctrl+R` reload the active tab. `Ctrl/Shift+F5` and `Cmd/Ctrl+Shift+R` perform a hard reload that bypasses the cache. Shortcuts are captured consistently from the native macOS event monitor, the winit window, and CEF's pre-key event path, including the UTF-16 character fallback used by native child views. macOS leaves `F5` to the system brightness keys.
+- Windows NSIS installer targets (`make windows-staging`, `make windows-installer`, and `make build-windows-installer`) stage the cross-built release into `target/windows-staging/` and produce `target/kasumi-browser-<version>-setup.exe` with all-users shortcuts, a 64-bit Add/Remove Programs entry with quoted uninstall commands, and an uninstaller.
+- Windows cross-builds now use the static MSVC C runtime (`+crt-static`), so the packaged executable does not depend on `VCRUNTIME140.dll`.
+- PR CI adds a Windows installer job that builds, stages, runs `makensis`, asserts the setup executable exists, and verifies the executable has no `VCRUNTIME` dependency, plus a version-consistency check across `Cargo.toml`, `AGENTS.md`, `README.md`, `RELEASE_NOTES.md`, and the NSIS default version.
+- Unit tests cover runtime path resolution (dev target, copied install, per-OS env, temp fallback), `BrowserEventSender` wake behavior, hibernation tick/pump change reporting, logical CEF bounds at high DPI, repaint deadlines, loop wait deadlines, and version consistency.
 
 ### Changed
 
-- Bumped the package, bundle, About-menu version, canonical spec, docs, and lockfile from `0.17.0` to `0.18.0`.
+- Bumped the package, bundle, About-menu version, canonical spec, docs, and lockfile from `0.17.0` to `0.18.1`.
+- macOS bundle version is derived from `CARGO_PKG_VERSION` instead of being hardcoded.
+- Windows CEF returns to `external_message_pump = 1` with `multi_threaded_message_loop = 0` on the main UI thread; CEF is pumped after tab spawns/watchdog work on Windows and Linux, and CEF/worker events wake the event loop immediately through a `BrowserEventSender` proxy.
+- Windows chrome redraw is event-driven: idle loops wait until the next egui repaint or watchdog deadline instead of redrawing at 60 Hz, while shutdown waits use a 16 ms control-flow deadline. `ChromeRenderer` reports its next repaint deadline and ignores very long idle delays.
+- CEF `WindowInfo.bounds` uses logical `ContentRect` values on every platform, avoiding double DPI scaling on Windows/Linux; platform view conversion happens once in the native window API. Windows child-view positioning is synchronous on the main thread and checks `SetParent`/`SetWindowPos` results.
+- Runtime data/cache resolution uses the repository `target/` directory only when the running executable is actually inside it; installed builds use per-user directories even on machines with a repo checkout, with per-OS env fallbacks and a temp-dir fallback when env vars are missing. The CEF cache lives under `<data dir>/cache`.
+- `make clean`, `scripts/dev.sh --clean`, and `scripts/dev.bat --clean` remove both `target/cache` and legacy `target/cef_cache`. The Makefile honors `MAKENSIS ?= makensis`, extracts the version from `Cargo.toml`, and passes it to NSIS as `APPVERSION`.
+- NSIS installer is Unicode, uses `SetRegView 64` and `SetShellVarContext all`, refuses to install or uninstall while `kasumi-browser.exe` is running, verifies program-file deletion before removing shortcuts/registry entries, and offers optional per-user data removal under `%LOCALAPPDATA%\KasumiBrowser`.
+- Windows sandbox remains disabled through CEF `Settings.no_sandbox = 1` because the sandbox bootstrap/library is not staged; comments and the flags test now state that accurately rather than implying Windows sandbox is enabled.
+- README documents NSIS prerequisites, split staging/installer targets, runtime data/cache paths, installer behavior, and the sign-staged-exe-then-installer order.
+
+### Fixed
+
+- Startup wgpu/chrome/window initialization failure now runs the platform-appropriate CEF teardown path and exits with status 1 instead of exiting successfully.
+- Windows wgpu initialization tries native DX12 (then WARP) before falling back to ANGLE/GL instead of selecting CEF's bundled Vulkan DLLs; adapter/device creation happens after the main window surface exists.
+- Windows builds are marked with the GUI `windows_subsystem` attribute in release builds so no console window is attached.
+- The installer `UninstallString`, `QuietUninstallString`, and `InstallLocation` registry values are quoted, handling install paths with spaces; the uninstaller keeps shortcuts/registry intact when program deletion fails so it can be retried.
+- macOS/Linux behavior for CEF pumping and per-frame chrome redraw is preserved.
+- Windows CEF now uses CEF's multi-threaded message loop; the previous external-pump path re-entered winit's Win32 dispatch and never created the browser. Child-view show/resize/hide calls are asynchronous across the CEF UI thread, and CEF `WindowInfo.bounds` uses physical pixels so HiDPI displays no longer under-size the child view over the rail.
+- Software wgpu adapters (WARP, SwiftShader, llvmpipe, Microsoft Basic Render Driver) throttle chrome animation repaints to 10 fps, preventing a spinning loader from consuming a full CPU core in a VM.
+- Added startup/CEF lifecycle diagnostics for Windows troubleshooting.
+
+### Known issue
+
+- The Windows command palette (`Cmd/Ctrl+K` or `Cmd/Ctrl+L`) does not open yet; the transparent overlay activation path remains under investigation.
 
 ### Verification
 
 - `cargo fmt --all -- --check`
 - `cargo check --bins`
-- `cargo test --bins` — 264 browser tests plus 4 bundle tests
-- `cargo build --release`
+- `cargo test --bins` — 280 browser tests plus 8 bundle tests
+- `makensis -DAPPVERSION=<version> -DSTAGING_DIR=<temporary fixture> installer/kasumi-browser.nsi` — compiled cleanly
 
 ---
 

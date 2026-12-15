@@ -1870,26 +1870,64 @@ pub struct ChromeRenderer {
     favicon_textures: HashMap<String, egui::TextureHandle>,
     /// Max texture dimension for this adapter; used to clamp surface size.
     max_texture_dim: u32,
+    /// Next instant at which egui requested a repaint (e.g. loading spinner).
+    next_repaint_at: Option<Instant>,
+    /// Lower bound between animation repaints; raised for software adapters so
+    /// a loading spinner cannot force full-window software rasterization at
+    /// display refresh rate.
+    min_repaint_interval: Duration,
+}
+
+/// Repaint delay at or above which Chrome treats the request as "no timed
+/// repaint" (egui uses very large durations when idle). Keeps the Windows event
+/// loop from scheduling far-future wakeups that overflow platform timers.
+const MAX_TIMED_REPAINT_DELAY: Duration = Duration::from_secs(3600);
+
+/// Convert an egui `repaint_delay` into an absolute deadline, clamping
+/// immediate/short animation requests to `min_interval` on software adapters.
+fn repaint_deadline_with_interval(
+    now: Instant,
+    delay: Duration,
+    min_interval: Duration,
+) -> Option<Instant> {
+    let delay = if delay < MAX_TIMED_REPAINT_DELAY {
+        if delay.is_zero() {
+            min_interval
+        } else {
+            delay.max(min_interval)
+        }
+    } else {
+        return None;
+    };
+    now.checked_add(delay)
+}
+
+/// Convert an egui `repaint_delay` into an absolute deadline.
+#[cfg(test)]
+fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
+    repaint_deadline_with_interval(now, delay, Duration::ZERO)
+}
+
+/// Consume a repaint deadline once it has arrived.
+fn take_due_repaint(deadline: &mut Option<Instant>, now: Instant) -> bool {
+    if deadline.is_some_and(|due| now >= due) {
+        *deadline = None;
+        true
+    } else {
+        false
+    }
 }
 
 impl ChromeRenderer {
-    /// Create a renderer bound to `window`.  Must be called from the main thread
-    /// after wgpu is available.
-    pub fn new(
+    /// Create a renderer from an already-created `wgpu::Surface` whose
+    /// adapter was matched against it.
+    pub fn from_surface(
         window: Arc<winit::window::Window>,
-        instance: &wgpu::Instance,
+        surface: wgpu::Surface<'static>,
         adapter: &wgpu::Adapter,
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
     ) -> Option<Self> {
-        let surface = match instance.create_surface(Arc::clone(&window)) {
-            Ok(surface) => surface,
-            Err(e) => {
-                tracing::error!("Failed to create chrome surface: {e}");
-                return None;
-            }
-        };
-
         let size = window.inner_size();
         let caps = surface.get_capabilities(adapter);
         let Some(format) = preferred_surface_format(&caps.formats) else {
@@ -1948,7 +1986,30 @@ impl ChromeRenderer {
             egui_state,
             favicon_textures: HashMap::new(),
             max_texture_dim: max_tex,
+            next_repaint_at: Some(Instant::now()),
+            min_repaint_interval: Duration::ZERO,
         })
+    }
+
+    /// Throttle animation repaints when the wgpu adapter is software-rendered
+    /// (for example WARP/SwiftShader inside a VM) so loading spinners do not
+    /// consume a full CPU core presenting the whole window every frame.
+    pub fn set_software_rendering(&mut self, software: bool) {
+        self.min_repaint_interval = if software {
+            Duration::from_millis(100)
+        } else {
+            Duration::ZERO
+        };
+    }
+
+    /// Returns `true` once when an egui-requested repaint deadline has arrived.
+    pub fn take_due_repaint(&mut self, now: Instant) -> bool {
+        take_due_repaint(&mut self.next_repaint_at, now)
+    }
+
+    /// Deadline of the next egui-requested repaint, if one is scheduled.
+    pub fn next_repaint_deadline(&self) -> Option<Instant> {
+        self.next_repaint_at
     }
 
     /// Forward a winit `WindowEvent` to egui for input processing.
@@ -1987,6 +2048,14 @@ impl ChromeRenderer {
         let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
             self.build_ui(ui, state, &mut actions);
         });
+        let now = Instant::now();
+        let delay = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|output| output.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        self.next_repaint_at =
+            repaint_deadline_with_interval(now, delay, self.min_repaint_interval);
 
         self.egui_state
             .handle_platform_output(window, full_output.platform_output.clone());
@@ -9155,14 +9224,14 @@ mod tests {
         normalize_bookmark_url, page_tooltip_anchor, palette_row_fill, preferred_surface_format,
         rail_menu_anchor, rail_menu_click_outside, rail_menu_items, rail_menu_metrics,
         rail_menu_ui_action, rail_status_icon_size, rail_tooltip_enabled, rail_tooltip_metrics,
-        register_material_icon_font, resolve_omnibox, resolve_omnibox_with_search,
-        tab_close_center, tab_status_center, tooltip_size_for_text, truncate_title,
-        workspace_form_actions, BookmarkInfo, ChromePalette, ChromeRenderer, ChromeState,
-        ChromeTheme, CommandAction, DownloadBadge, DownloadSummary, PermissionPrompt,
-        PermissionPromptKind, PrintDialogState, RailMenuAction, SettingsTab, TabDisplayState,
-        TabInfo, ToastKind, WorkspaceInfo, RAIL_STATUS_HEIGHT, RAIL_STATUS_ICON_COLLAPSED,
-        RAIL_STATUS_ICON_EXPANDED, TOOLTIP_HEIGHT_COLLAPSED, TOOLTIP_HEIGHT_EXPANDED,
-        TOOLTIP_MAX_WIDTH,
+        register_material_icon_font, repaint_deadline, resolve_omnibox,
+        resolve_omnibox_with_search, tab_close_center, tab_status_center, take_due_repaint,
+        tooltip_size_for_text, truncate_title, workspace_form_actions, BookmarkInfo, ChromePalette,
+        ChromeRenderer, ChromeState, ChromeTheme, CommandAction, DownloadBadge, DownloadSummary,
+        PermissionPrompt, PermissionPromptKind, PrintDialogState, RailMenuAction, SettingsTab,
+        TabDisplayState, TabInfo, ToastKind, WorkspaceInfo, RAIL_STATUS_HEIGHT,
+        RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED, TOOLTIP_HEIGHT_COLLAPSED,
+        TOOLTIP_HEIGHT_EXPANDED, TOOLTIP_MAX_WIDTH,
     };
     use crate::config::{
         BrowserPreferences, SearchEngine, ThemePreference, Workspace, WorkspaceColor,
@@ -9175,6 +9244,7 @@ mod tests {
     };
     use crate::storage::db::HistoryItem;
     use crate::storage::import::{BrowserProfile, BrowserSource, ImportReport};
+    use std::time::{Duration, Instant};
 
     fn tab(id: u64, title: &str, url: &str) -> TabInfo {
         TabInfo {
@@ -11337,6 +11407,61 @@ mod tests {
         state.close_tab_menu();
         assert!(state.menu.is_none());
         assert_eq!(state.menu_selection, 0);
+    }
+
+    #[test]
+    fn repaint_deadline_handles_zero_finite_and_long_delays() {
+        let now = Instant::now();
+        assert_eq!(repaint_deadline(now, Duration::ZERO), Some(now));
+        assert_eq!(
+            repaint_deadline(now, Duration::from_millis(50)),
+            now.checked_add(Duration::from_millis(50))
+        );
+        assert_eq!(repaint_deadline(now, Duration::from_secs(3600)), None);
+        assert_eq!(repaint_deadline(now, Duration::MAX), None);
+    }
+
+    #[test]
+    fn software_rendering_clamps_animation_repaints() {
+        let now = Instant::now();
+        let min = Duration::from_millis(100);
+        assert_eq!(
+            super::repaint_deadline_with_interval(now, Duration::ZERO, min),
+            now.checked_add(min)
+        );
+        assert_eq!(
+            super::repaint_deadline_with_interval(now, Duration::from_millis(10), min),
+            now.checked_add(min)
+        );
+        assert_eq!(
+            super::repaint_deadline_with_interval(now, Duration::from_millis(100), min),
+            now.checked_add(Duration::from_millis(100))
+        );
+        assert_eq!(
+            super::repaint_deadline_with_interval(now, Duration::MAX, min),
+            None
+        );
+    }
+
+    #[test]
+    fn take_due_repaint_fires_once_at_the_deadline() {
+        let now = Instant::now();
+        let mut deadline = repaint_deadline(now, Duration::from_millis(10));
+        assert!(!take_due_repaint(
+            &mut deadline,
+            now + Duration::from_millis(9)
+        ));
+        assert!(take_due_repaint(
+            &mut deadline,
+            now + Duration::from_millis(10)
+        ));
+        assert!(!take_due_repaint(
+            &mut deadline,
+            now + Duration::from_millis(20)
+        ));
+
+        let mut none = None;
+        assert!(!take_due_repaint(&mut none, now));
     }
 
     #[test]

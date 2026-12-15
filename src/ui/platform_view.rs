@@ -12,9 +12,9 @@
 ///
 /// The vertical workspace rail occupies the left edge, so the content starts
 /// at `x = rail_width` and extends to the full window height. macOS `NSView`
-/// frames and CEF's `WindowInfo.bounds` both use this unit. Platforms whose
-/// APIs take physical pixels (Windows `MoveWindow`, X11) use `scale_factor`
-/// to convert at the call site.
+/// frames use this unit. Windows `CreateWindowEx`/`SetWindowPos` and X11 take
+/// physical pixels, so both CEF's initial `WindowInfo.bounds` and the platform
+/// view APIs use `scale_factor` to convert at the call site.
 #[derive(Debug, Clone, Copy)]
 pub struct ContentRect {
     pub x: u32,
@@ -222,7 +222,13 @@ mod win {
     use super::ContentRect;
     use windows_sys::Win32::Foundation::HWND;
 
-    /// Reparent and position the CEF child `HWND`.
+    /// Position the CEF child `HWND`.
+    ///
+    /// Windows uses `multi_threaded_message_loop = 1`, so CEF owns the child
+    /// window on its own UI thread while winit owns the parent. The child is
+    /// already created as a child of the parent by CEF; never call `SetParent`
+    /// across threads. Async positioning and show calls avoid blocking on
+    /// cross-thread `SendMessage`.
     ///
     /// # Safety
     /// `parent` and `child` must be valid, live Win32 window handles.
@@ -236,18 +242,23 @@ mod win {
             return Err("show_view received a null HWND".to_string());
         }
         let (parent_hwnd, cef_hwnd): (HWND, HWND) = (parent, child);
+        if GetParent(cef_hwnd) != parent_hwnd {
+            tracing::warn!(
+                "CEF child HWND parent differs from the winit HWND; not reparenting across threads"
+            );
+        }
         let (x, y, width, height) = rect.to_physical();
         unsafe {
-            SetParent(cef_hwnd, parent_hwnd);
-            MoveWindow(
+            SetWindowPos(
                 cef_hwnd,
+                HWND_TOP,
                 x as i32,
                 y as i32,
-                width as i32,
-                height as i32,
-                1, // repaint
+                width.max(1) as i32,
+                height.max(1) as i32,
+                SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            ShowWindow(cef_hwnd, SW_SHOW);
+            ShowWindowAsync(cef_hwnd, SW_SHOW);
         }
         Ok(())
     }
@@ -261,7 +272,15 @@ mod win {
         }
         let (x, y, width, height) = rect.to_physical();
         unsafe {
-            MoveWindow(child, x as i32, y as i32, width as i32, height as i32, 1);
+            SetWindowPos(
+                child,
+                std::ptr::null_mut(),
+                x as i32,
+                y as i32,
+                width.max(1) as i32,
+                height.max(1) as i32,
+                SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
         }
         Ok(())
     }
@@ -274,7 +293,7 @@ mod win {
             return Ok(());
         }
         unsafe {
-            ShowWindow(child, SW_HIDE);
+            ShowWindowAsync(child, SW_HIDE);
         }
         Ok(())
     }
@@ -292,7 +311,6 @@ mod win {
         }
     }
 }
-
 // ---------------------------------------------------------------------------
 // Linux (X11)
 // ---------------------------------------------------------------------------

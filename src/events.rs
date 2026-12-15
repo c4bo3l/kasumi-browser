@@ -1,8 +1,11 @@
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
 use crate::config::{BrowserPreferences, WorkspaceColor, WorkspaceIcon};
 use crate::storage::import::{BrowserProfile, ImportReport};
 use cef::{ImplMediaAccessCallback, ImplPermissionPromptCallback};
+use crossbeam_channel::{SendError, Sender};
 
 /// CEF media-access bit values (`cef_media_access_permission_types_t`).
 ///
@@ -1006,6 +1009,31 @@ impl std::fmt::Debug for BrowserEvent {
     }
 }
 
+/// Cloneable CEF/worker -> UI event sender that wakes the winit event loop
+/// after a successful send. Without the wake callback, Windows' event-driven
+/// `ControlFlow::WaitUntil` loop would not notice cross-thread browser events
+/// until the next watchdog deadline.
+#[derive(Clone)]
+pub struct BrowserEventSender {
+    sender: Sender<BrowserEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl BrowserEventSender {
+    pub fn new(sender: Sender<BrowserEvent>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            sender,
+            wake: Arc::new(wake),
+        }
+    }
+
+    pub fn send(&self, event: BrowserEvent) -> Result<(), SendError<BrowserEvent>> {
+        self.sender.send(event)?;
+        (self.wake)();
+        Ok(())
+    }
+}
+
 /// Actions initiated by the native Rust UI or keyboard shortcuts, dispatched to TabManager
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
@@ -1247,9 +1275,12 @@ pub enum UiAction {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_permission_origin, permission_prompt_result_for_decision, DownloadEngine,
-        DownloadInfo, DownloadState, FindOptions, MediaAccessPermissions,
+        normalize_permission_origin, permission_prompt_result_for_decision, BrowserEvent,
+        BrowserEventSender, DownloadEngine, DownloadInfo, DownloadState, FindOptions,
+        MediaAccessPermissions,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     fn info(state: DownloadState) -> DownloadInfo {
         DownloadInfo {
@@ -1269,6 +1300,31 @@ mod tests {
             started_at: 100,
             updated_at: 200,
         }
+    }
+
+    #[test]
+    fn browser_event_sender_wakes_after_successful_sends_only() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wake_count);
+        let sender = BrowserEventSender::new(tx, move || {
+            wake_counter.fetch_add(1, Ordering::SeqCst);
+        });
+
+        sender
+            .send(BrowserEvent::RequestBlocked { tab_id: 3 })
+            .expect("send event");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BrowserEvent::RequestBlocked { tab_id: 3 })
+        ));
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+
+        drop(rx);
+        assert!(sender
+            .send(BrowserEvent::RequestBlocked { tab_id: 3 })
+            .is_err());
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
     }
 
     #[test]

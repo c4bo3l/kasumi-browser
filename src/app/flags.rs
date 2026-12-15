@@ -3,9 +3,13 @@ use cef::{CefString, CommandLine, ImplCommandLine};
 /// Switches without values, kept in one place so tests can verify the exact
 /// browser-process configuration.
 ///
-/// The final three switches are unsigned-development macOS workarounds: without
-/// entitlements the GPU helper fails to launch (`error_code=1003`) and the Mach
-/// service bootstrap fails. A production signed build should remove them.
+/// The final three switches are unsigned-development non-Windows workarounds:
+/// without entitlements the macOS GPU helper fails to launch (`error_code=1003`)
+/// and the Mach service bootstrap fails. On Windows they are skipped so the GPU
+/// helper stays out-of-process and does not share wgpu's process. Windows still
+/// disables CEF's sandbox through `Settings.no_sandbox = 1` because no sandbox
+/// bootstrap/library is staged; the absence of a `no-sandbox` CLI switch does
+/// not mean the Windows sandbox is enabled.
 pub const BROWSER_SWITCHES: &[&str] = &[
     // Process consolidation
     "process-per-site",
@@ -19,9 +23,16 @@ pub const BROWSER_SWITCHES: &[&str] = &[
     "disable-sync",
     "disable-speech-api",
     "disable-breakpad",
-    // macOS unsigned-development GPU/sandbox workarounds
+    // Unsigned-development GPU/sandbox workarounds (macOS/Linux). On Windows,
+    // running Chromium's GPU thread in-process shares the process with wgpu
+    // and can break ANGLE/D3D11 compositing, leaving the child view blank.
+    #[cfg(not(target_os = "windows"))]
     "disable-gpu-sandbox",
+    #[cfg(not(target_os = "windows"))]
     "in-process-gpu",
+    // Mirrors CEF's `no_sandbox = 1` setting on non-Windows development builds.
+    // On Windows `Settings.no_sandbox = 1` already disables the sandbox.
+    #[cfg(not(target_os = "windows"))]
     "no-sandbox",
 ];
 
@@ -131,6 +142,24 @@ mod tests {
                 !plain.contains(switch),
                 "switch appears with and without a value: {switch}"
             );
+        }
+    }
+
+    #[test]
+    fn gpu_workaround_switches_follow_the_build_target() {
+        // Only assert the actual switch list; Windows sandbox state is set by
+        // CEF's `Settings.no_sandbox = 1` independently of these CLI switches.
+        #[cfg(target_os = "windows")]
+        {
+            assert!(!BROWSER_SWITCHES.contains(&"in-process-gpu"));
+            assert!(!BROWSER_SWITCHES.contains(&"disable-gpu-sandbox"));
+            assert!(!BROWSER_SWITCHES.contains(&"no-sandbox"));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(BROWSER_SWITCHES.contains(&"in-process-gpu"));
+            assert!(BROWSER_SWITCHES.contains(&"disable-gpu-sandbox"));
+            assert!(BROWSER_SWITCHES.contains(&"no-sandbox"));
         }
     }
 }
