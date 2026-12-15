@@ -17,7 +17,7 @@ use cef::*;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 
 use crate::config::PARALLEL_DOWNLOAD_MIN_BYTES;
-use crate::events::{BrowserEvent, ParallelDownloadEvent};
+use crate::events::{BrowserEvent, BrowserEventSender, ParallelDownloadEvent};
 
 /// Inclusive byte range assigned to one native HTTP request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +129,7 @@ enum RequestKind {
 // owned events; the `Urlrequest` handle itself lives on the UI thread.
 wrap_urlrequest_client! {
     pub struct SegmentRequestClient {
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
         download_id: u32,
         generation: u64,
         kind: RequestKind,
@@ -253,7 +253,7 @@ fn new_request(
 
 /// Start a lightweight HEAD probe to learn length and Range support.
 pub fn start_probe(
-    event_sender: &Sender<BrowserEvent>,
+    event_sender: &BrowserEventSender,
     download_id: u32,
     generation: u64,
     url: &str,
@@ -273,7 +273,7 @@ pub fn start_probe(
 /// Start a single segment. Passing a range for every segment (including a
 /// whole-file range when ranges are unsupported) keeps the data path uniform.
 pub fn start_segment(
-    event_sender: &Sender<BrowserEvent>,
+    event_sender: &BrowserEventSender,
     download_id: u32,
     generation: u64,
     url: &str,

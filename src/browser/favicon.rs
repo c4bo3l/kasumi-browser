@@ -7,10 +7,8 @@
 
 use std::sync::Arc;
 
+use crate::events::{BrowserEvent, BrowserEventSender};
 use cef::*;
-use crossbeam_channel::Sender;
-
-use crate::events::BrowserEvent;
 
 /// CEF uses 0 for non-network images such as `data:` URLs.
 fn image_status_is_ok(http_status_code: i32) -> bool {
@@ -24,7 +22,7 @@ fn bitmap_dimensions_are_valid(width: i32, height: i32) -> bool {
 wrap_download_image_callback! {
     pub struct FaviconDownloadCallback {
         tab_id: u64,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
     }
 
     impl DownloadImageCallback {
@@ -94,7 +92,7 @@ wrap_download_image_callback! {
 
 pub fn create_favicon_download_callback(
     tab_id: u64,
-    event_sender: Sender<BrowserEvent>,
+    event_sender: BrowserEventSender,
 ) -> DownloadImageCallback {
     FaviconDownloadCallback::new(tab_id, event_sender).into()
 }

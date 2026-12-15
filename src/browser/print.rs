@@ -8,16 +8,16 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use crate::events::{BrowserEvent, PrintOptions};
+use crate::events::{BrowserEvent, BrowserEventSender, PrintOptions};
 use cef::*;
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use std::process::Command;
 
 /// Build a native print panel for Linux, or `None` where CEF supplies the
 /// platform dialog itself (macOS and Windows).
 pub fn create_print_handler(
     tab_id: u64,
-    event_sender: Sender<BrowserEvent>,
+    event_sender: BrowserEventSender,
     options_receiver: Receiver<PrintOptions>,
 ) -> Option<PrintHandler> {
     #[cfg(target_os = "linux")]
@@ -219,7 +219,7 @@ fn run_print_job(options: &PrintOptions, document_name: &str, pdf_path: &str) ->
 wrap_print_handler! {
     pub struct TabPrintHandler {
         tab_id: u64,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
         options_receiver: Receiver<PrintOptions>,
     }
 
@@ -338,7 +338,7 @@ impl TabPrintHandler {
 #[cfg(test)]
 mod tests {
     use super::{lp_arguments, parse_default_printer, parse_lpstat_printers};
-    use crate::events::{PrintOptions, PrintPaperSize};
+    use crate::events::{BrowserEventSender, PrintOptions, PrintPaperSize};
 
     #[test]
     fn parses_cups_destinations_and_default() {
@@ -402,6 +402,7 @@ mod tests {
     #[test]
     fn print_handler_implements_cef_callbacks() {
         let (event_sender, _events) = crossbeam_channel::unbounded();
+        let event_sender = BrowserEventSender::new(event_sender, || {});
         let (_options, options_receiver) = crossbeam_channel::unbounded();
         let handler = super::TabPrintHandler::new(42, event_sender, options_receiver);
         let _ = handler;

@@ -6,7 +6,7 @@
 #
 # Usage:
 #   ./scripts/dev.sh            # build + run
-#   ./scripts/dev.sh --clean    # remove CEF cache before launching
+#   ./scripts/dev.sh --clean    # remove runtime/CEF caches before launching
 #   ./scripts/dev.sh --release  # build + run the optimized binary
 #   ./scripts/dev.sh --watch    # auto-restart on source changes (needs cargo-watch)
 
@@ -45,8 +45,8 @@ for arg in "$@"; do
 done
 
 if [ "$CLEAN_CACHE" -eq 1 ]; then
-    echo "Cleaning CEF cache..."
-    rm -rf target/cef_cache
+    echo "Cleaning runtime/CEF caches..."
+    rm -rf target/cache target/cef_cache
 fi
 
 export RUST_LOG="$LOG_LEVEL"

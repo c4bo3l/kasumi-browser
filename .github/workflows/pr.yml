@@ -48,6 +48,18 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cef-
 
+      - name: Check version consistency
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          test -n "$version"
+          grep -Fq "version = \"$version\"" Cargo.toml
+          grep -Fq "version = \"$version\"" AGENTS.md
+          grep -Fq "Current version: **$version**" README.md
+          grep -Fq "## v$version" RELEASE_NOTES.md
+          grep -Fq "!define APPVERSION \"$version\"" installer/kasumi-browser.nsi
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -56,3 +68,73 @@ jobs:
 
       - name: Run unit tests
         run: cargo test --bins
+
+  windows-installer:
+    name: Windows installer
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache CEF binaries
+        uses: actions/cache@v4
+        with:
+          path: .cef
+          key: windows-installer-cef-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            windows-installer-cef-
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis --no-progress -y
+
+      - name: Build, stage, and compile installer
+        shell: bash
+        env:
+          CEF_PATH: ${{ github.workspace }}/.cef/cef_windows_x86_64
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          test -n "$version"
+
+          cargo build --release --target x86_64-pc-windows-msvc
+          release_dir="target/x86_64-pc-windows-msvc/release"
+          staging_dir="target/windows-staging"
+          rm -rf "$staging_dir"
+          mkdir -p "$staging_dir/assets/icons/windows"
+          cp "$release_dir/kasumi-browser.exe" "$staging_dir/"
+          cp "$release_dir/libcef.dll" "$staging_dir/"
+          cp "$release_dir/chrome_elf.dll" "$staging_dir/"
+          cp "$release_dir/"*.pak "$staging_dir/"
+          cp "$release_dir/icudtl.dat" "$staging_dir/"
+          cp "$release_dir/v8_context_snapshot.bin" "$staging_dir/"
+          cp "$release_dir/d3dcompiler_47.dll" "$staging_dir/"
+          cp "$release_dir/vulkan-1.dll" "$staging_dir/"
+          cp "$release_dir/vk_swiftshader.dll" "$staging_dir/"
+          cp "$release_dir/vk_swiftshader_icd.json" "$staging_dir/"
+          cp "$release_dir/dxcompiler.dll" "$staging_dir/"
+          cp -r "$release_dir/locales" "$staging_dir/"
+          cp "assets/icons/windows/kasumi-browser.ico" "$staging_dir/assets/icons/windows/"
+
+          makensis_bin="$(command -v makensis || true)"
+          if [ -z "$makensis_bin" ]; then
+            makensis_bin="/c/Program Files (x86)/NSIS/makensis.exe"
+          fi
+          test -x "$makensis_bin"
+          staging_win="$(cygpath -m "$GITHUB_WORKSPACE/$staging_dir")"
+          "$makensis_bin" -DAPPVERSION="$version" -DSTAGING_DIR="$staging_win" installer/kasumi-browser.nsi
+
+          setup="target/kasumi-browser-$version-setup.exe"
+          test -s "$setup"
+          if grep -a -q "VCRUNTIME" "$release_dir/kasumi-browser.exe"; then
+            echo "kasumi-browser.exe still depends on VCRUNTIME" >&2
+            exit 1
+          fi

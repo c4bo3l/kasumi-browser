@@ -1,4 +1,8 @@
 #![allow(unused_unsafe)]
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -9,7 +13,7 @@ mod events;
 mod storage;
 mod ui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,7 +26,7 @@ use cef::CefString;
 use config::{
     rail_width, BrowserPreferences, PAGE_HUD_HEIGHT, PAGE_HUD_MARGIN, SHUTDOWN_MAX_WAIT_TICKS,
 };
-use events::{BrowserShortcut, UiAction};
+use events::{BrowserEventSender, BrowserShortcut, UiAction};
 use storage::db::{StorageHandle, StorageManager};
 use ui::chrome::{
     ChromeOverlayRenderer, ChromeRenderer, ChromeState, ChromeTheme, PageHudRenderer,
@@ -37,10 +41,13 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId, WindowLevel};
 
-/// Custom winit events used only by the macOS run-loop bridge. Other
-/// platforms keep the empty event type so the winit handler shape is shared.
+/// Custom winit events used to wake the event loop from other threads and by
+/// the macOS run-loop bridge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum KasumiEvent {
+    /// Sent by `BrowserEventSender` after a CEF or worker callback posts a
+    /// `BrowserEvent`, so the event-driven loop drains it immediately.
+    Wake,
     /// Sent after macOS CEF shutdown has run outside winit's single-entry
     /// event handler so the loop can exit safely.
     #[cfg(target_os = "macos")]
@@ -54,6 +61,26 @@ enum KasumiEvent {
     /// focus. Coordinates are logical points in winit's flipped content view.
     #[cfg(target_os = "macos")]
     NativeMouseMoved { x: f64, y: f64 },
+}
+
+/// `Send + Sync` wrapper around winit's event-loop proxy.
+///
+/// winit 0.30's `EventLoopProxy` is `Send` on every platform but only
+/// implements `Sync` on some targets (Windows' proxy is `Send`-only).
+/// `send_event(&self)` only posts to winit's thread-safe event queue, so sharing
+/// the proxy behind this wrapper from the `BrowserEventSender` wake closure is
+/// sound.
+#[derive(Clone)]
+struct WakeProxy(winit::event_loop::EventLoopProxy<KasumiEvent>);
+
+// SAFETY: `EventLoopProxy::send_event` takes `&self` and only enqueues an event
+// for the event loop; it performs no non-thread-safe mutation.
+unsafe impl Sync for WakeProxy {}
+
+impl WakeProxy {
+    fn wake(&self) {
+        let _ = self.0.send_event(KasumiEvent::Wake);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -773,17 +800,19 @@ unsafe fn set_macos_bundle_name(name: &str) {
 // ---------------------------------------------------------------------------
 
 struct KasumiBrowserHandler {
-    // wgpu instance shared between adapter request + surface creation
-    wgpu_instance: wgpu::Instance,
-    adapter: Arc<wgpu::Adapter>,
-    device: Arc<wgpu::Device>,
-    queue: Arc<wgpu::Queue>,
+    // wgpu state initialized once the main window surface exists so adapter
+    // selection is guaranteed surface-compatible across Windows/Linux/macOS.
+    wgpu_instance: Option<wgpu::Instance>,
+    adapter: Option<Arc<wgpu::Adapter>>,
+    device: Option<Arc<wgpu::Device>>,
+    queue: Option<Arc<wgpu::Queue>>,
 
     // Window + renderer – created in `resumed()`
     window: Option<Arc<Window>>,
     chrome: Option<ChromeRenderer>,
     tab_manager: Option<TabManager>,
     storage_handle: Option<StorageHandle>,
+    needs_redraw: bool,
 
     // Transparent always-on-top overlay shared by the command palette and the
     // rail tab context menu. The CEF child view stays visible behind it.
@@ -834,6 +863,16 @@ struct KasumiBrowserHandler {
     // Set once CEF shutdown is ready so reentrant `about_to_wait` ticks do not
     // re-log the same decision or reschedule the one-shot run-loop observer.
     shutdown_finalization_requested: bool,
+    // Set once platform-appropriate `cef::shutdown()` has run so main() does
+    // not tear CEF down twice. macOS shutdown is tracked by its run-loop
+    // observer, so this field is only needed on non-macOS targets.
+    #[cfg(not(target_os = "macos"))]
+    cef_shutdown_completed: bool,
+    // Set when wgpu/chrome/window startup failed; main() exits with status 1
+    // after the regular CEF teardown path runs.
+    startup_failed: bool,
+    // Wakes the winit loop when a CEF/worker callback sends a BrowserEvent.
+    wake_proxy: Option<WakeProxy>,
 
     // Kept alive so macOS continues intercepting shell shortcuts while the
     // CEF child view owns keyboard focus.
@@ -850,21 +889,17 @@ struct KasumiBrowserHandler {
 }
 
 impl KasumiBrowserHandler {
-    fn new(
-        wgpu_instance: wgpu::Instance,
-        adapter: Arc<wgpu::Adapter>,
-        device: Arc<wgpu::Device>,
-        queue: Arc<wgpu::Queue>,
-    ) -> Self {
+    fn new() -> Self {
         Self {
-            wgpu_instance,
-            adapter,
-            device,
-            queue,
+            wgpu_instance: None,
+            adapter: None,
+            device: None,
+            queue: None,
             window: None,
             chrome: None,
             tab_manager: None,
             storage_handle: None,
+            needs_redraw: true,
             overlay_window: None,
             overlay_window_id: None,
             overlay: None,
@@ -891,6 +926,10 @@ impl KasumiBrowserHandler {
             shutdown_browsers_closed: false,
             shutdown_ticks: 0,
             shutdown_finalization_requested: false,
+            #[cfg(not(target_os = "macos"))]
+            cef_shutdown_completed: false,
+            startup_failed: false,
+            wake_proxy: None,
             #[cfg(target_os = "macos")]
             shortcut_monitor: None,
             #[cfg(target_os = "macos")]
@@ -998,15 +1037,21 @@ impl KasumiBrowserHandler {
         }
 
         if self.overlay.is_none() {
-            let Some(window) = self.overlay_window.as_ref() else {
+            let (Some(window), Some(wgpu_instance), Some(adapter), Some(device), Some(queue)) = (
+                self.overlay_window.as_ref(),
+                self.wgpu_instance.as_ref(),
+                self.adapter.as_ref(),
+                self.device.as_ref(),
+                self.queue.as_ref(),
+            ) else {
                 return;
             };
             let Some(overlay) = ChromeOverlayRenderer::new(
                 Arc::clone(window),
-                &self.wgpu_instance,
-                &self.adapter,
-                Arc::clone(&self.device),
-                Arc::clone(&self.queue),
+                wgpu_instance,
+                adapter,
+                Arc::clone(device),
+                Arc::clone(queue),
             ) else {
                 tracing::error!("Failed to initialize the command palette overlay renderer");
                 return;
@@ -1181,15 +1226,21 @@ impl KasumiBrowserHandler {
         }
 
         if self.notification.is_none() {
-            let Some(window) = self.notification_window.as_ref() else {
+            let (Some(window), Some(wgpu_instance), Some(adapter), Some(device), Some(queue)) = (
+                self.notification_window.as_ref(),
+                self.wgpu_instance.as_ref(),
+                self.adapter.as_ref(),
+                self.device.as_ref(),
+                self.queue.as_ref(),
+            ) else {
                 return;
             };
             let Some(renderer) = WebNotificationRenderer::new(
                 Arc::clone(window),
-                &self.wgpu_instance,
-                &self.adapter,
-                Arc::clone(&self.device),
-                Arc::clone(&self.queue),
+                wgpu_instance,
+                adapter,
+                Arc::clone(device),
+                Arc::clone(queue),
             ) else {
                 tracing::error!("Failed to initialize web notification renderer");
                 return;
@@ -1349,15 +1400,21 @@ impl KasumiBrowserHandler {
         }
 
         if self.tooltip.is_none() {
-            let Some(window) = self.tooltip_window.as_ref() else {
+            let (Some(window), Some(wgpu_instance), Some(adapter), Some(device), Some(queue)) = (
+                self.tooltip_window.as_ref(),
+                self.wgpu_instance.as_ref(),
+                self.adapter.as_ref(),
+                self.device.as_ref(),
+                self.queue.as_ref(),
+            ) else {
                 return;
             };
             let Some(renderer) = TooltipRenderer::new(
                 Arc::clone(window),
-                &self.wgpu_instance,
-                &self.adapter,
-                Arc::clone(&self.device),
-                Arc::clone(&self.queue),
+                wgpu_instance,
+                adapter,
+                Arc::clone(device),
+                Arc::clone(queue),
             ) else {
                 tracing::error!("Failed to initialize the tooltip overlay renderer");
                 return;
@@ -1416,6 +1473,23 @@ impl KasumiBrowserHandler {
         self.tooltip_size = None;
     }
 
+    /// Record a fatal startup failure and let `about_to_wait` run the regular
+    /// platform-appropriate CEF teardown before the process exits non-zero.
+    fn fail_startup(&mut self, message: &str) {
+        tracing::error!("{message}");
+        self.startup_failed = true;
+        self.shutdown_requested = true;
+        self.needs_redraw = true;
+    }
+
+    fn exit_status(&self) -> i32 {
+        if self.startup_failed {
+            1
+        } else {
+            0
+        }
+    }
+
     /// Begin the same graceful shutdown path used by the window close button.
     /// The actual CEF teardown runs from `about_to_wait`, never from a key event.
     fn request_shutdown(&mut self) {
@@ -1424,6 +1498,7 @@ impl KasumiBrowserHandler {
         }
         tracing::info!("Shutdown shortcut requested — deferring CEF shutdown to about_to_wait");
         self.shutdown_requested = true;
+        self.needs_redraw = true;
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
@@ -1529,6 +1604,7 @@ impl KasumiBrowserHandler {
             self.chrome_state.rail_expanded = preferences.rail_expanded;
             self.resize_content_to_rail();
         }
+        self.needs_redraw = true;
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
@@ -1557,6 +1633,9 @@ impl KasumiBrowserHandler {
     /// Dispatch UI actions once, including preference persistence, so both the
     /// main window and the overlay window apply settings identically.
     fn handle_ui_actions(&mut self, actions: Vec<UiAction>) {
+        if !actions.is_empty() {
+            self.needs_redraw = true;
+        }
         for action in actions {
             if let UiAction::ApplyPreferences(preferences) = &action {
                 self.apply_preferences(preferences.clone());
@@ -1890,58 +1969,80 @@ fn open_download_path(path: &str, reveal: bool) {
 
 impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: KasumiEvent) {
-        #[cfg(target_os = "macos")]
         match event {
+            // The sender already queued a BrowserEvent. Waking the loop is
+            // enough; `about_to_wait` drains the channel and requests a redraw
+            // only when something visible changed.
+            KasumiEvent::Wake => {}
+            #[cfg(target_os = "macos")]
             KasumiEvent::ShutdownComplete => {
                 tracing::info!("CEF shutdown complete — exiting event loop");
                 event_loop.exit();
             }
+            #[cfg(target_os = "macos")]
             KasumiEvent::NativeShortcut(shortcut) => {
                 self.handle_browser_shortcut(shortcut);
                 self.sync_chrome_overlay(event_loop);
                 self.sync_tooltip_overlay(event_loop);
             }
+            #[cfg(target_os = "macos")]
             KasumiEvent::NativeMouseMoved { x, y } => {
                 self.forward_native_mouse_move(event_loop, x, y);
             }
         }
 
         #[cfg(not(target_os = "macos"))]
-        let _ = (event_loop, event);
+        let _ = event_loop;
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return; // already created
+        if self.window.is_some() || self.shutdown_requested {
+            return; // already created or shutting down after startup failure
         }
         tracing::info!("winit resumed — creating main window");
 
         let db_path = runtime_data_dir().join("kasumi_browser.db");
         let preferences = StorageManager::load_preferences(&db_path);
 
-        let attrs = Window::default_attributes()
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
             .with_title("Kasumi Browser")
             .with_inner_size(winit::dpi::LogicalSize::new(1280u32, 800u32));
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            // Clip the CEF child HWND region from parent window painting.
+            attrs = attrs.with_clip_children(true);
+        }
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
-                tracing::error!("Failed to create window: {}", e);
-                event_loop.exit();
+                self.fail_startup(&format!("Failed to create window: {e}"));
                 return;
             }
         };
         tracing::info!("Main window created");
 
-        let Some(chrome) = ChromeRenderer::new(
+        let Some((wgpu_instance, adapter, device, queue, surface)) =
+            init_wgpu_for_window(event_loop, Arc::clone(&window))
+        else {
+            self.fail_startup("Failed to initialize wgpu for main window");
+            return;
+        };
+        self.wgpu_instance = Some(wgpu_instance);
+        self.adapter = Some(Arc::clone(&adapter));
+        self.device = Some(Arc::clone(&device));
+        self.queue = Some(Arc::clone(&queue));
+
+        let Some(chrome) = ChromeRenderer::from_surface(
             Arc::clone(&window),
-            &self.wgpu_instance,
-            &self.adapter,
-            Arc::clone(&self.device),
-            Arc::clone(&self.queue),
+            surface,
+            &adapter,
+            Arc::clone(&device),
+            Arc::clone(&queue),
         ) else {
-            tracing::error!("Failed to initialize chrome renderer");
-            event_loop.exit();
+            self.fail_startup("Failed to initialize chrome renderer");
             return;
         };
 
@@ -1999,8 +2100,14 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             StorageManager::load_site_permissions(&db_path).unwrap_or_default();
 
         let (tx, rx) = crossbeam_channel::unbounded();
+        let wake_proxy = self.wake_proxy.clone();
+        let event_sender = BrowserEventSender::new(tx, move || {
+            if let Some(proxy) = wake_proxy.as_ref() {
+                proxy.wake();
+            }
+        });
         let mut tab_manager = TabManager::new(
-            tx,
+            event_sender,
             rx,
             parent_view,
             rect,
@@ -2020,6 +2127,8 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         self.chrome = Some(chrome);
         self.tab_manager = Some(tab_manager);
         self.storage_handle = Some(storage_handle);
+        self.needs_redraw = true;
+        window.request_redraw();
 
         // The bottom page HUD is drawn by the main chrome renderer in the
         // reserved strip below the CEF child view, so no separate native
@@ -2251,6 +2360,9 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         }
 
         // Let egui consume keyboard/mouse input first
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.needs_redraw = true;
+        }
         let _consumed =
             if let (Some(window), Some(chrome)) = (self.window.as_ref(), self.chrome.as_mut()) {
                 chrome.on_window_event(window, &event)
@@ -2524,15 +2636,11 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             }
         }
 
-        // macOS pumps from a CFRunLoop timer and Windows uses CEF's own
-        // multi-threaded message loop, so only Linux needs the external pump
-        // here. Pumping on Windows can re-enter Win32 dispatch inside winit's
-        // event handler and stall before `tm.tick()` spawns the browser.
-        #[cfg(target_os = "linux")]
-        cef::do_message_loop_work();
-
+        let mut redraw_needed = std::mem::take(&mut self.needs_redraw);
         if let Some(tm) = self.tab_manager.as_mut() {
-            tm.pump_events();
+            if tm.pump_events() {
+                redraw_needed = true;
+            }
             let new_download = tm.consume_download_bubble_request();
             let explicit_downloads_request = tm.consume_downloads_request();
             for notification in tm.consume_download_notifications() {
@@ -2583,13 +2691,27 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             if tm.consume_copy_url_request() {
                 self.chrome_state.request_copy_url();
             }
-            if !self.shutdown_requested {
-                tm.tick();
+            if !self.shutdown_requested && tm.tick() {
+                redraw_needed = true;
             }
             tm.update_chrome_state(&mut self.chrome_state);
             if let Some(active_id) = self.chrome_state.active_tab_id {
                 self.chrome_state.sync_find_result(active_id);
             }
+        }
+
+        // macOS pumps from a CFRunLoop timer. Linux and Windows use CEF's
+        // external pump on the main UI thread; run tab spawns and watchdog work
+        // first so browser creation never waits behind message-loop dispatch.
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        cef::do_message_loop_work();
+
+        if self
+            .chrome
+            .as_mut()
+            .is_some_and(|chrome| chrome.take_due_repaint(std::time::Instant::now()))
+        {
+            redraw_needed = true;
         }
 
         self.request_page_hud_redraw();
@@ -2638,6 +2760,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
 
                 #[cfg(not(target_os = "macos"))]
                 {
+                    self.cef_shutdown_completed = true;
                     cef::shutdown();
                     event_loop.exit();
                     return;
@@ -2645,54 +2768,234 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             }
 
             // Keep ticking until every on_before_close callback has been observed.
+            #[cfg(target_os = "windows")]
+            {
+                // Bound shutdown wait ticks without busy-spinning the full
+                // window redraw at display refresh rate.
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                    shutdown_poll_deadline(std::time::Instant::now()),
+                ));
+            }
+            #[cfg(not(target_os = "windows"))]
             if let Some(window) = self.window.as_ref() {
                 window.request_redraw();
             }
             return;
         }
 
-        // Request a redraw every frame so the chrome stays responsive.
-        if let Some(window) = self.window.as_ref() {
-            window.request_redraw();
+        // On Windows, wait until the next egui repaint deadline or the next
+        // watchdog tick instead of redrawing a full DXGI swapchain frame at
+        // 60 Hz over the CEF child HWND while the chrome is idle. Incoming
+        // BrowserEvents wake the loop immediately through `KasumiEvent::Wake`.
+        #[cfg(target_os = "windows")]
+        {
+            let now = std::time::Instant::now();
+            let repaint_deadline = self
+                .chrome
+                .as_ref()
+                .and_then(|chrome| chrome.next_repaint_deadline());
+            let watchdog_deadline = self
+                .tab_manager
+                .as_ref()
+                .map_or(now + crate::config::TAB_WATCHDOG_TICK_INTERVAL, |tm| {
+                    tm.next_watchdog_deadline()
+                });
+            let deadline = next_loop_deadline(now, repaint_deadline, watchdog_deadline);
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
+            if redraw_needed {
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = redraw_needed;
+            // Request a redraw every frame so the chrome stays responsive.
+            if let Some(window) = self.window.as_ref() {
+                window.request_redraw();
+            }
         }
     }
+}
+
+/// Pick the next event-loop wake deadline on Windows: the earlier of a pending
+/// egui repaint and the watchdog deadline, never in the past.
+#[allow(dead_code)]
+fn next_loop_deadline(
+    now: std::time::Instant,
+    repaint_deadline: Option<std::time::Instant>,
+    watchdog_deadline: std::time::Instant,
+) -> std::time::Instant {
+    let deadline = match repaint_deadline {
+        Some(repaint) if repaint < watchdog_deadline => repaint,
+        _ => watchdog_deadline,
+    };
+    deadline.max(now)
+}
+
+/// Wait deadline for the Windows shutdown loop so pending close callbacks are
+/// polled without spinning past a forgotten `WaitUntil` deadline.
+#[allow(dead_code)]
+fn shutdown_poll_deadline(now: std::time::Instant) -> std::time::Instant {
+    now + std::time::Duration::from_millis(16)
+}
+
+fn init_wgpu_for_window(
+    event_loop: &ActiveEventLoop,
+    window: Arc<Window>,
+) -> Option<(
+    wgpu::Instance,
+    Arc<wgpu::Adapter>,
+    Arc<wgpu::Device>,
+    Arc<wgpu::Queue>,
+    wgpu::Surface<'static>,
+)> {
+    let attempts: &[(wgpu::Backends, bool)] = if cfg!(target_os = "windows") {
+        // Prefer native DX12 on Windows so wgpu never picks up CEF's bundled
+        // vulkan-1.dll / vk_swiftshader.dll from the executable directory, and
+        // fall back to ANGLE/GL (hardware then software) if DX12 is unavailable.
+        &[
+            (wgpu::Backends::DX12, false),
+            (wgpu::Backends::DX12, true),
+            (wgpu::Backends::GL, false),
+            (wgpu::Backends::GL, true),
+        ]
+    } else {
+        &[
+            (wgpu::Backends::all(), false),
+            (wgpu::Backends::all(), true),
+        ]
+    };
+
+    for &(backends, force_fallback) in attempts {
+        let descriptor = wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                event_loop.owned_display_handle(),
+            ))
+        };
+        let instance = wgpu::Instance::new(descriptor);
+        let Ok(surface) = instance.create_surface(Arc::clone(&window)) else {
+            continue;
+        };
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: force_fallback,
+                ..Default::default()
+            }))
+        else {
+            continue;
+        };
+        if surface.get_capabilities(&adapter).formats.is_empty() {
+            continue;
+        }
+        let (device, queue) =
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("kasumi_browser"),
+                required_features: wgpu::Features::empty(),
+                // Use the adapter's actual limits so the surface can match the
+                // physical window size on Retina/HiDPI displays (downlevel_defaults
+                // caps max_texture_dimension_2d at 2048, too small for 2560×1600).
+                required_limits: adapter.limits(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: Default::default(),
+                trace: wgpu::Trace::Off,
+            })) {
+                Ok(dq) => (Arc::new(dq.0), Arc::new(dq.1)),
+                Err(e) => {
+                    tracing::warn!(
+                        "wgpu device request failed for {:?} (fallback={}): {}",
+                        adapter.get_info().backend,
+                        force_fallback,
+                        e
+                    );
+                    continue;
+                }
+            };
+
+        let info = adapter.get_info();
+        tracing::info!(
+            "wgpu adapter: {:?} ({:?}, fallback={})",
+            info.name,
+            info.backend,
+            force_fallback
+        );
+        return Some((instance, Arc::new(adapter), device, queue, surface));
+    }
+
+    None
 }
 
 // ---------------------------------------------------------------------------
 // Runtime paths
 // ---------------------------------------------------------------------------
 
-/// Return a writable application data directory resolved at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimePlatform {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+fn current_runtime_platform() -> RuntimePlatform {
+    if cfg!(target_os = "windows") {
+        RuntimePlatform::Windows
+    } else if cfg!(target_os = "macos") {
+        RuntimePlatform::MacOs
+    } else {
+        RuntimePlatform::Linux
+    }
+}
+
+/// Pure runtime data-directory resolver.
 ///
-/// A development checkout uses `target/` so all generated files stay together.
-/// An installed build must not use the compile-time `CARGO_MANIFEST_DIR`, which
-/// does not exist on the end user's machine (and is a Unix path on Windows).
-fn runtime_data_dir() -> PathBuf {
-    let dev_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target"));
-    if dev_dir.exists() {
-        return dev_dir;
+/// A development checkout uses `target/` only while the running executable
+/// actually lives inside that dev `target/` directory. An installed build
+/// running on a dev machine (where the repo `target/` still exists) therefore
+/// resolves to the per-user directory instead of writing into the repo.
+fn resolve_runtime_data_dir(
+    current_exe: &Path,
+    dev_dir: &Path,
+    platform: RuntimePlatform,
+    env: impl Fn(&str) -> Option<String>,
+) -> PathBuf {
+    if !dev_dir.as_os_str().is_empty()
+        && !current_exe.as_os_str().is_empty()
+        && current_exe.starts_with(dev_dir)
+    {
+        return dev_dir.to_path_buf();
     }
 
-    let base = if cfg!(target_os = "windows") {
-        std::env::var("LOCALAPPDATA")
-            .or_else(|_| std::env::var("APPDATA"))
-            .map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var("HOME")
-            .map(|home| PathBuf::from(home).join("Library").join("Application Support"))
-    } else {
-        std::env::var("XDG_DATA_HOME")
-            .or_else(|_| std::env::var("HOME").map(|home| format!("{home}/.local/share")))
-            .map(PathBuf::from)
+    let non_empty = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+    let base = match platform {
+        RuntimePlatform::Windows => non_empty("LOCALAPPDATA")
+            .or_else(|| non_empty("APPDATA"))
+            .map(PathBuf::from),
+        RuntimePlatform::MacOs => non_empty("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+        }),
+        RuntimePlatform::Linux => non_empty("XDG_DATA_HOME").map(PathBuf::from).or_else(|| {
+            non_empty("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
+        }),
     };
 
     base.map(|path| path.join("KasumiBrowser"))
-        .unwrap_or_else(|_| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(PathBuf::from))
-                .unwrap_or_else(|| PathBuf::from("."))
-        })
+        .unwrap_or_else(|| std::env::temp_dir().join("KasumiBrowser"))
+}
+
+/// Return a writable application data directory resolved at runtime.
+fn runtime_data_dir() -> PathBuf {
+    let current_exe = std::env::current_exe().unwrap_or_default();
+    let dev_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target"));
+    resolve_runtime_data_dir(&current_exe, &dev_dir, current_runtime_platform(), |name| {
+        std::env::var(name).ok()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2782,26 +3085,22 @@ fn main() {
 
     // ── 5. Initialize CEF ────────────────────────────────────────────────────
     let mut settings = cef::Settings::default();
-    // Windows uses CEF's own UI message loop. Calling `do_message_loop_work()`
-    // from winit's `about_to_wait` there re-enters Win32 dispatch and can stall
-    // before TabManager::tick(), leaving the child view black.
-    #[cfg(target_os = "windows")]
-    {
-        settings.external_message_pump = 0;
-        settings.multi_threaded_message_loop = 1;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        settings.external_message_pump = 1;
-        settings.multi_threaded_message_loop = 0;
-    }
+    // All platforms use CEF's external message pump: winit's event loop pumps
+    // CEF from the main UI thread (about_to_wait on Linux/Windows, a run-loop
+    // timer on macOS) so no separate CEF UI thread is created.
+    settings.external_message_pump = 1;
+    settings.multi_threaded_message_loop = 0;
     settings.windowless_rendering_enabled = 0; // native child window, never OSR
+                                               // CEF's sandbox bootstrap/library is not staged in this distribution, so the
+                                               // sandbox stays disabled on every platform (including Windows) until that
+                                               // support is added.
     settings.no_sandbox = 1;
 
-    // Resolve a writable, absolute cache directory at runtime. The compile-time
-    // `target/cef_cache` path only exists in a development checkout, so fall
-    // back to a per-user cache directory for installed builds (which is
-    // essential on Windows, where a Unix-style build path is not absolute).
+    // Resolve a writable, absolute cache directory at runtime. Development
+    // builds running out of the repo `target/` keep caches there; installed
+    // builds (even on a machine with a repo checkout) use a per-user cache
+    // directory, which is essential on Windows where a Unix-style build path
+    // is not absolute.
     let cache_dir = runtime_data_dir().join("cache");
     if let Err(e) = std::fs::create_dir_all(&cache_dir) {
         tracing::warn!("Could not create CEF cache dir: {}", e);
@@ -2872,53 +3171,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     let cef_pump_timer = CefPumpTimer::start();
 
-    // ── 6. Initialize wgpu (blocking — before winit event loop) ─────────────
-    tracing::info!("Initializing wgpu adapter...");
-    let wgpu_instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-
-    // We need an adapter. Because we don't have a surface yet (window not created)
-    // we request with no surface compatibility constraint. This works on macOS/Metal.
-    let adapter =
-        match pollster::block_on(wgpu_instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        })) {
-            Ok(a) => Arc::new(a),
-            Err(e) => {
-                tracing::error!("No suitable wgpu adapter found: {e}");
-                cef::shutdown();
-                std::process::exit(1);
-            }
-        };
-
-    let (device, queue) =
-        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("kasumi_browser"),
-            required_features: wgpu::Features::empty(),
-            // Use the adapter's actual limits so the surface can match the
-            // physical window size on Retina/HiDPI displays (downlevel_defaults
-            // caps max_texture_dimension_2d at 2048, too small for 2560×1600).
-            required_limits: adapter.limits(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: Default::default(),
-            trace: wgpu::Trace::Off,
-        })) {
-            Ok(dq) => (Arc::new(dq.0), Arc::new(dq.1)),
-            Err(e) => {
-                tracing::error!("wgpu device request failed: {}", e);
-                cef::shutdown();
-                std::process::exit(1);
-            }
-        };
-
-    tracing::info!("wgpu adapter: {:?}", adapter.get_info().name);
-
-    // ── 7. Run winit event loop ───────────────────────────────────────────────
+    // ── 6. Run winit event loop (wgpu initializes once the window surface exists)
     let event_loop = match EventLoop::<KasumiEvent>::with_user_event().build() {
         Ok(el) => el,
         Err(e) => {
@@ -2938,7 +3191,8 @@ fn main() {
         tracing::warn!("Native shortcut event proxy was already initialized");
     }
 
-    let mut handler = KasumiBrowserHandler::new(wgpu_instance, adapter, device, queue);
+    let mut handler = KasumiBrowserHandler::new();
+    handler.wake_proxy = Some(WakeProxy(event_loop.create_proxy()));
 
     if let Err(e) = event_loop.run_app(&mut handler) {
         tracing::error!("Event loop error: {}", e);
@@ -2951,8 +3205,16 @@ fn main() {
     std::mem::forget(cef_pump_timer);
 
     #[cfg(not(target_os = "macos"))]
-    cef::shutdown();
+    if !handler.cef_shutdown_completed {
+        handler.cef_shutdown_completed = true;
+        cef::shutdown();
+    }
 
+    let exit_status = handler.exit_status();
+    if exit_status != 0 {
+        tracing::error!("Kasumi Browser exiting with status {exit_status} after startup failure");
+        std::process::exit(exit_status);
+    }
     tracing::info!("Kasumi Browser exiting cleanly");
 }
 
@@ -2961,10 +3223,13 @@ mod tests {
     use super::{
         effective_scale_factor, is_copy_url_shortcut, is_history_shortcut,
         is_new_private_window_shortcut, is_primary_shortcut_modifier, is_print_shortcut,
-        is_quit_shortcut, is_reopen_tab_shortcut, overlay_screen_position, pointer_is_past_rail,
-        reload_shortcut, web_notification_physical_size, BrowserShortcut,
+        is_quit_shortcut, is_reopen_tab_shortcut, next_loop_deadline, overlay_screen_position,
+        pointer_is_past_rail, reload_shortcut, resolve_runtime_data_dir, shutdown_poll_deadline,
+        web_notification_physical_size, BrowserShortcut, RuntimePlatform,
     };
     use crate::config::rail_width;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
     use winit::dpi::{PhysicalPosition, PhysicalSize};
     use winit::keyboard::{Key, ModifiersState};
 
@@ -3344,5 +3609,124 @@ mod tests {
             web_notification_physical_size(f64::NAN),
             PhysicalSize::new(368, 122)
         );
+    }
+
+    #[test]
+    fn runtime_data_dir_uses_dev_target_only_for_executables_inside_it() {
+        let dev_dir = Path::new("/repo/target");
+        let dev_exe = dev_dir.join("debug").join("kasumi-browser");
+        assert_eq!(
+            resolve_runtime_data_dir(&dev_exe, dev_dir, RuntimePlatform::MacOs, |_| Some(
+                "/Users/dev/Library/Application Support".to_string()
+            )),
+            dev_dir.to_path_buf()
+        );
+
+        // A copied/installed executable outside the repo target directory must
+        // use per-user data even though the repo target/ exists on this machine.
+        let installed_exe =
+            Path::new("/Applications/KasumiBrowser.app/Contents/MacOS/kasumi-browser");
+        assert_eq!(
+            resolve_runtime_data_dir(installed_exe, dev_dir, RuntimePlatform::MacOs, |name| (name
+                == "HOME")
+                .then(|| "/Users/dev".to_string())),
+            PathBuf::from("/Users/dev/Library/Application Support/KasumiBrowser")
+        );
+    }
+
+    #[test]
+    fn runtime_data_dir_resolves_per_os_locations_and_env_fallbacks() {
+        let dev_dir = Path::new("/repo/target");
+        let installed_exe = Path::new("/opt/kasumi/kasumi-browser");
+
+        assert_eq!(
+            resolve_runtime_data_dir(installed_exe, dev_dir, RuntimePlatform::Windows, |name| {
+                match name {
+                    "LOCALAPPDATA" => Some("/users/dev/AppData/Local".to_string()),
+                    "APPDATA" => Some("/users/dev/AppData/Roaming".to_string()),
+                    _ => None,
+                }
+            }),
+            PathBuf::from("/users/dev/AppData/Local").join("KasumiBrowser")
+        );
+        assert_eq!(
+            resolve_runtime_data_dir(installed_exe, dev_dir, RuntimePlatform::Windows, |name| {
+                (name == "APPDATA").then(|| "/users/dev/AppData/Roaming".to_string())
+            }),
+            PathBuf::from("/users/dev/AppData/Roaming").join("KasumiBrowser")
+        );
+        assert_eq!(
+            resolve_runtime_data_dir(installed_exe, dev_dir, RuntimePlatform::Linux, |name| {
+                match name {
+                    "XDG_DATA_HOME" => Some("/data".to_string()),
+                    "HOME" => Some("/home/dev".to_string()),
+                    _ => None,
+                }
+            }),
+            PathBuf::from("/data").join("KasumiBrowser")
+        );
+        assert_eq!(
+            resolve_runtime_data_dir(installed_exe, dev_dir, RuntimePlatform::Linux, |name| {
+                (name == "HOME").then(|| "/home/dev".to_string())
+            }),
+            PathBuf::from("/home/dev/.local/share/KasumiBrowser")
+        );
+    }
+
+    #[test]
+    fn runtime_data_dir_falls_back_to_temp_dir_when_env_is_missing() {
+        let dev_dir = Path::new("/repo/target");
+        let installed_exe = Path::new("/opt/kasumi/kasumi-browser");
+        let temp_fallback = std::env::temp_dir().join("KasumiBrowser");
+        for platform in [
+            RuntimePlatform::Windows,
+            RuntimePlatform::MacOs,
+            RuntimePlatform::Linux,
+        ] {
+            assert_eq!(
+                resolve_runtime_data_dir(installed_exe, dev_dir, platform, |_| None),
+                temp_fallback
+            );
+            assert_eq!(
+                resolve_runtime_data_dir(installed_exe, dev_dir, platform, |_| Some(
+                    "   ".to_string()
+                )),
+                temp_fallback
+            );
+        }
+    }
+
+    #[test]
+    fn loop_deadline_takes_earlier_of_repaint_and_watchdog() {
+        let now = Instant::now();
+        let watchdog = now + Duration::from_secs(1);
+        let repaint = now + Duration::from_millis(50);
+        assert_eq!(next_loop_deadline(now, Some(repaint), watchdog), repaint);
+        assert_eq!(next_loop_deadline(now, None, watchdog), watchdog);
+        assert_eq!(
+            next_loop_deadline(now, Some(now + Duration::from_secs(5)), watchdog),
+            watchdog
+        );
+        assert_eq!(
+            next_loop_deadline(now, Some(now - Duration::from_secs(1)), watchdog),
+            now
+        );
+    }
+
+    #[test]
+    fn shutdown_poll_deadline_waits_sixteen_milliseconds() {
+        let now = Instant::now();
+        assert_eq!(shutdown_poll_deadline(now), now + Duration::from_millis(16));
+    }
+
+    #[test]
+    fn startup_failure_marks_handler_for_teardown_and_nonzero_exit() {
+        let mut handler = super::KasumiBrowserHandler::new();
+        assert_eq!(handler.exit_status(), 0);
+        handler.fail_startup("simulated wgpu failure");
+        assert!(handler.startup_failed);
+        assert!(handler.shutdown_requested);
+        assert!(handler.needs_redraw);
+        assert_eq!(handler.exit_status(), 1);
     }
 }

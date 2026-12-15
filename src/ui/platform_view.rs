@@ -220,9 +220,13 @@ mod win {
     use std::ffi::c_void;
 
     use super::ContentRect;
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND};
 
     /// Reparent and position the CEF child `HWND`.
+    ///
+    /// CEF uses `external_message_pump = 1`, so the CEF browser runs on the
+    /// same main UI thread as winit. Positioning is therefore synchronous and
+    /// must check Win32 results instead of hiding failures.
     ///
     /// # Safety
     /// `parent` and `child` must be valid, live Win32 window handles.
@@ -238,15 +242,29 @@ mod win {
         let (parent_hwnd, cef_hwnd): (HWND, HWND) = (parent, child);
         let (x, y, width, height) = rect.to_physical();
         unsafe {
-            SetParent(cef_hwnd, parent_hwnd);
-            MoveWindow(
+            if GetParent(cef_hwnd) != parent_hwnd {
+                SetLastError(0);
+                let previous_parent = SetParent(cef_hwnd, parent_hwnd);
+                if previous_parent.is_null() {
+                    let error = GetLastError();
+                    if error != 0 {
+                        return Err(format!("SetParent failed (Win32 error {error})"));
+                    }
+                }
+            }
+            let positioned = SetWindowPos(
                 cef_hwnd,
+                HWND_TOP,
                 x as i32,
                 y as i32,
-                width as i32,
-                height as i32,
-                1, // repaint
+                width.max(1) as i32,
+                height.max(1) as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            if positioned == 0 {
+                let error = GetLastError();
+                return Err(format!("SetWindowPos failed (Win32 error {error})"));
+            }
             ShowWindow(cef_hwnd, SW_SHOW);
         }
         Ok(())
@@ -261,7 +279,19 @@ mod win {
         }
         let (x, y, width, height) = rect.to_physical();
         unsafe {
-            MoveWindow(child, x as i32, y as i32, width as i32, height as i32, 1);
+            let positioned = SetWindowPos(
+                child,
+                std::ptr::null_mut(),
+                x as i32,
+                y as i32,
+                width.max(1) as i32,
+                height.max(1) as i32,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            if positioned == 0 {
+                let error = GetLastError();
+                return Err(format!("SetWindowPos failed (Win32 error {error})"));
+            }
         }
         Ok(())
     }
@@ -292,7 +322,6 @@ mod win {
         }
     }
 }
-
 // ---------------------------------------------------------------------------
 // Linux (X11)
 // ---------------------------------------------------------------------------

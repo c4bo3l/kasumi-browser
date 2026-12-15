@@ -8,12 +8,12 @@ use crate::browser::notifications::{
     NOTIFICATION_SHOW_CONSOLE_PREFIX,
 };
 use crate::events::{
-    BrowserEvent, BrowserShortcut, DownloadEngine, DownloadInfo, DownloadState,
+    BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine, DownloadInfo, DownloadState,
     MediaAccessPermissions, MediaPermissionCallback, PrintOptions, WebNotification,
     DISPLAY_MEDIA_CONSOLE_PREFIX,
 };
 use cef::*;
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -62,7 +62,7 @@ impl SharedDownloadPreferences {
 wrap_life_span_handler! {
     pub struct TabLifeSpanHandler {
         tab_id: u64,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
     }
 
     impl LifeSpanHandler {
@@ -203,7 +203,7 @@ fn media_permissions_for_prompt_types(requested: u32) -> Option<u32> {
 /// that Kasumi owns the prompt, so no Chrome-runtime or Alloy fallback UI runs.
 fn send_media_permission_request(
     tab_id: u64,
-    event_sender: &Sender<BrowserEvent>,
+    event_sender: &BrowserEventSender,
     origin: String,
     permissions: u32,
     callback: MediaPermissionCallback,
@@ -241,7 +241,7 @@ fn send_media_permission_request(
 wrap_permission_handler! {
     pub struct TabPermissionHandler {
         tab_id: u64,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
     }
 
     impl PermissionHandler {
@@ -326,7 +326,7 @@ wrap_permission_handler! {
 wrap_load_handler! {
     pub struct TabLoadHandler {
         tab_id: u64,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
     }
 
     impl LoadHandler {
@@ -399,7 +399,7 @@ wrap_load_handler! {
 wrap_find_handler! {
     pub struct TabFindHandler {
         tab_id: u64,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
     }
 
     impl FindHandler {
@@ -426,7 +426,7 @@ wrap_find_handler! {
 wrap_display_handler! {
     pub struct TabDisplayHandler {
         tab_id: u64,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
     }
 
     impl DisplayHandler {
@@ -758,7 +758,7 @@ fn browser_shortcut_from_char(
 
 fn handle_pre_key_event(
     tab_id: u64,
-    event_sender: &Sender<BrowserEvent>,
+    event_sender: &BrowserEventSender,
     event: Option<&KeyEvent>,
 ) -> i32 {
     let Some(event) = event else {
@@ -873,7 +873,7 @@ fn snapshot_download(
 wrap_download_handler! {
     pub struct TabDownloadHandler {
         tab_id: u64,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
         download_preferences: SharedDownloadPreferences,
     }
 
@@ -954,7 +954,7 @@ wrap_download_handler! {
 wrap_keyboard_handler! {
     pub struct TabKeyboardHandler {
         tab_id: u64,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
     }
 
     impl KeyboardHandler {
@@ -996,7 +996,7 @@ wrap_keyboard_handler! {
 wrap_context_menu_handler! {
     pub struct TabContextMenuHandler {
         tab_id: u64,
-        event_sender: Sender<BrowserEvent>,
+        event_sender: BrowserEventSender,
     }
 
     impl ContextMenuHandler {
@@ -1083,7 +1083,7 @@ wrap_client! {
 
 pub fn create_tab_client(
     tab_id: u64,
-    event_sender: Sender<BrowserEvent>,
+    event_sender: BrowserEventSender,
     adblock_engine: std::sync::Arc<adblock::Engine>,
     adblock_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     download_preferences: SharedDownloadPreferences,
