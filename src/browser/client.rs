@@ -337,6 +337,13 @@ wrap_load_handler! {
             can_go_back: i32,
             can_go_forward: i32,
         ) {
+            tracing::info!(
+                "CEF loading state for tab {}: loading={} back={} forward={}",
+                self.tab_id,
+                is_loading != 0,
+                can_go_back != 0,
+                can_go_forward != 0
+            );
             let _ = self.event_sender.send(BrowserEvent::LoadingStateChange {
                 tab_id: self.tab_id,
                 is_loading: is_loading != 0,
@@ -358,6 +365,12 @@ wrap_load_handler! {
                 return;
             }
             let url = CefStringUtf16::from(&frame.url()).to_string();
+            tracing::info!(
+                "CEF main-frame load ended for tab {}: {} (status {})",
+                self.tab_id,
+                url,
+                _http_status_code
+            );
             if !(url.starts_with("http://")
                 || url.starts_with("https://")
                 || url.starts_with("file://"))

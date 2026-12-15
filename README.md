@@ -263,6 +263,8 @@ CI runs the same checks on macOS 15 Intel, Windows, and Linux, plus a Windows in
 
 ## Known issues
 
+On Windows, the floating command palette (`Cmd/Ctrl+K` or `Cmd/Ctrl+L`) currently does not open; the native transparent-overlay activation path still needs work.
+
 Windows and Linux native child-view, tooltip, download, bookmark, history-manager, media-permission, website-notification, find-in-page, printing, and browser-import flows still need hands-on verification. Linux printing also needs a desktop check with real CUPS destinations; it is implemented with a CEF `PrintHandler`, Kasumi's native print panel, and `lp`/`lpstat` spooling. Browser import needs confirmation against real Chrome, Edge, Firefox, and Safari profiles; Safari history is intentionally unsupported.
 
 ## Roadmap

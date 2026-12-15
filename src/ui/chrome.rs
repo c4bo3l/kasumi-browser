@@ -1872,6 +1872,10 @@ pub struct ChromeRenderer {
     max_texture_dim: u32,
     /// Next instant at which egui requested a repaint (e.g. loading spinner).
     next_repaint_at: Option<Instant>,
+    /// Lower bound between animation repaints; raised for software adapters so
+    /// a loading spinner cannot force full-window software rasterization at
+    /// display refresh rate.
+    min_repaint_interval: Duration,
 }
 
 /// Repaint delay at or above which Chrome treats the request as "no timed
@@ -1879,15 +1883,29 @@ pub struct ChromeRenderer {
 /// loop from scheduling far-future wakeups that overflow platform timers.
 const MAX_TIMED_REPAINT_DELAY: Duration = Duration::from_secs(3600);
 
-/// Convert an egui `repaint_delay` into an absolute deadline.
-fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
-    if delay.is_zero() {
-        Some(now)
-    } else if delay < MAX_TIMED_REPAINT_DELAY {
-        now.checked_add(delay)
+/// Convert an egui `repaint_delay` into an absolute deadline, clamping
+/// immediate/short animation requests to `min_interval` on software adapters.
+fn repaint_deadline_with_interval(
+    now: Instant,
+    delay: Duration,
+    min_interval: Duration,
+) -> Option<Instant> {
+    let delay = if delay < MAX_TIMED_REPAINT_DELAY {
+        if delay.is_zero() {
+            min_interval
+        } else {
+            delay.max(min_interval)
+        }
     } else {
-        None
-    }
+        return None;
+    };
+    now.checked_add(delay)
+}
+
+/// Convert an egui `repaint_delay` into an absolute deadline.
+#[cfg(test)]
+fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
+    repaint_deadline_with_interval(now, delay, Duration::ZERO)
 }
 
 /// Consume a repaint deadline once it has arrived.
@@ -1969,7 +1987,19 @@ impl ChromeRenderer {
             favicon_textures: HashMap::new(),
             max_texture_dim: max_tex,
             next_repaint_at: Some(Instant::now()),
+            min_repaint_interval: Duration::ZERO,
         })
+    }
+
+    /// Throttle animation repaints when the wgpu adapter is software-rendered
+    /// (for example WARP/SwiftShader inside a VM) so loading spinners do not
+    /// consume a full CPU core presenting the whole window every frame.
+    pub fn set_software_rendering(&mut self, software: bool) {
+        self.min_repaint_interval = if software {
+            Duration::from_millis(100)
+        } else {
+            Duration::ZERO
+        };
     }
 
     /// Returns `true` once when an egui-requested repaint deadline has arrived.
@@ -2024,7 +2054,8 @@ impl ChromeRenderer {
             .get(&egui::ViewportId::ROOT)
             .map(|output| output.repaint_delay)
             .unwrap_or(Duration::MAX);
-        self.next_repaint_at = repaint_deadline(now, delay);
+        self.next_repaint_at =
+            repaint_deadline_with_interval(now, delay, self.min_repaint_interval);
 
         self.egui_state
             .handle_platform_output(window, full_output.platform_output.clone());
@@ -11388,6 +11419,28 @@ mod tests {
         );
         assert_eq!(repaint_deadline(now, Duration::from_secs(3600)), None);
         assert_eq!(repaint_deadline(now, Duration::MAX), None);
+    }
+
+    #[test]
+    fn software_rendering_clamps_animation_repaints() {
+        let now = Instant::now();
+        let min = Duration::from_millis(100);
+        assert_eq!(
+            super::repaint_deadline_with_interval(now, Duration::ZERO, min),
+            now.checked_add(min)
+        );
+        assert_eq!(
+            super::repaint_deadline_with_interval(now, Duration::from_millis(10), min),
+            now.checked_add(min)
+        );
+        assert_eq!(
+            super::repaint_deadline_with_interval(now, Duration::from_millis(100), min),
+            now.checked_add(Duration::from_millis(100))
+        );
+        assert_eq!(
+            super::repaint_deadline_with_interval(now, Duration::MAX, min),
+            None
+        );
     }
 
     #[test]

@@ -38,7 +38,7 @@ Every single commit must honor three non-negotiable engineering goals:
 
 ### 2.2 Code Quality & Rust Best Practices
 - **No `.unwrap()` or `.expect()` in runtime/FFI paths:** Handle missing `Option`s or FFI errors gracefully with `tracing::warn!` / `tracing::error!`.
-- **No blocking the `winit` event loop:** Pump CEF via `cef::do_message_loop_work()` (with `external_message_pump: 1`) on `Event::AboutToWait` / timer ticks—never spawn a separate OS thread to pump CEF UI work.
+- **No blocking the `winit` event loop:** Pump CEF on the platform UI thread. Linux uses `cef::do_message_loop_work()` (with `external_message_pump: 1`) on `Event::AboutToWait`; macOS uses a main-thread CFRunLoop timer; Windows uses CEF's multi-threaded message loop because pumping from winit re-enters Win32 dispatch and stalls browser creation. Never spawn a separate OS thread to pump CEF UI work.
 - **Keep dependencies lean:** Do not add heavy async web frameworks, ORMs, or redundant crates beyond what is specified in `Cargo.toml`.
 
 ### 2.3 Versioning Discipline (MANDATORY)
@@ -224,7 +224,7 @@ pub struct Tab {
   - Collapsed rail: `RAIL_WIDTH_COLLAPSED = 44.0` px favicon-only strip with clickable tab icons and active-tab indicator.
   - Command palette: `COMMAND_PALETTE_WIDTH = 560.0` px, top offset `72.0` px.
   - CEF Child Viewport Rect: `x = rail_width`, `y = 0`, `width = logical_window_width - rail_width`, `height = logical_window_height`.
-  - macOS `NSView` frames and CEF `WindowInfo.bounds` use these logical values directly. Windows `HWND` and X11 APIs convert the logical rect to physical pixels with `scale_factor`.
+  - macOS `NSView` frames use these logical values directly. CEF `WindowInfo.bounds` on Windows and Linux is in physical pixels, as are the Windows `HWND` and X11 APIs, so convert the logical rect with `scale_factor`.
   - While the command palette is open, show it in a transparent, always-on-top native overlay window so the page stays visible behind it; primary clicks outside the palette card dismiss the overlay and the browser keeps running. Rail tooltips use a separate transparent, click-through native overlay so they render above the page beside the hovered row without blocking page input.
   - Rail icons use the Material Symbols icon font pinned to the egui 0.30-compatible release.
 - **UI Elements in `egui`:**
@@ -278,7 +278,7 @@ Complete one phase at a time. Run `cargo check` after every phase and resolve al
 
 - **Phase 1: Core Skeleton, `mimalloc`, & CEF Subprocess Entry**
   - Create `Cargo.toml`, `src/config.rs`, `src/events.rs`, `src/app/flags.rs`, `src/app/mod.rs`, and `src/main.rs`.
-  - Ensure `cef::execute_process()` runs first and `cef::initialize()` succeeds with `external_message_pump: 1`.
+  - Ensure `cef::execute_process()` runs first and `cef::initialize()` succeeds with the platform message-loop settings: external pump on macOS/Linux, CEF multi-threaded message loop on Windows.
 - **Phase 2: `winit` + `wgpu` + `egui` Shell & Native Child Window Embedding**
   - Implement `src/ui/platform_view.rs` (`show_view`, `hide_view`, `resize_view` for Windows `HWND`, macOS `NSView`, and Linux `X11`).
   - Implement `src/ui/chrome.rs` rendering the tab bar and omnibox in the top `76px`, and embed the active CEF browser below `y = 76px`.

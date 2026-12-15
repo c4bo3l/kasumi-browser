@@ -281,15 +281,20 @@ pub fn should_hibernate_tab(
     }
 }
 
-/// CEF `WindowInfo.bounds` uses logical DIPs on every platform. Platform view
-/// APIs (Windows `SetWindowPos`, X11 configure) convert logical rects to
-/// physical pixels themselves; converting here would double-scale on HiDPI.
+/// CEF creates the native child window with `CreateWindowEx` on Windows and
+/// X11, both of which take physical pixels. macOS `NSView` frames take logical
+/// points. `WindowInfo.bounds` is only the initial size; platform view
+/// positioning converts the same way so later resizes stay aligned.
 fn cef_window_bounds(rect: ContentRect) -> cef::Rect {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let (x, y, width, height) = rect.to_physical();
+    #[cfg(target_os = "macos")]
+    let (x, y, width, height) = (rect.x, rect.y, rect.width.max(1), rect.height.max(1));
     cef::Rect {
-        x: rect.x as i32,
-        y: rect.y as i32,
-        width: rect.width.max(1) as i32,
-        height: rect.height.max(1) as i32,
+        x: x as i32,
+        y: y as i32,
+        width: width.max(1) as i32,
+        height: height.max(1) as i32,
     }
 }
 
@@ -3884,6 +3889,7 @@ impl TabManager {
                 }
             }
             BrowserEvent::BrowserCreated { tab_id, browser } => {
+                tracing::info!("CEF browser created for tab {tab_id}");
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.browser = Some(browser);
                 }
@@ -5738,7 +5744,7 @@ mod tests {
     }
 
     #[test]
-    fn cef_browser_bounds_stay_logical_at_high_dpi() {
+    fn cef_browser_bounds_use_native_pixels_at_high_dpi() {
         let rect = ContentRect {
             x: 208,
             y: 0,
@@ -5747,6 +5753,12 @@ mod tests {
             scale_factor: 1.5,
         };
         let bounds = cef_window_bounds(rect);
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (312, 0, 1278, 1140)
+        );
+        #[cfg(target_os = "macos")]
         assert_eq!(
             (bounds.x, bounds.y, bounds.width, bounds.height),
             (208, 0, 852, 760)

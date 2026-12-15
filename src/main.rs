@@ -2035,7 +2035,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         self.device = Some(Arc::clone(&device));
         self.queue = Some(Arc::clone(&queue));
 
-        let Some(chrome) = ChromeRenderer::from_surface(
+        let Some(mut chrome) = ChromeRenderer::from_surface(
             Arc::clone(&window),
             surface,
             &adapter,
@@ -2045,6 +2045,15 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             self.fail_startup("Failed to initialize chrome renderer");
             return;
         };
+        let adapter_info = adapter.get_info();
+        let software_renderer = is_software_adapter(adapter_info.device_type, &adapter_info.name);
+        chrome.set_software_rendering(software_renderer);
+        if software_renderer {
+            tracing::info!(
+                "Software wgpu adapter detected ({}); throttling chrome animation repaints",
+                adapter_info.name
+            );
+        }
 
         // Follow the OS appearance and stored preferences from the very first
         // frame, not only after the first `ThemeChanged` event arrives.
@@ -2700,10 +2709,9 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             }
         }
 
-        // macOS pumps from a CFRunLoop timer. Linux and Windows use CEF's
-        // external pump on the main UI thread; run tab spawns and watchdog work
-        // first so browser creation never waits behind message-loop dispatch.
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        // macOS pumps from a CFRunLoop timer and Windows uses CEF's own
+        // multi-threaded message loop. Only Linux uses the external pump here.
+        #[cfg(target_os = "linux")]
         cef::do_message_loop_work();
 
         if self
@@ -2840,6 +2848,25 @@ fn next_loop_deadline(
 #[allow(dead_code)]
 fn shutdown_poll_deadline(now: std::time::Instant) -> std::time::Instant {
     now + std::time::Duration::from_millis(16)
+}
+
+/// Software adapters (WARP, SwiftShader, llvmpipe, Microsoft Basic Render
+/// Driver) rasterize full-window frames on the CPU, so animation repaints need
+/// to be throttled to keep a VM responsive.
+fn is_software_adapter(device_type: wgpu::DeviceType, adapter_name: &str) -> bool {
+    if matches!(device_type, wgpu::DeviceType::Cpu) {
+        return true;
+    }
+    let name = adapter_name.to_ascii_lowercase();
+    [
+        "warp",
+        "basic render",
+        "swiftshader",
+        "llvmpipe",
+        "software",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
 }
 
 fn init_wgpu_for_window(
@@ -3085,11 +3112,20 @@ fn main() {
 
     // ── 5. Initialize CEF ────────────────────────────────────────────────────
     let mut settings = cef::Settings::default();
-    // All platforms use CEF's external message pump: winit's event loop pumps
-    // CEF from the main UI thread (about_to_wait on Linux/Windows, a run-loop
-    // timer on macOS) so no separate CEF UI thread is created.
-    settings.external_message_pump = 1;
-    settings.multi_threaded_message_loop = 0;
+    // Windows uses CEF's multi-threaded message loop. Winit's about_to_wait
+    // runs inside its Win32 dispatch, and CefDoMessageLoopWork re-enters that
+    // dispatch: the browser is queued but never created, leaving a blank child
+    // view. macOS pumps from a CFRunLoop timer and Linux uses the external pump.
+    #[cfg(target_os = "windows")]
+    {
+        settings.external_message_pump = 0;
+        settings.multi_threaded_message_loop = 1;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        settings.external_message_pump = 1;
+        settings.multi_threaded_message_loop = 0;
+    }
     settings.windowless_rendering_enabled = 0; // native child window, never OSR
                                                // CEF's sandbox bootstrap/library is not staged in this distribution, so the
                                                // sandbox stays disabled on every platform (including Windows) until that
@@ -3223,9 +3259,9 @@ mod tests {
     use super::{
         effective_scale_factor, is_copy_url_shortcut, is_history_shortcut,
         is_new_private_window_shortcut, is_primary_shortcut_modifier, is_print_shortcut,
-        is_quit_shortcut, is_reopen_tab_shortcut, next_loop_deadline, overlay_screen_position,
-        pointer_is_past_rail, reload_shortcut, resolve_runtime_data_dir, shutdown_poll_deadline,
-        web_notification_physical_size, BrowserShortcut, RuntimePlatform,
+        is_quit_shortcut, is_reopen_tab_shortcut, is_software_adapter, next_loop_deadline,
+        overlay_screen_position, pointer_is_past_rail, reload_shortcut, resolve_runtime_data_dir,
+        shutdown_poll_deadline, web_notification_physical_size, BrowserShortcut, RuntimePlatform,
     };
     use crate::config::rail_width;
     use std::path::{Path, PathBuf};
@@ -3717,6 +3753,30 @@ mod tests {
     fn shutdown_poll_deadline_waits_sixteen_milliseconds() {
         let now = Instant::now();
         assert_eq!(shutdown_poll_deadline(now), now + Duration::from_millis(16));
+    }
+
+    #[test]
+    fn software_adapters_are_detected_for_animation_throttling() {
+        assert!(is_software_adapter(
+            wgpu::DeviceType::Cpu,
+            "Microsoft Basic Render Driver"
+        ));
+        assert!(is_software_adapter(
+            wgpu::DeviceType::Other,
+            "ANGLE (Google, Vulkan 1.3 SwiftShader)"
+        ));
+        assert!(is_software_adapter(
+            wgpu::DeviceType::VirtualGpu,
+            "llvmpipe"
+        ));
+        assert!(!is_software_adapter(
+            wgpu::DeviceType::DiscreteGpu,
+            "NVIDIA GeForce RTX 4070"
+        ));
+        assert!(!is_software_adapter(
+            wgpu::DeviceType::IntegratedGpu,
+            "Apple M3"
+        ));
     }
 
     #[test]

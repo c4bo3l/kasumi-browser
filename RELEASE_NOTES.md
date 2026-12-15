@@ -34,12 +34,19 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - Windows builds are marked with the GUI `windows_subsystem` attribute in release builds so no console window is attached.
 - The installer `UninstallString`, `QuietUninstallString`, and `InstallLocation` registry values are quoted, handling install paths with spaces; the uninstaller keeps shortcuts/registry intact when program deletion fails so it can be retried.
 - macOS/Linux behavior for CEF pumping and per-frame chrome redraw is preserved.
+- Windows CEF now uses CEF's multi-threaded message loop; the previous external-pump path re-entered winit's Win32 dispatch and never created the browser. Child-view show/resize/hide calls are asynchronous across the CEF UI thread, and CEF `WindowInfo.bounds` uses physical pixels so HiDPI displays no longer under-size the child view over the rail.
+- Software wgpu adapters (WARP, SwiftShader, llvmpipe, Microsoft Basic Render Driver) throttle chrome animation repaints to 10 fps, preventing a spinning loader from consuming a full CPU core in a VM.
+- Added startup/CEF lifecycle diagnostics for Windows troubleshooting.
+
+### Known issue
+
+- The Windows command palette (`Cmd/Ctrl+K` or `Cmd/Ctrl+L`) does not open yet; the transparent overlay activation path remains under investigation.
 
 ### Verification
 
 - `cargo fmt --all -- --check`
 - `cargo check --bins`
-- `cargo test --bins` — 278 browser tests plus 8 bundle tests
+- `cargo test --bins` — 280 browser tests plus 8 bundle tests
 - `makensis -DAPPVERSION=<version> -DSTAGING_DIR=<temporary fixture> installer/kasumi-browser.nsi` — compiled cleanly
 
 ---
