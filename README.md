@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.18.1**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.18.2**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -171,7 +171,7 @@ make windows-staging           # cross-build and populate target/windows-staging
 make windows-installer         # compile from the existing staging directory
 ```
 
-`windows-staging` copies the release executable, CEF runtime DLLs/data, locales, and icon into `target/windows-staging/`. `windows-installer` passes the version from `Cargo.toml` (`-DAPPVERSION=...`) to `installer/kasumi-browser.nsi` and writes `target/kasumi-browser-<version>-setup.exe`.
+`windows-staging` copies the release executable, CEF runtime DLLs/data, locales, icon, and optional `assets/filters` (when present) into `target/windows-staging/`. `windows-installer` passes the version from `Cargo.toml` (`-DAPPVERSION=...`) to `installer/kasumi-browser.nsi` and writes `target/kasumi-browser-<version>-setup.exe`.
 
 The NSIS installer is Unicode, uses the 64-bit registry view, creates all-users Start Menu and Desktop shortcuts, registers a 64-bit Add/Remove Programs entry with quoted `InstallLocation`, `UninstallString`, and `QuietUninstallString` values, and includes an uninstaller. Both install and uninstall refuse to proceed while `kasumi-browser.exe` is running. The uninstaller verifies that program files were removed before deleting shortcuts or registry entries, and asks whether to also remove the current user's data directory (`%LOCALAPPDATA%\KasumiBrowser`). If uninstalling as another administrator, the user-data prompt refers to that administrator profile; end users should run the uninstaller from their own account.
 
@@ -189,7 +189,7 @@ bundle-cef-app \
 open target/release/KasumiBrowser.app
 ```
 
-`cargo run --release --bin bundle` is the in-repo alternative; it writes `target/bundle/kasumi-browser.app`, includes the app icon from `assets/icons/mac/kasumi-browser.icns`, sets both `CFBundleIconFile` and `CFBundleIconName`, and adds camera, microphone, screen-recording, and system-audio usage descriptions to `Info.plist`.
+`cargo run --release --bin bundle` is the in-repo alternative; it writes `target/bundle/kasumi-browser.app`, includes the app icon from `assets/icons/mac/kasumi-browser.icns`, copies optional `assets/filters/*.txt` into `Contents/MacOS/assets/filters` when present, sets both `CFBundleIconFile` and `CFBundleIconName`, and adds camera, microphone, screen-recording, and system-audio usage descriptions to `Info.plist`.
 
 For WebRTC tests on macOS, launch the bundled app rather than the bare `target/release/kasumi-browser` binary from a terminal. macOS attributes TCC camera, microphone, screen, and system-audio permissions to the responsible app bundle; running the bare binary can make macOS prompt the terminal or IDE instead. Kasumi's Allow/Deny prompt records the origin decision, releases the CEF media request, and syncs Chromium's own camera/microphone content settings. `getDisplayMedia` opens Kasumi's native source picker because CEF Alloy cannot present Chrome's screen picker inside an embedded native child view on macOS. The chosen display or window is resolved through Chromium's legacy mandatory desktop-capture constraints, which carry the exact `DesktopMediaID` into CEF's media request. If macOS denies system-audio capture, Kasumi retries the share video-only so the selected display or window still works.
 
@@ -281,4 +281,4 @@ curl -Lo assets/filters/easylist.txt https://easylist.to/easylist/easylist.txt
 curl -Lo assets/filters/easyprivacy.txt https://easylist.to/easylist/easyprivacy.txt
 ```
 
-Filters are compiled on startup.
+Filters are compiled on startup. Development builds (`cargo run`/`make dev`) read the repository's `assets/filters/` directory (with a debug-only manifest fallback), while release builds load `assets/filters/` relative to the executable only: `assets/filters` beside `kasumi-browser.exe` on Windows, and `Contents/MacOS/assets/filters` inside `KasumiBrowser.app` on macOS. `make windows-staging` and `make bundle` copy `assets/filters/*.txt` into those locations when the directory exists; copy filter files there manually for other packaging layouts. If no filter files are present, the built-in starter rules remain active.

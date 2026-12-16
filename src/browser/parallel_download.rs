@@ -52,15 +52,27 @@ pub fn plan_segments(total_bytes: i64, max_segments: u8) -> Vec<SegmentRange> {
     ranges
 }
 
+/// Parse `Content-Range: bytes start-end/total` into its range and total.
+pub fn parse_content_range_parts(value: &str) -> Option<(i64, i64, Option<i64>)> {
+    let value = value.trim();
+    let rest = value.strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = start.trim().parse::<i64>().ok()?;
+    let end = end.trim().parse::<i64>().ok()?;
+    let total = if total.trim() == "*" {
+        None
+    } else {
+        Some(total.trim().parse::<i64>().ok()?)
+    };
+    (start >= 0 && end >= start).then_some((start, end, total))
+}
+
 /// Parse `Content-Range: bytes 0-0/1234` into the total resource length.
 pub fn parse_content_range(value: &str) -> Option<i64> {
-    let value = value.trim();
-    let total = value.split('/').next_back()?;
-    if total == "*" {
-        return None;
-    }
-    let total = total.parse::<i64>().ok()?;
-    (total > 0).then_some(total)
+    parse_content_range_parts(value)
+        .and_then(|(_, _, total)| total)
+        .filter(|total| *total > 0)
 }
 
 /// Parse a plain `Content-Length` header.
@@ -92,22 +104,125 @@ pub fn segment_status_is_success(status: i32, ranged: bool) -> bool {
     }
 }
 
-/// Strip any directory component from a server-provided name.
+/// Maximum UTF-8 length of a sanitized download filename. Keeping headroom
+/// under common filesystem limits prevents finalization failures and avoids
+/// path-length attacks from an oversized Content-Disposition name.
+const MAX_SAFE_FILE_NAME_BYTES: usize = 200;
+
+fn is_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD
+            | 0x061C
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+fn truncate_file_name(name: &str) -> String {
+    if name.len() <= MAX_SAFE_FILE_NAME_BYTES {
+        return name.to_string();
+    }
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .filter(|extension| !extension.is_empty() && extension.len() <= 32);
+    let suffix = extension
+        .map(|extension| format!(".{extension}"))
+        .unwrap_or_default();
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("download");
+    let budget = MAX_SAFE_FILE_NAME_BYTES.saturating_sub(suffix.len());
+    let mut truncated_stem = String::new();
+    for ch in stem.chars() {
+        if truncated_stem.len() + ch.len_utf8() > budget {
+            break;
+        }
+        truncated_stem.push(ch);
+    }
+    truncated_stem = truncated_stem
+        .trim_end_matches(|ch| ch == '.' || ch == ' ')
+        .to_string();
+    if truncated_stem.is_empty() {
+        truncated_stem = "download".to_string();
+    }
+    format!("{truncated_stem}{suffix}")
+}
+
+/// Strip directory components and unsafe/ambiguous characters from a
+/// server-provided name. Windows reserved device names, alternate-data-stream
+/// colons, trailing dots/spaces, control and bidi/format characters and shell
+/// metacharacters are neutralized on every platform, and the result is length
+/// bounded.
 pub fn safe_file_name(name: &str) -> String {
     let trimmed = name.trim();
-    let file_name = Path::new(trimmed)
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    let sanitized: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_control()
+                || is_bidi_or_format_char(ch)
+                || matches!(
+                    ch,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '&' | '%' | '^' | '!'
+                )
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let mut cleaned = truncate_file_name(
+        &sanitized
+            .trim_end_matches(|ch| ch == '.' || ch == ' ')
+            .to_string(),
+    );
+    cleaned = cleaned
+        .trim_end_matches(|ch| ch == '.' || ch == ' ')
+        .to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        cleaned = "download".to_string();
+    }
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        cleaned.insert(0, '_');
+    }
+    cleaned
+}
+
+#[cfg(test)]
+pub fn part_path_for(final_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.kasumi.part", final_path.display()))
+}
+
+/// Unique temporary path per download so concurrent same-name downloads can
+/// never truncate or finalize each other's in-progress data.
+pub fn part_path_for_id(final_path: &Path, download_id: u32) -> PathBuf {
+    let file_name = final_path
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("download");
-    if file_name.is_empty() {
-        "download".to_string()
-    } else {
-        file_name.to_string()
+    let unique = format!(".{file_name}.{download_id}.kasumi.part");
+    match final_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(unique),
+        _ => PathBuf::from(unique),
     }
-}
-
-pub fn part_path_for(final_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.kasumi.part", final_path.display()))
 }
 
 /// HTTP(S) downloads can be segmented. CEF keeps ownership of exotic schemes
@@ -125,6 +240,32 @@ enum RequestKind {
     Segment { index: u8, ranged: bool },
 }
 
+/// Validate that a ranged response body's `Content-Range` matches the
+/// requested segment and the total length learned by the probe. A mismatched
+/// or wildcard total must not be accepted as a valid partial body.
+pub fn segment_body_matches(
+    content_range: &str,
+    segment_start: i64,
+    expected_len: i64,
+    expected_total: i64,
+    received: i64,
+) -> bool {
+    let Some((start, end, total)) = parse_content_range_parts(content_range) else {
+        return false;
+    };
+    if start != segment_start
+        || expected_len <= 0
+        || end != segment_start + expected_len - 1
+        || received != expected_len
+    {
+        return false;
+    }
+    match total {
+        Some(total) if total > end => expected_total <= 0 || total == expected_total,
+        _ => false,
+    }
+}
+
 // URLRequest client for the probe and each segment. It only copies bytes into
 // owned events; the `Urlrequest` handle itself lives on the UI thread.
 wrap_urlrequest_client! {
@@ -134,6 +275,8 @@ wrap_urlrequest_client! {
         generation: u64,
         kind: RequestKind,
         segment_start: i64,
+        expected_len: i64,
+        expected_total: i64,
         received: std::cell::Cell<i64>,
     }
 
@@ -183,16 +326,43 @@ wrap_urlrequest_client! {
                     ));
                 }
                 RequestKind::Segment { index, ranged } => {
+                    // A ranged request must actually return a partial body with
+                    // a Content-Range matching the requested segment, and the
+                    // byte count must match the range length. Otherwise a short
+                    // or misaligned 206 could be marked complete and leave
+                    // preallocated zeros in the final file.
+                    let content_range = response
+                        .as_ref()
+                        .map(|value| {
+                            CefString::from(&value.header_by_name(Some(&CefString::from(
+                                "Content-Range",
+                            ))))
+                            .to_string()
+                        })
+                        .unwrap_or_default();
+                    let received = self.received.get();
+                    let body_ok = if ranged {
+                        segment_body_matches(
+                            &content_range,
+                            self.segment_start,
+                            self.expected_len,
+                            self.expected_total,
+                            received,
+                        )
+                    } else {
+                        self.expected_len <= 0 || received == self.expected_len
+                    };
                     // A ranged request must actually return a partial body.
                     // If the server ignored `Range`, restarting as one plain
                     // GET avoids writing overlapping copies of the full file.
-                    let success = succeeded && segment_status_is_success(status, ranged);
+                    let success =
+                        succeeded && segment_status_is_success(status, ranged) && body_ok;
                     let _ = self.event_sender.send(BrowserEvent::ParallelDownload(
                         ParallelDownloadEvent::SegmentComplete {
                             download_id: self.download_id,
                             generation: self.generation,
                             segment_index: index,
-                            received: self.received.get(),
+                            received,
                             success,
                         },
                     ));
@@ -265,6 +435,8 @@ pub fn start_probe(
         generation,
         RequestKind::Probe,
         0,
+        -1,
+        -1,
         std::cell::Cell::new(0),
     );
     new_request(url, "HEAD", None, &mut client, request_context.as_mut())
@@ -279,15 +451,23 @@ pub fn start_segment(
     url: &str,
     segment: SegmentRange,
     index: u8,
+    expected_total: i64,
     mut request_context: Option<RequestContext>,
     ranged: bool,
 ) -> Option<Urlrequest> {
+    let expected_len = if segment.end >= segment.start {
+        segment.end - segment.start + 1
+    } else {
+        -1
+    };
     let mut client = SegmentRequestClient::new(
         event_sender.clone(),
         download_id,
         generation,
         RequestKind::Segment { index, ranged },
         segment.start,
+        expected_len,
+        expected_total,
         std::cell::Cell::new(0),
     );
     new_request(
@@ -313,6 +493,7 @@ enum WriterCommand {
         final_path: PathBuf,
         total_bytes: i64,
         truncate: bool,
+        allow_replace: bool,
     },
     Write {
         download_id: u32,
@@ -335,6 +516,63 @@ struct OpenDownload {
     file: Option<File>,
     part_path: PathBuf,
     final_path: PathBuf,
+    total_bytes: i64,
+    /// Merged, non-overlapping byte ranges successfully written so far.
+    covered: Vec<(i64, i64)>,
+    allow_replace: bool,
+    error: bool,
+}
+
+impl OpenDownload {
+    fn record_coverage(&mut self, offset: i64, len: i64) {
+        if len <= 0 {
+            return;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            self.error = true;
+            return;
+        };
+        if offset < 0 || (self.total_bytes > 0 && end > self.total_bytes) {
+            self.error = true;
+            return;
+        }
+        // Parallel segments must be disjoint; an overlap indicates a
+        // corrupted/restarted request batch.
+        if self
+            .covered
+            .iter()
+            .any(|&(existing_start, existing_end)| offset < existing_end && existing_start < end)
+        {
+            self.error = true;
+            return;
+        }
+        let mut idx = self
+            .covered
+            .partition_point(|&(_, existing_end)| existing_end <= offset);
+        self.covered.insert(idx, (offset, end));
+        if idx > 0 && self.covered[idx - 1].1 == self.covered[idx].0 {
+            self.covered[idx - 1].1 = self.covered[idx].1;
+            self.covered.remove(idx);
+            idx -= 1;
+        }
+        if idx + 1 < self.covered.len() && self.covered[idx].1 == self.covered[idx + 1].0 {
+            self.covered[idx].1 = self.covered[idx + 1].1;
+            self.covered.remove(idx + 1);
+        }
+    }
+
+    fn coverage_is_complete(&self) -> bool {
+        if self.total_bytes > 0 {
+            self.covered.len() == 1
+                && self.covered[0].0 == 0
+                && self.covered[0].1 == self.total_bytes
+        } else {
+            // Unknown total: accept an empty zero-byte file or one contiguous
+            // covered range starting at byte 0 (record_coverage merges adjacent
+            // writes, so any gap leaves more than one interval).
+            self.covered.len() <= 1 && self.covered.first().is_none_or(|range| range.0 == 0)
+        }
+    }
 }
 
 /// Background filesystem actor. Downloads never write from a CEF or winit
@@ -377,6 +615,7 @@ impl DownloadWriter {
         final_path: PathBuf,
         total_bytes: i64,
         truncate: bool,
+        allow_replace: bool,
     ) {
         let _ = self.sender.send(WriterCommand::Start {
             download_id,
@@ -384,6 +623,7 @@ impl DownloadWriter {
             final_path,
             total_bytes,
             truncate,
+            allow_replace,
         });
     }
 
@@ -424,6 +664,41 @@ impl Default for DownloadWriter {
     }
 }
 
+/// Atomically finalize an implicit download without replacing an existing
+/// destination. `hard_link` fails with `AlreadyExists` if another file appears
+/// at the destination during finalization, unlike a check-then-rename race.
+fn finalize_without_overwrite(part_path: &Path, final_path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(part_path, final_path)?;
+    if let Err(error) = std::fs::remove_file(part_path) {
+        tracing::warn!(
+            "Finalized {:?} but could not remove temporary part {:?}: {error}",
+            final_path,
+            part_path
+        );
+    }
+    Ok(())
+}
+
+/// Finalize an explicit Save-As download, replacing the path the user chose
+/// after the overwrite confirmation in the native save dialog.
+fn replace_destination(part_path: &Path, final_path: &Path) -> std::io::Result<()> {
+    match std::fs::rename(part_path, final_path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error) => {
+            // Windows rename does not replace an existing destination file.
+            if final_path.is_file() {
+                std::fs::remove_file(final_path)?;
+                std::fs::rename(part_path, final_path)
+            } else {
+                Err(error)
+            }
+        }
+        #[cfg(not(windows))]
+        Err(error) => Err(error),
+    }
+}
+
 fn run_writer(receiver: Receiver<WriterCommand>, done: Sender<()>, finalized: Sender<(u32, bool)>) {
     let mut downloads: HashMap<u32, OpenDownload> = HashMap::new();
 
@@ -435,11 +710,51 @@ fn run_writer(receiver: Receiver<WriterCommand>, done: Sender<()>, finalized: Se
                 final_path,
                 total_bytes,
                 truncate,
+                allow_replace,
             } => {
+                let paths_valid = !final_path.as_os_str().is_empty()
+                    && final_path.is_absolute()
+                    && !part_path.as_os_str().is_empty()
+                    && part_path.is_absolute();
+                if !paths_valid {
+                    tracing::warn!(
+                        "Refusing download {download_id} with non-absolute paths {part_path:?} -> {final_path:?}"
+                    );
+                    downloads.insert(
+                        download_id,
+                        OpenDownload {
+                            file: None,
+                            part_path,
+                            final_path,
+                            total_bytes: total_bytes.max(0),
+                            covered: Vec::new(),
+                            allow_replace,
+                            error: true,
+                        },
+                    );
+                    continue;
+                }
+                let mut start_error = false;
                 if let Some(parent) = part_path.parent() {
-                    if let Err(error) = std::fs::create_dir_all(parent) {
+                    if let Err(error) = crate::config::create_private_dir_all(parent) {
                         tracing::warn!("Could not create download directory {parent:?}: {error}");
+                        start_error = true;
                     }
+                }
+                if start_error {
+                    downloads.insert(
+                        download_id,
+                        OpenDownload {
+                            file: None,
+                            part_path,
+                            final_path,
+                            total_bytes: total_bytes.max(0),
+                            covered: Vec::new(),
+                            allow_replace,
+                            error: true,
+                        },
+                    );
+                    continue;
                 }
                 if truncate {
                     let _ = std::fs::remove_file(&part_path);
@@ -451,9 +766,11 @@ fn run_writer(receiver: Receiver<WriterCommand>, done: Sender<()>, finalized: Se
                 }
                 match options.open(&part_path) {
                     Ok(file) => {
+                        let mut error = start_error;
                         if truncate && total_bytes > 0 && file.set_len(total_bytes as u64).is_err()
                         {
                             tracing::warn!("Could not preallocate native download file");
+                            error = true;
                         }
                         downloads.insert(
                             download_id,
@@ -461,10 +778,30 @@ fn run_writer(receiver: Receiver<WriterCommand>, done: Sender<()>, finalized: Se
                                 file: Some(file),
                                 part_path,
                                 final_path,
+                                total_bytes: total_bytes.max(0),
+                                covered: Vec::new(),
+                                allow_replace,
+                                error,
                             },
                         );
                     }
-                    Err(error) => tracing::warn!("Could not open {part_path:?}: {error}"),
+                    Err(error) => {
+                        tracing::warn!("Could not open {part_path:?}: {error}");
+                        // Keep an errored entry so Finish reports failure and
+                        // the UI demotes the Completed row to Interrupted.
+                        downloads.insert(
+                            download_id,
+                            OpenDownload {
+                                file: None,
+                                part_path,
+                                final_path,
+                                total_bytes: total_bytes.max(0),
+                                covered: Vec::new(),
+                                allow_replace,
+                                error: true,
+                            },
+                        );
+                    }
                 }
             }
             WriterCommand::Write {
@@ -473,47 +810,68 @@ fn run_writer(receiver: Receiver<WriterCommand>, done: Sender<()>, finalized: Se
                 bytes,
             } => {
                 if let Some(download) = downloads.get_mut(&download_id) {
+                    if download.file.is_none() {
+                        download.error = true;
+                        continue;
+                    }
                     if let Some(file) = download.file.as_mut() {
                         if let Err(error) = file.seek(SeekFrom::Start(offset.max(0) as u64)) {
                             tracing::warn!("Could not seek native download {download_id}: {error}");
+                            download.error = true;
                             continue;
                         }
                         if let Err(error) = file.write_all(&bytes) {
                             tracing::warn!(
                                 "Could not write native download {download_id}: {error}"
                             );
+                            download.error = true;
+                        } else {
+                            download.record_coverage(offset, bytes.len() as i64);
                         }
                     }
                 }
             }
             WriterCommand::Flush { download_id } => {
-                if let Some(file) = downloads
-                    .get_mut(&download_id)
-                    .and_then(|download| download.file.as_mut())
-                {
-                    if let Err(error) = file.flush() {
-                        tracing::warn!("Could not flush native download {download_id}: {error}");
+                if let Some(download) = downloads.get_mut(&download_id) {
+                    let flush_error = match download.file.as_mut() {
+                        Some(file) => file.flush().map_err(|error| {
+                            tracing::warn!(
+                                "Could not flush native download {download_id}: {error}"
+                            );
+                            error
+                        }),
+                        None => Ok(()),
+                    };
+                    if flush_error.is_err() {
+                        download.error = true;
                     }
                 }
             }
             WriterCommand::Finish { download_id } => {
                 if let Some(mut download) = downloads.remove(&download_id) {
                     drop(download.file.take());
-                    let mut finalized_ok =
-                        std::fs::rename(&download.part_path, &download.final_path).is_ok();
-                    if !finalized_ok {
-                        // Windows cannot rename over an existing destination.
-                        if download.final_path.exists() {
-                            let _ = std::fs::remove_file(&download.final_path);
-                        }
-                        match std::fs::rename(&download.part_path, &download.final_path) {
-                            Ok(()) => finalized_ok = true,
-                            Err(error) => tracing::warn!(
+                    let coverage_ok = download.coverage_is_complete();
+                    let mut finalized_ok = !download.error && coverage_ok;
+                    if finalized_ok {
+                        let finalize = if download.allow_replace {
+                            replace_destination(&download.part_path, &download.final_path)
+                        } else {
+                            finalize_without_overwrite(&download.part_path, &download.final_path)
+                        };
+                        if let Err(error) = finalize {
+                            tracing::warn!(
                                 "Could not finalize {:?} from {:?}: {error}",
                                 download.final_path,
                                 download.part_path
-                            ),
+                            );
+                            finalized_ok = false;
                         }
+                    } else {
+                        tracing::warn!(
+                            "Download {download_id} failed finalization (coverage complete: {}, writer error: {})",
+                            coverage_ok,
+                            download.error
+                        );
                     }
                     let _ = finalized.send((download_id, finalized_ok));
                 }
@@ -538,107 +896,5 @@ fn run_writer(receiver: Receiver<WriterCommand>, done: Sender<()>, finalized: Se
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::PARALLEL_DOWNLOAD_SEGMENTS;
-
-    #[test]
-    fn segment_plan_covers_every_byte_exactly_once() {
-        let ranges = plan_segments(1000, 4);
-        assert_eq!(ranges.len(), 4);
-        assert_eq!(ranges.first().unwrap().start, 0);
-        assert_eq!(ranges.last().unwrap().end, 999);
-        let covered: i64 = ranges.iter().map(|range| range.end - range.start + 1).sum();
-        assert_eq!(covered, 1000);
-        for pair in ranges.windows(2) {
-            assert_eq!(pair[0].end + 1, pair[1].start);
-        }
-    }
-
-    #[test]
-    fn degenerate_segment_requests_are_ignored() {
-        // `should_parallelize` keeps sub-threshold files out of this planner;
-        // the planner itself still covers any positive length exactly once.
-        let ranges = plan_segments(3, PARALLEL_DOWNLOAD_SEGMENTS);
-        let covered: i64 = ranges.iter().map(|range| range.end - range.start + 1).sum();
-        assert_eq!(covered, 3);
-        assert!(plan_segments(0, 8).is_empty());
-        assert!(plan_segments(100, 0).is_empty());
-    }
-
-    #[test]
-    fn range_and_length_headers_are_parsed() {
-        assert_eq!(parse_content_range("bytes 0-0/4096"), Some(4096));
-        assert_eq!(parse_content_range("bytes 0-0/*"), None);
-        assert_eq!(parse_content_length(" 2048 "), Some(2048));
-        assert_eq!(parse_content_length("nope"), None);
-    }
-
-    #[test]
-    fn only_byte_ranges_are_parallelized() {
-        assert!(supports_byte_ranges("bytes"));
-        assert!(supports_byte_ranges("none, bytes"));
-        assert!(!supports_byte_ranges("none"));
-        assert!(should_parallelize(206, true, PARALLEL_DOWNLOAD_MIN_BYTES));
-        assert!(!should_parallelize(206, false, PARALLEL_DOWNLOAD_MIN_BYTES));
-        assert!(!should_parallelize(404, true, PARALLEL_DOWNLOAD_MIN_BYTES));
-        assert!(!should_parallelize(
-            206,
-            true,
-            PARALLEL_DOWNLOAD_MIN_BYTES - 1
-        ));
-        assert!(segment_status_is_success(206, true));
-        assert!(!segment_status_is_success(200, true));
-        assert!(segment_status_is_success(200, false));
-        assert!(!segment_status_is_success(404, false));
-    }
-
-    #[test]
-    fn server_file_names_cannot_escape_the_download_directory() {
-        assert_eq!(safe_file_name("archive.zip"), "archive.zip");
-        assert_eq!(safe_file_name("../../etc/passwd"), "passwd");
-        assert_eq!(safe_file_name("  "), "download");
-    }
-
-    #[test]
-    fn only_http_urls_are_segmentable() {
-        assert!(is_segmentable_url("https://example.com/file.zip"));
-        assert!(is_segmentable_url("http://example.com/file.zip"));
-        assert!(!is_segmentable_url("blob:https://example.com/uuid"));
-        assert!(!is_segmentable_url("file:///tmp/file.zip"));
-        assert!(!is_segmentable_url("not a url"));
-    }
-
-    #[test]
-    fn part_path_keeps_the_original_file_name() {
-        let part = part_path_for(Path::new("/Downloads/archive.zip"));
-        assert_eq!(part, PathBuf::from("/Downloads/archive.zip.kasumi.part"));
-    }
-
-    #[test]
-    fn part_writer_finalizes_at_exact_offsets() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        let directory = std::env::temp_dir().join(format!("kasumi-download-writer-{unique}"));
-        let _ = std::fs::create_dir_all(&directory);
-        let final_path = directory.join("blob.bin");
-        let part_path = part_path_for(&final_path);
-
-        let writer = DownloadWriter::new();
-        writer.start(99, part_path.clone(), final_path.clone(), 8, true);
-        writer.write(99, 0, Arc::from(&b"abcd"[..]));
-        writer.write(99, 4, Arc::from(&b"efgh"[..]));
-        writer.flush(99);
-        writer.finish(99);
-        writer.shutdown();
-
-        assert_eq!(
-            std::fs::read(&final_path).expect("finalized file"),
-            b"abcdefgh"
-        );
-        assert!(!part_path.exists());
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-}
+#[path = "parallel_download/tests.rs"]
+mod tests;

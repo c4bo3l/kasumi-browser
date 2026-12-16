@@ -9,9 +9,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
+
+use crate::config::create_private_temp_dir_in;
 
 const MAX_BOOKMARKS: usize = 50_000;
 const MAX_HISTORY: usize = 200_000;
@@ -19,7 +20,6 @@ const MAX_TITLE_LEN: usize = 512;
 const MAX_FOLDER_LEN: usize = 256;
 const MAX_FOLDER_PART_LEN: usize = 64;
 const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Browser vendors whose local profiles Kasumi can read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -604,36 +604,61 @@ fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> Option<St
     object.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+fn copy_private_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(source)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(destination)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()
+}
+
 fn with_readonly_copy<T>(
     path: &Path,
     read: impl FnOnce(&Connection) -> Result<T, String>,
 ) -> Result<T, String> {
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = std::env::temp_dir().join(format!(
-        "kasumi-import-{}-{counter}.sqlite",
-        std::process::id()
-    ));
-    std::fs::copy(path, &temp)
-        .map_err(|error| format!("Could not copy browser database: {error}"))?;
+    let temp_dir = create_private_temp_dir_in(&std::env::temp_dir(), "kasumi-import")
+        .map_err(|error| format!("Could not create private import directory: {error}"))?;
 
-    let result = Connection::open_with_flags(
-        &temp,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| format!("Could not open browser database: {error}"))
-    .and_then(|conn| read(&conn));
+    let temp = temp_dir.join("profile.sqlite");
+    let copy_result = (|| -> std::io::Result<()> {
+        copy_private_file(path, &temp)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            let mut destination = temp.as_os_str().to_os_string();
+            destination.push(suffix);
+            match copy_private_file(&sidecar, &PathBuf::from(destination)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(std::io::Error::new(
+                        error.kind(),
+                        format!("could not copy {}: {error}", sidecar.display()),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })();
+    let result = match copy_result {
+        Ok(()) => Connection::open_with_flags(
+            &temp,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| format!("Could not open browser database: {error}"))
+        .and_then(|conn| read(&conn)),
+        Err(error) => Err(format!("Could not copy browser database: {error}")),
+    };
 
-    remove_temp_db(&temp);
+    let _ = std::fs::remove_dir_all(&temp_dir);
     result
-}
-
-fn remove_temp_db(path: &Path) {
-    let mut suffixes = [String::new(), "-wal".to_string(), "-shm".to_string()];
-    for suffix in &mut suffixes {
-        let mut candidate = path.as_os_str().to_os_string();
-        candidate.push(suffix.as_str());
-        let _ = std::fs::remove_file(PathBuf::from(candidate));
-    }
 }
 
 fn push_bookmark(
@@ -732,144 +757,5 @@ fn now_epoch_secs() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        chrome_time_to_unix, join_folder, parse_chromium_bookmarks, parse_chromium_history,
-        parse_firefox_bookmarks, parse_firefox_history, push_visit, BrowserProfile, BrowserSource,
-        ImportedBrowserData,
-    };
-    use rusqlite::Connection;
-    use std::collections::HashSet;
-
-    #[test]
-    fn chrome_time_converts_from_1601_epoch() {
-        assert_eq!(chrome_time_to_unix(0), 0);
-        assert_eq!(chrome_time_to_unix(11_644_473_600_000_000), 0);
-        assert_eq!(chrome_time_to_unix(13_000_000_000_000_000), 1_355_526_400);
-    }
-
-    #[test]
-    fn parses_chromium_bookmark_tree_and_skips_non_web_urls() {
-        let json = r#"{
-            "roots": {
-                "bookmark_bar": {
-                    "name": "Bookmarks bar",
-                    "type": "folder",
-                    "children": [
-                        {"type": "url", "name": "Rust", "url": "https://www.rust-lang.org/"},
-                        {"type": "folder", "name": "Dev", "children": [
-                            {"type": "url", "name": "Docs", "url": "https://doc.rust-lang.org/book/"},
-                            {"type": "url", "name": "Bad", "url": "javascript:alert(1)"}
-                        ]}
-                    ]
-                }
-            }
-        }"#;
-        let path = std::env::temp_dir().join(format!(
-            "kasumi-import-bookmarks-{}.json",
-            std::process::id()
-        ));
-        std::fs::write(&path, json).expect("write fixture");
-        let bookmarks = parse_chromium_bookmarks(&path).expect("parse bookmarks");
-        std::fs::remove_file(&path).expect("remove fixture");
-
-        assert_eq!(bookmarks.len(), 2);
-        assert_eq!(bookmarks[0].url, "https://www.rust-lang.org/");
-        assert_eq!(bookmarks[0].folder, "Imported Browser / Bookmarks bar");
-        assert_eq!(bookmarks[1].title, "Docs");
-        assert!(bookmarks[1].folder.ends_with("Bookmarks bar / Dev"));
-    }
-
-    #[test]
-    fn parses_chromium_history_and_deduplicates_by_url() {
-        let conn = Connection::open_in_memory().expect("open db");
-        conn.execute_batch(
-            "CREATE TABLE urls (url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
-             INSERT INTO urls VALUES
-               ('https://example.com/', 'Example', 2, 13300000000000000),
-               ('https://example.com/', 'Example Again', 3, 13400000000000000),
-               ('file:///tmp/nope', 'Nope', 1, 13400000000000000);",
-        )
-        .expect("seed db");
-        let history = parse_chromium_history(&conn).expect("parse history");
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].visit_count, 5);
-        assert_eq!(history[0].last_visited, 1_755_526_400);
-    }
-
-    #[test]
-    fn parses_firefox_bookmarks_with_folder_paths() {
-        let conn = Connection::open_in_memory().expect("open db");
-        conn.execute_batch(
-            "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT);
-             CREATE TABLE moz_bookmarks (
-                id INTEGER PRIMARY KEY, parent INTEGER, title TEXT, type INTEGER, fk INTEGER);
-             INSERT INTO moz_places VALUES (1, 'https://example.com/a');
-             INSERT INTO moz_bookmarks VALUES
-                (1, 0, 'menu', 2, NULL),
-                (2, 1, 'Reading', 2, NULL),
-                (3, 2, 'Example', 1, 1);",
-        )
-        .expect("seed db");
-        let bookmarks = parse_firefox_bookmarks(&conn).expect("parse bookmarks");
-        assert_eq!(bookmarks.len(), 1);
-        assert_eq!(bookmarks[0].folder, "Imported Firefox / Reading");
-    }
-
-    #[test]
-    fn parses_firefox_history_with_unix_microseconds() {
-        let conn = Connection::open_in_memory().expect("open db");
-        conn.execute_batch(
-            "CREATE TABLE moz_places (url TEXT, title TEXT, visit_count INTEGER, last_visit_date INTEGER);
-             INSERT INTO moz_places VALUES
-               ('https://example.com/', 'Example', 4, 1700000000000000);",
-        )
-        .expect("seed db");
-        let history = parse_firefox_history(&conn).expect("parse history");
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].visit_count, 4);
-        assert_eq!(history[0].last_visited, 1_700_000_000);
-    }
-
-    #[test]
-    fn folder_joins_are_bounded() {
-        let folder = join_folder("Imported Browser", &["A".repeat(100).into()]);
-        assert!(folder.chars().count() <= 256);
-        assert!(folder.starts_with("Imported Browser / "));
-    }
-
-    #[test]
-    fn canceled_report_is_not_a_success() {
-        let report = super::ImportReport::canceled();
-        assert!(report.canceled);
-        assert!(!report.success());
-        assert!(report.errors.is_empty());
-    }
-
-    #[test]
-    fn imported_data_reports_emptiness() {
-        assert!(ImportedBrowserData::default().is_empty());
-        let mut seen = HashSet::new();
-        let mut data = ImportedBrowserData::default();
-        push_visit(
-            &mut data.history,
-            &mut seen,
-            "https://example.com".to_string(),
-            "Example",
-            1,
-            1,
-        );
-        assert!(!data.is_empty());
-    }
-
-    #[test]
-    fn safari_profiles_have_no_history_path() {
-        let profile = BrowserProfile {
-            source: BrowserSource::Safari,
-            bookmarks_path: None,
-            history_path: None,
-        };
-        assert!(!profile.supports_bookmarks());
-        assert!(!profile.supports_history());
-    }
-}
+#[path = "import/tests.rs"]
+mod tests;

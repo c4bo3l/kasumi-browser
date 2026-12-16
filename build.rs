@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::Command;
 
 /// MSVC-style resource compilers treat a leading `/` as an option, so POSIX
 /// absolute paths cannot be passed as arguments. Cargo runs build scripts from
@@ -15,16 +15,25 @@ fn compiler_arg(path: &Path) -> String {
         .into_owned()
 }
 
-fn try_compile(program: &str, args: &[&str]) -> Option<std::io::Result<ExitStatus>> {
+enum CompileAttempt {
+    Succeeded,
+    Failed(String),
+    NotFound,
+}
+
+fn try_compile(program: &str, args: &[&str]) -> CompileAttempt {
     match Command::new(program).args(args).output() {
-        Ok(output) if output.status.success() => Some(Ok(output.status)),
+        Ok(output) if output.status.success() => CompileAttempt::Succeeded,
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            println!("cargo:warning={program} failed: {}", stderr.trim());
-            Some(Ok(output.status))
+            CompileAttempt::Failed(format!(
+                "{program} exited with {}: {}",
+                output.status,
+                stderr.trim()
+            ))
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => Some(Err(error)),
+        Err(error) if error.kind() == ErrorKind::NotFound => CompileAttempt::NotFound,
+        Err(error) => CompileAttempt::Failed(format!("could not run {program}: {error}")),
     }
 }
 
@@ -61,19 +70,66 @@ fn main() {
 
     let rc_arg = compiler_arg(&rc_path);
     let res_arg = compiler_arg(&res_path);
-    let status = try_compile("llvm-rc", &["/nologo", "/FO", &res_arg, &rc_arg])
-        .or_else(|| try_compile("windres", &["-i", &rc_arg, "-o", &res_arg, "-O", "coff"]))
-        .or_else(|| try_compile("rc", &["/nologo", "/fo", &res_arg, &rc_arg]));
+    let attempts = [
+        (
+            "llvm-rc",
+            vec![
+                "/nologo".to_string(),
+                "/FO".to_string(),
+                res_arg.clone(),
+                rc_arg.clone(),
+            ],
+        ),
+        (
+            "windres",
+            vec![
+                "-i".to_string(),
+                rc_arg.clone(),
+                "-o".to_string(),
+                res_arg.clone(),
+                "-O".to_string(),
+                "coff".to_string(),
+            ],
+        ),
+        (
+            "rc",
+            vec![
+                "/nologo".to_string(),
+                "/fo".to_string(),
+                res_arg.clone(),
+                rc_arg.clone(),
+            ],
+        ),
+    ];
 
-    match status {
-        Some(Ok(status)) if status.success() => {
-            println!(
-                "cargo:rustc-link-arg-bin=kasumi-browser={}",
-                res_path.display()
-            );
+    let mut compiled = false;
+    let mut failures = Vec::new();
+    for (program, args) in attempts {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match try_compile(program, &arg_refs) {
+            CompileAttempt::Succeeded => {
+                compiled = true;
+                break;
+            }
+            CompileAttempt::Failed(error) => {
+                println!("cargo:warning={error}; trying the next resource compiler");
+                failures.push(error);
+            }
+            CompileAttempt::NotFound => {}
         }
-        Some(Ok(status)) => eprintln!("Windows resource compiler failed with {status}"),
-        Some(Err(error)) => eprintln!("Failed to run Windows resource compiler: {error}"),
-        None => eprintln!("No Windows resource compiler found; building without an embedded icon"),
+    }
+
+    if compiled {
+        println!(
+            "cargo:rustc-link-arg-bin=kasumi-browser={}",
+            res_path.display()
+        );
+    } else if failures.is_empty() {
+        eprintln!("No Windows resource compiler found; building without an embedded icon");
+    } else {
+        panic!(
+            "Windows resource compiler failed; fix or install a working compiler:\n{}",
+            failures.join("\n")
+        );
     }
 }

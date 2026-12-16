@@ -9,7 +9,7 @@ ${StrStr}
 ${UnStrStr}
 
 !ifndef APPVERSION
-  !define APPVERSION "0.18.1"
+  !define APPVERSION "0.18.2"
 !endif
 !ifndef STAGING_DIR
   !define STAGING_DIR "target/windows-staging"
@@ -41,6 +41,8 @@ RequestExecutionLevel admin
 !insertmacro MUI_LANGUAGE "English"
 
 Var UserDataDir
+Var PreExistingInstall
+Var InstallDirCreated
 
 Function .onInit
   SetRegView 64
@@ -83,17 +85,55 @@ Section "Kasumi Browser" SecApp
   Call CheckKasumiNotRunning
   SetRegView 64
   SetShellVarContext all
-  SetOutPath "$INSTDIR"
-  File /r "${STAGING_DIR}/*.*"
 
+  ; Detect upgrades before touching files, shortcuts, or registry values so a
+  ; later abort cleans up only state created by a fresh installation.
+  StrCpy $PreExistingInstall "0"
+  ReadRegStr $0 HKLM "${APPREGKEY}" "Install_Dir"
+  StrCmp $0 "" install_check_exe
+    StrCpy $PreExistingInstall "1"
+    Goto install_detect_done
+  install_check_exe:
+  IfFileExists "$INSTDIR\${APPEXE}" 0 install_detect_done
+    StrCpy $PreExistingInstall "1"
+  install_detect_done:
+
+  StrCpy $InstallDirCreated "0"
+  IfFileExists "$INSTDIR\*.*" install_dir_exists
+    StrCpy $InstallDirCreated "1"
+  install_dir_exists:
+
+  SetOutPath "$INSTDIR"
+  ClearErrors
+  File /r "${STAGING_DIR}/*.*"
+  IfErrors 0 install_files_ok
+    MessageBox MB_OK|MB_ICONSTOP "Could not copy Kasumi Browser files to $INSTDIR. Close any running instance or check disk permissions and try again." /SD IDOK
+    Goto install_abort
+  install_files_ok:
+
+  ; Write the uninstaller before creating shortcuts or registry state so a
+  ; failure here leaves no half-registered installation behind.
+  ClearErrors
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  IfErrors 0 install_uninstaller_ok
+    MessageBox MB_OK|MB_ICONSTOP "Could not write the uninstaller to $INSTDIR. Installation aborted." /SD IDOK
+    Goto install_abort
+  install_uninstaller_ok:
+
+  ClearErrors
   CreateDirectory "$SMPROGRAMS\Kasumi Browser"
   CreateShortcut "$SMPROGRAMS\Kasumi Browser\Kasumi Browser.lnk" "$INSTDIR\${APPEXE}" "" "$INSTDIR\${APPEXE}" 0
   CreateShortcut "$DESKTOP\Kasumi Browser.lnk" "$INSTDIR\${APPEXE}"
+  IfErrors 0 install_shortcuts_ok
+    MessageBox MB_OK|MB_ICONSTOP "Could not create Kasumi Browser shortcuts. Installation aborted." /SD IDOK
+    Goto install_abort
+  install_shortcuts_ok:
 
+  ; Add/Remove Programs entry (per-machine, 64-bit registry view). Write
+  ; registry state last so an abort before this point leaves any previous
+  ; registration untouched.
+  ClearErrors
   WriteRegStr HKLM "${APPREGKEY}" "Install_Dir" "$INSTDIR"
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
-
-  ; Add/Remove Programs entry (per-machine, 64-bit registry view)
   WriteRegStr HKLM "${UNINSTALLKEY}" "DisplayName" "${APPNAME}"
   WriteRegStr HKLM "${UNINSTALLKEY}" "DisplayVersion" "${APPVERSION}"
   WriteRegStr HKLM "${UNINSTALLKEY}" "Publisher" "Kasumi"
@@ -103,6 +143,27 @@ Section "Kasumi Browser" SecApp
   WriteRegStr HKLM "${UNINSTALLKEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKLM "${UNINSTALLKEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINSTALLKEY}" "NoRepair" 1
+  IfErrors 0 install_registry_ok
+    MessageBox MB_OK|MB_ICONSTOP "Could not write Kasumi Browser registry entries. Installation aborted." /SD IDOK
+    Goto install_abort
+  install_registry_ok:
+  Goto install_finished
+
+  install_abort:
+  ; On a fresh install remove the files/directory and registration we created.
+  ; On an upgrade leave previous shortcuts, uninstaller, and registration intact.
+  StrCmp $PreExistingInstall "1" install_cleanup_done
+  Delete "$SMPROGRAMS\Kasumi Browser\Kasumi Browser.lnk"
+  RMDir "$SMPROGRAMS\Kasumi Browser"
+  Delete "$DESKTOP\Kasumi Browser.lnk"
+  DeleteRegKey HKLM "${APPREGKEY}"
+  DeleteRegKey HKLM "${UNINSTALLKEY}"
+  Delete "$INSTDIR\Uninstall.exe"
+  StrCmp $InstallDirCreated "1" 0 install_cleanup_done
+  RMDir /r "$INSTDIR"
+  install_cleanup_done:
+  Abort
+  install_finished:
 SectionEnd
 
 Section "Uninstall"

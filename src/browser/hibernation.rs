@@ -25,7 +25,7 @@ use sysinfo::{ProcessesToUpdate, System};
 use crate::browser::favicon::create_favicon_download_callback;
 use crate::browser::find;
 use crate::browser::parallel_download::{
-    self, part_path_for, safe_file_name, DownloadWriter, SegmentRange,
+    self, part_path_for_id, safe_file_name, DownloadWriter, SegmentRange,
 };
 use crate::browser::{adblocker, client, display_capture, print};
 use crate::config::{
@@ -35,10 +35,10 @@ use crate::config::{
     TAB_WATCHDOG_TICK_INTERVAL,
 };
 use crate::events::{
-    normalize_permission_origin, BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine,
-    DownloadInfo, DownloadNotification, DownloadNotificationKind, DownloadState, FindOptions,
-    FindSnippet, MediaAccessPermissions, MediaPermissionCallback, ParallelDownloadEvent,
-    PrintOptions, UiAction, WebNotification,
+    normalize_permission_origin, sanitize_chrome_text, BrowserEvent, BrowserEventSender,
+    BrowserShortcut, DownloadEngine, DownloadInfo, DownloadNotification, DownloadNotificationKind,
+    DownloadState, FindOptions, FindSnippet, MediaAccessPermissions, MediaPermissionCallback,
+    ParallelDownloadEvent, PrintOptions, UiAction, WebNotification,
 };
 use crate::storage::db::{
     BookmarkItem, HistoryItem, SessionTabSnapshot, SitePermission, StorageHandle,
@@ -144,6 +144,37 @@ pub enum TabState {
     Active,
     Background { since: Instant },
     Hibernated,
+}
+
+/// A `BrowserClosed` event may only clear a tab's live handle when CEF
+/// reports the same concrete browser id; a missing id or a stale id from an
+/// older hibernated browser must never clear a newer replacement.
+fn browser_identity_matches(current: Option<i32>, closed: Option<i32>) -> bool {
+    matches!((current, closed), (Some(current), Some(closed)) if current == closed)
+}
+
+/// Whether a close event applies to the tab's current lifecycle state. A stale
+/// close with a different id (or no id) must not discard prompts belonging to
+/// a newer live browser; tabs that already hold no browser handle can safely
+/// drop any leftover prompt state.
+fn browser_close_applies_to_tab(current: Option<i32>, closed: Option<i32>) -> bool {
+    match (current, closed) {
+        (Some(current), Some(closed)) => current == closed,
+        (None, _) => true,
+        (Some(_), None) => false,
+    }
+}
+
+/// Decide whether an asynchronous `BrowserCreated` should be installed.
+/// Late creations for closed tabs, hibernated tabs, or during shutdown must be
+/// closed by the UI thread instead.
+fn browser_created_should_install(
+    shutting_down: bool,
+    tab_exists: bool,
+    tab_has_browser: bool,
+    tab_is_hibernated: bool,
+) -> bool {
+    !shutting_down && tab_exists && !tab_has_browser && !tab_is_hibernated
 }
 
 /// Metadata preserved when a tab is closed so `Cmd/Ctrl+Z` can undo the close.
@@ -347,6 +378,8 @@ struct ParallelRuntime {
     request_url: String,
     final_path: PathBuf,
     part_path: PathBuf,
+    /// Explicit Save-As chose this exact path and the user confirmed overwrite.
+    allow_replace: bool,
     total_bytes: i64,
     ranged: bool,
     /// Incremented whenever a new batch of URLRequests starts. Late callbacks
@@ -408,6 +441,60 @@ struct PendingNotificationPermission {
 struct PendingDisplayMediaPicker {
     tab_id: u64,
     picker: DisplayMediaPicker,
+}
+
+/// Origin- and time-bounded grant created only after the native picker's
+/// JavaScript successfully delivered a chosen source. The small request budget
+/// covers the macOS audio-to-video fallback without authorizing arbitrary later
+/// desktop-capture calls.
+#[derive(Debug, Clone)]
+struct DesktopCaptureAuthorization {
+    origin: String,
+    remaining: u32,
+    expires_at: Instant,
+}
+
+const DESKTOP_CAPTURE_AUTHORIZATION_TTL: Duration = Duration::from_secs(120);
+const DESKTOP_CAPTURE_REQUEST_BUDGET: u32 = 3;
+
+impl DesktopCaptureAuthorization {
+    fn new(origin: String, now: Instant) -> Self {
+        Self {
+            origin,
+            remaining: DESKTOP_CAPTURE_REQUEST_BUDGET,
+            expires_at: now + DESKTOP_CAPTURE_AUTHORIZATION_TTL,
+        }
+    }
+}
+
+/// Consume one request from a tab's desktop-capture authorization. The origin
+/// must still match both the committed document and the media request.
+fn consume_desktop_capture_authorization(
+    authorizations: &mut HashMap<u64, DesktopCaptureAuthorization>,
+    tab_id: u64,
+    request_origin: &str,
+    tab_origin: &str,
+    now: Instant,
+) -> bool {
+    let Some(authorization) = authorizations.get_mut(&tab_id) else {
+        return false;
+    };
+    if now >= authorization.expires_at
+        || authorization.origin != request_origin
+        || authorization.origin != tab_origin
+    {
+        authorizations.remove(&tab_id);
+        return false;
+    }
+    if authorization.remaining == 0 {
+        authorizations.remove(&tab_id);
+        return false;
+    }
+    authorization.remaining -= 1;
+    if authorization.remaining == 0 {
+        authorizations.remove(&tab_id);
+    }
+    true
 }
 
 /// Linux's unresolved native print panel. The CEF callback lives only on the
@@ -621,6 +708,10 @@ pub struct TabManager {
     superseded_cef_downloads: HashSet<u32>,
     /// Live native segmented transfers, keyed by the same id shown in the UI.
     parallel_downloads: HashMap<u32, ParallelRuntime>,
+    /// Downloads whose writer has been asked to finalize and whose UI row is
+    /// waiting for the acknowledgement tick. Pause/resume/cancel are ignored
+    /// until that outcome arrives so the state machine cannot race the rename.
+    finalizing_downloads: HashSet<u32>,
     /// Background filesystem actor. CEF and winit callbacks only queue writes.
     download_writer: DownloadWriter,
     /// Monotonic token for native request batches. Stale CEF URLRequest callbacks
@@ -674,6 +765,14 @@ pub struct TabManager {
     // Download ids originating from incognito tabs. They stay in memory even
     // after the source tab closes so late CEF updates cannot reach SQLite.
     private_download_ids: HashSet<u32>,
+    /// Tab ids that belonged to the incognito workspace at any point this
+    /// session. Kept after the tab closes so late download/popup events cannot
+    /// be misclassified as normal-space traffic.
+    private_tab_ids: HashSet<u64>,
+    /// Origin-bound authorizations created when the user picks a display
+    /// source in the native picker. A desktop-capture media request without an
+    /// outstanding authorization is denied before any prompt is shown.
+    desktop_capture_authorizations: HashMap<u64, DesktopCaptureAuthorization>,
 
     // Unresolved WebRTC permission prompts. Both maps and callbacks live only
     // on the main UI thread; CEF handlers send plain events over crossbeam.
@@ -722,8 +821,14 @@ pub struct TabManager {
     next_find_request_id: u64,
     pending_find_on_wake: HashMap<u64, PendingFindRequest>,
 
-    // Number of `host.close_browser(1)` calls awaiting an `on_before_close` event.
-    pending_browser_closes: u32,
+    // Browser ids whose `host.close_browser(1)` call is awaiting `on_before_close`.
+    pending_browser_closes: HashSet<i32>,
+    // Accepted `browser_host_create_browser` calls whose `BrowserCreated`
+    // event has not arrived yet.
+    pending_browser_creates: u32,
+    // Set during shutdown so late browser events and new spawns are torn down
+    // instead of installing live browsers or mutating persisted state.
+    shutting_down: bool,
 
     // Browser creation is deferred out of winit window-event callbacks. CEF's
     // external message pump re-enters the run loop on macOS, so creating a
@@ -864,6 +969,7 @@ impl TabManager {
             download_callbacks: HashMap::new(),
             superseded_cef_downloads: HashSet::new(),
             parallel_downloads: HashMap::new(),
+            finalizing_downloads: HashSet::new(),
             download_writer: DownloadWriter::new(),
             next_download_generation: 1,
             next_tab_id: 1,
@@ -887,6 +993,8 @@ impl TabManager {
             private_context: None,
             last_normal_workspace_id: active_workspace_id,
             private_download_ids: HashSet::new(),
+            private_tab_ids: HashSet::new(),
+            desktop_capture_authorizations: HashMap::new(),
             pending_media_permissions: HashMap::new(),
             pending_media_permission_queue: VecDeque::new(),
             pending_notification_permissions: HashMap::new(),
@@ -913,7 +1021,9 @@ impl TabManager {
             find_errors: HashMap::new(),
             next_find_request_id: 1,
             pending_find_on_wake: HashMap::new(),
-            pending_browser_closes: 0,
+            pending_browser_closes: HashSet::new(),
+            pending_browser_creates: 0,
+            shutting_down: false,
             pending_browser_spawns: VecDeque::new(),
             pending_navigation_checks: HashMap::new(),
             find_requested: false,
@@ -1128,10 +1238,12 @@ impl TabManager {
     }
 
     fn is_private_tab(&self, tab_id: u64) -> bool {
-        self.tabs
-            .iter()
-            .find(|tab| tab.id == tab_id)
-            .is_some_and(|tab| Self::is_private_workspace(tab.workspace_id))
+        self.private_tab_ids.contains(&tab_id)
+            || self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .is_some_and(|tab| Self::is_private_workspace(tab.workspace_id))
     }
 
     /// Lazily create CEF's in-memory request context. An empty cache path puts
@@ -1279,7 +1391,9 @@ impl TabManager {
         // content settings either. For normal tabs, update Chromium's content
         // settings so the next request for this origin is auto-approved and
         // never produces another one-shot permission prompt callback.
-        if !private {
+        // Only an explicit Allow/Deny may become a Chromium content setting;
+        // a transient dismissal (Escape/click-outside) must leave no rule.
+        if persist && !private {
             let context = tab_id.and_then(|id| self.request_context_for_tab(id));
             sync_media_content_settings(context.as_ref(), &origin, permissions, granted);
         }
@@ -1475,15 +1589,19 @@ impl TabManager {
             self.pending_display_media_queue
                 .retain(|value| value != &token);
         }
+        self.desktop_capture_authorizations.remove(&tab_id);
     }
 
     fn discard_all_display_media(&mut self) {
         self.pending_display_media_pickers.clear();
         self.pending_display_media_queue.clear();
+        self.desktop_capture_authorizations.clear();
     }
 
     /// Resolve the renderer's `getDisplayMedia` Promise with the selected
-    /// Chromium `DesktopMediaID`, or reject it when the user cancels.
+    /// Chromium `DesktopMediaID`, or reject it when the user cancels. Desktop
+    /// capture authorization is granted only after the script is delivered and
+    /// is bound to the tab's current committed origin with a short expiry.
     fn resolve_display_media_picker(&mut self, token: String, device_id: Option<String>) {
         let Some(pending) = self.pending_display_media_pickers.remove(&token) else {
             tracing::warn!("Ignoring stale display media picker {token}");
@@ -1511,9 +1629,41 @@ impl TabManager {
             })
             .is_some();
         if !resolved {
+            self.desktop_capture_authorizations.remove(&pending.tab_id);
             tracing::warn!(
                 "Could not resolve display media picker {token}: tab {} has no live frame",
                 pending.tab_id
+            );
+            return;
+        }
+        self.apply_display_picker_result(pending.tab_id, device_id.as_deref(), true);
+    }
+
+    /// Record the outcome of delivering the picker selection to the renderer.
+    /// Only a live, non-hibernated tab with a committed HTTP(S) origin receives
+    /// an origin-bound authorization; failures/cancels always clear it.
+    fn apply_display_picker_result(
+        &mut self,
+        tab_id: u64,
+        device_id: Option<&str>,
+        resolved: bool,
+    ) {
+        if !resolved || device_id.is_none() {
+            self.desktop_capture_authorizations.remove(&tab_id);
+            return;
+        }
+        let origin = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id && tab.state != TabState::Hibernated)
+            .map(|tab| normalize_permission_origin(&tab.url))
+            .unwrap_or_default();
+        if origin.is_empty() {
+            self.desktop_capture_authorizations.remove(&tab_id);
+        } else {
+            self.desktop_capture_authorizations.insert(
+                tab_id,
+                DesktopCaptureAuthorization::new(origin, Instant::now()),
             );
         }
     }
@@ -1599,10 +1749,47 @@ impl TabManager {
         self.switch_workspace(Workspace::PRIVATE_ID);
     }
 
-    fn unique_download_path(directory: &Path, suggested_name: &str) -> PathBuf {
+    fn path_exists_case_insensitive(path: &Path) -> bool {
+        if path.exists() {
+            return true;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        let target = name.to_string_lossy().to_lowercase();
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().to_lowercase() == target)
+    }
+
+    fn path_is_active_download(&self, candidate: &Path, exclude_download_id: Option<u32>) -> bool {
+        let candidate_key = candidate.to_string_lossy().to_lowercase();
+        self.parallel_downloads.iter().any(|(id, runtime)| {
+            Some(*id) != exclude_download_id
+                && runtime.final_path.to_string_lossy().to_lowercase() == candidate_key
+        })
+    }
+
+    fn download_path_in_use(&self, candidate: &Path, exclude_download_id: Option<u32>) -> bool {
+        Self::path_exists_case_insensitive(candidate)
+            || self.path_is_active_download(candidate, exclude_download_id)
+    }
+
+    fn unique_download_path_for(
+        &self,
+        directory: &Path,
+        suggested_name: &str,
+        exclude_download_id: Option<u32>,
+    ) -> PathBuf {
         let name = safe_file_name(suggested_name);
         let candidate = directory.join(&name);
-        if !candidate.exists() {
+        if !self.download_path_in_use(&candidate, exclude_download_id) {
             return candidate;
         }
         let stem = Path::new(&name)
@@ -1620,27 +1807,52 @@ impl TabManager {
                 format!("{stem}-{suffix}.{extension}")
             };
             let candidate = directory.join(file_name);
-            if !candidate.exists() {
+            if !self.download_path_in_use(&candidate, exclude_download_id) {
                 return candidate;
             }
         }
-        directory.join(format!("{name}-{}", Self::now_unix_secs()))
+        let fallback = directory.join(format!("{name}-{}", Self::now_unix_secs()));
+        if !self.download_path_in_use(&fallback, exclude_download_id) {
+            return fallback;
+        }
+        directory.join(format!(
+            "{name}-{}-{}",
+            Self::now_unix_secs(),
+            self.next_download_generation
+        ))
     }
 
-    fn resolve_download_path(&self, info: &DownloadInfo) -> PathBuf {
-        // A path chosen in CEF's native "Save As" dialog must be preserved.
-        // Otherwise always save into the configured/default Downloads folder
-        // rather than CEF's temp location, which can disappear mid-transfer.
+    /// Resolve the destination and whether explicit Save-As overwrite semantics
+    /// apply. A path chosen in CEF's native "Save As" dialog is preserved
+    /// exactly; implicit downloads always pick a case-insensitively unique path
+    /// that no active download owns (ignoring this download's own retry).
+    fn resolve_download_path(&self, info: &DownloadInfo) -> Option<(PathBuf, bool)> {
         if self.download_preferences.ask_where_to_save() && !info.full_path.trim().is_empty() {
-            return PathBuf::from(&info.full_path);
+            let chosen = info.full_path.trim();
+            let path = PathBuf::from(chosen);
+            if chosen.contains('\0') || !path.is_absolute() {
+                return None;
+            }
+            return Some((path, true));
         }
         let configured = self.download_preferences.download_directory();
-        let directory = if configured.trim().is_empty() {
-            crate::config::default_download_directory()
+        let trimmed = configured.trim();
+        let directory = if trimmed.is_empty() {
+            default_download_directory()
         } else {
-            PathBuf::from(&configured)
+            let path = PathBuf::from(trimmed);
+            if trimmed.contains('\0') || !path.is_absolute() {
+                return None;
+            }
+            path
         };
-        Self::unique_download_path(&directory, &info.suggested_name)
+        if directory.as_os_str().is_empty() || !directory.is_absolute() {
+            return None;
+        }
+        Some((
+            self.unique_download_path_for(&directory, &info.suggested_name, Some(info.id)),
+            false,
+        ))
     }
 
     fn cancel_native_requests(&mut self, download_id: u32) {
@@ -1659,10 +1871,27 @@ impl TabManager {
     /// Start a fresh native transfer. CEF has already resolved the destination
     /// path; the actual bytes are fetched through parallel CEF URLRequests.
     fn start_native_download(&mut self, mut info: DownloadInfo) {
-        let final_path = self.resolve_download_path(&info);
-        let part_path = part_path_for(&final_path);
-        self.cancel_native_requests(info.id);
-        self.download_writer.cancel(info.id);
+        let download_id = info.id;
+        self.cancel_native_requests(download_id);
+        self.download_writer.cancel(download_id);
+        self.finalizing_downloads.remove(&download_id);
+        let Some((final_path, allow_replace)) = self.resolve_download_path(&info) else {
+            tracing::error!(
+                "No usable download destination is available for download {download_id}"
+            );
+            self.parallel_downloads.remove(&download_id);
+            if let Some(callback) = self.download_callbacks.remove(&download_id) {
+                callback.cancel();
+            }
+            info.engine = DownloadEngine::Parallel;
+            info.state = DownloadState::Interrupted;
+            info.current_speed = 0;
+            info.updated_at = Self::now_unix_secs();
+            self.record_download(info.clone(), None);
+            self.queue_download_notification(&info, DownloadNotificationKind::Failed);
+            return;
+        };
+        let part_path = part_path_for_id(&final_path, download_id);
 
         info.engine = DownloadEngine::Parallel;
         info.full_path = final_path.to_string_lossy().to_string();
@@ -1684,6 +1913,7 @@ impl TabManager {
             display_url,
             final_path,
             part_path,
+            allow_replace,
             total_bytes: 0,
             ranged: false,
             generation,
@@ -1724,13 +1954,20 @@ impl TabManager {
                 runtime.final_path.clone(),
                 runtime.request_url.clone(),
                 runtime.ranged,
+                runtime.allow_replace,
             )
         });
-        let Some((part_path, final_path, _, _)) = paths else {
+        let Some((part_path, final_path, _, _, allow_replace)) = paths else {
             return;
         };
-        self.download_writer
-            .start(download_id, part_path, final_path, total_bytes, true);
+        self.download_writer.start(
+            download_id,
+            part_path,
+            final_path,
+            total_bytes,
+            true,
+            allow_replace,
+        );
         let range = if total_bytes > 0 {
             SegmentRange {
                 start: 0,
@@ -1814,6 +2051,7 @@ impl TabManager {
             .collect();
         let url = runtime.request_url.clone();
 
+        let expected_total = runtime.total_bytes;
         for (index, range) in ranges.iter().enumerate() {
             let request = parallel_download::start_segment(
                 &self.event_sender,
@@ -1822,6 +2060,7 @@ impl TabManager {
                 &url,
                 *range,
                 index as u8,
+                expected_total,
                 context.clone(),
                 ranged,
             );
@@ -1906,6 +2145,7 @@ impl TabManager {
                 &url,
                 range,
                 index,
+                runtime.total_bytes,
                 context.clone(),
                 ranged,
             );
@@ -2008,11 +2248,14 @@ impl TabManager {
                     self.fail_native_download(download_id);
                     return;
                 };
-                let paths = self
-                    .parallel_downloads
-                    .get(&download_id)
-                    .map(|runtime| (runtime.part_path.clone(), runtime.final_path.clone()));
-                let Some((part_path, final_path)) = paths else {
+                let paths = self.parallel_downloads.get(&download_id).map(|runtime| {
+                    (
+                        runtime.part_path.clone(),
+                        runtime.final_path.clone(),
+                        runtime.allow_replace,
+                    )
+                });
+                let Some((part_path, final_path, allow_replace)) = paths else {
                     return;
                 };
                 self.download_writer.start(
@@ -2021,6 +2264,7 @@ impl TabManager {
                     final_path,
                     total_bytes.max(0),
                     true,
+                    allow_replace,
                 );
                 self.start_segment_requests(download_id, ranges, ranged);
             }
@@ -2227,6 +2471,12 @@ impl TabManager {
 
     fn resume_native_download(&mut self, download_id: u32) {
         if self.parallel_downloads.contains_key(&download_id) {
+            if self.is_private_download_id(download_id) {
+                // Recreate the ephemeral context if the incognito tab closed;
+                // otherwise request_context_for_tab would fall back to the
+                // persistent global context.
+                let _ = self.private_context();
+            }
             self.resume_segment_requests(download_id);
             self.set_download_state(download_id, DownloadState::InProgress);
         }
@@ -2242,38 +2492,16 @@ impl TabManager {
         }
     }
 
+    /// All network segments arrived. Ask the writer to finalize the part file
+    /// and keep the row InProgress until the writer acknowledges the result;
+    /// only then may it become Completed or raise a notification.
     fn finish_native_download(&mut self, download_id: u32) {
-        let total = self
-            .parallel_downloads
-            .remove(&download_id)
-            .map(|runtime| runtime.total_bytes)
-            .unwrap_or(0);
+        self.sync_native_download_info(download_id, false);
         self.cancel_native_requests(download_id);
+        self.parallel_downloads.remove(&download_id);
+        self.finalizing_downloads.insert(download_id);
         self.download_writer.flush(download_id);
         self.download_writer.finish(download_id);
-        let snapshot = self
-            .downloads
-            .iter_mut()
-            .find(|item| item.id == download_id)
-            .map(|info| {
-                info.state = DownloadState::Completed;
-                info.received_bytes = if total > 0 {
-                    total
-                } else {
-                    info.received_bytes
-                };
-                info.total_bytes = if total > 0 { total } else { info.total_bytes };
-                info.percent_complete = 100;
-                info.current_speed = 0;
-                info.updated_at = Self::now_unix_secs();
-                info.clone()
-            });
-        if let Some(snapshot) = snapshot {
-            self.persist_download(snapshot);
-        }
-        if let Some(info) = self.download_snapshot(download_id) {
-            self.queue_download_notification(&info, DownloadNotificationKind::Completed);
-        }
     }
 
     fn cancel_native_download(&mut self, download_id: u32) {
@@ -2295,6 +2523,32 @@ impl TabManager {
 
     /// Restore previous session tabs (instant startup: only the active tab of
     /// the active workspace is live; everything else starts hibernated).
+    /// Persisted session URLs are untrusted input: only web/file documents (or
+    /// browser-internal view-source wrappers around them) may be restored.
+    fn sanitize_restored_url(url: &str) -> String {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return crate::config::DEFAULT_HOME_URL.to_string();
+        }
+        if trimmed.eq_ignore_ascii_case("about:blank") {
+            return "about:blank".to_string();
+        }
+        if let Some(inner) = trimmed.strip_prefix("view-source:") {
+            if let Ok(parsed) = url::Url::parse(inner.trim()) {
+                if matches!(parsed.scheme(), "http" | "https" | "file") {
+                    return trimmed.to_string();
+                }
+            }
+            return crate::config::DEFAULT_HOME_URL.to_string();
+        }
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if matches!(parsed.scheme(), "http" | "https" | "file") {
+                return trimmed.to_string();
+            }
+        }
+        crate::config::DEFAULT_HOME_URL.to_string()
+    }
+
     pub fn restore_session(&mut self, restored: Vec<SessionTabSnapshot>) {
         // Defensive guard: a stale/corrupt database must never resurrect private
         // navigation into a normal workspace on startup.
@@ -2341,11 +2595,11 @@ impl TabManager {
             let tab = Tab {
                 id,
                 workspace_id,
-                url: snapshot.url.clone(),
+                url: Self::sanitize_restored_url(&snapshot.url),
                 title: if snapshot.title.is_empty() {
                     "Restored Tab".to_string()
                 } else {
-                    snapshot.title
+                    sanitize_chrome_text(&snapshot.title)
                 },
                 is_loading: false,
                 can_go_back: false,
@@ -2477,18 +2731,40 @@ impl TabManager {
         }
     }
 
-    /// Number of CEF browsers still waiting for their `on_before_close` event.
+    /// Number of CEF browsers still waiting for their `on_before_close` event,
+    /// including accepted creations whose `BrowserCreated` is still in flight.
     pub fn pending_browser_closes(&self) -> u32 {
-        self.pending_browser_closes
+        (self.pending_browser_closes.len() as u32).saturating_add(self.pending_browser_creates)
+    }
+
+    /// Account for one received `BrowserClosed` event. A missing browser id
+    /// cannot match a specific entry, so retire one pending close best-effort
+    /// instead of leaking the accounting entry forever.
+    fn acknowledge_browser_close(&mut self, browser_id: Option<i32>) -> bool {
+        match browser_id {
+            Some(id) => self.pending_browser_closes.remove(&id),
+            None => {
+                let Some(id) = self.pending_browser_closes.iter().next().copied() else {
+                    return false;
+                };
+                tracing::warn!(
+                    "BrowserClosed without id; retiring pending close entry for browser {id}"
+                );
+                self.pending_browser_closes.remove(&id)
+            }
+        }
     }
 
     /// Close every live browser while preserving tab metadata for session restore.
     pub fn close_all_browsers(&mut self) {
+        self.shutting_down = true;
+        self.pending_browser_spawns.clear();
+        self.pending_navigation_checks.clear();
         self.discard_all_media_permissions();
         for tab in &mut self.tabs {
             if let Some(browser) = tab.browser.take() {
                 if let Some(host) = browser.host() {
-                    self.pending_browser_closes += 1;
+                    self.pending_browser_closes.insert(browser.identifier());
                     tracing::info!("Closing CEF browser for tab {}", tab.id);
                     host.close_browser(1);
                 }
@@ -2565,6 +2841,9 @@ impl TabManager {
         };
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        if Self::is_private_workspace(workspace_id) {
+            self.private_tab_ids.insert(id);
+        }
 
         let target_url = url.unwrap_or_else(|| self.home_url.clone());
         let at = insertion_index(&self.tabs, workspace_id, index, pinned);
@@ -2671,6 +2950,18 @@ impl TabManager {
             return;
         }
 
+        // Validate the target before mutating/hiding the current active tab so
+        // a stale tab id (for example a clicked notification from a closed
+        // tab) cannot leave the active view hidden.
+        let Some(target_workspace) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .map(|tab| tab.workspace_id)
+        else {
+            return;
+        };
+
         // 1. Hide the old active tab's native view and remember its selection.
         if let Some(old_id) = self.active_tab_id {
             if let Some(old_tab) = self.tabs.iter_mut().find(|t| t.id == old_id) {
@@ -2694,13 +2985,6 @@ impl TabManager {
         }
 
         // 2. Activate target tab and its workspace.
-        let target_workspace = {
-            let tab = match self.tabs.iter().find(|t| t.id == id) {
-                Some(tab) => tab,
-                None => return,
-            };
-            tab.workspace_id
-        };
 
         self.active_tab_id = Some(id);
         self.active_workspace_id = target_workspace;
@@ -2739,13 +3023,16 @@ impl TabManager {
         };
 
         let workspace_id = self.tabs[index].workspace_id;
+        if Self::is_private_workspace(workspace_id) {
+            self.private_tab_ids.insert(id);
+        }
         let mut tab = self.tabs.remove(index);
         let private_workspace_closed = self.cleanup_private_workspace_if_empty(workspace_id);
         self.recently_closed.push(closed_tab_from(&tab, index));
         if self.active_tab_by_workspace.get(&tab.workspace_id) == Some(&id) {
             self.active_tab_by_workspace.remove(&tab.workspace_id);
         }
-        self.pending_navigation_checks.remove(&id);
+        self.cancel_pending_browser_spawn(id);
         self.pending_find_on_wake.remove(&id);
         self.find_results.remove(&id);
         self.find_snippets.remove(&id);
@@ -2760,7 +3047,7 @@ impl TabManager {
 
         if let Some(browser) = tab.browser.take() {
             if let Some(host) = browser.host() {
-                self.pending_browser_closes += 1;
+                self.pending_browser_closes.insert(browser.identifier());
                 host.close_browser(1);
             }
         }
@@ -2828,13 +3115,13 @@ impl TabManager {
             return false;
         }
 
-        self.pending_navigation_checks.remove(&id);
+        self.cancel_pending_browser_spawn(id);
         self.discard_media_permissions_for_tab(id);
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             tracing::info!("Hibernating tab {} ({})", id, tab.title);
             if let Some(browser) = tab.browser.take() {
                 if let Some(host) = browser.host() {
-                    self.pending_browser_closes += 1;
+                    self.pending_browser_closes.insert(browser.identifier());
                     host.close_browser(1);
                 }
             }
@@ -3050,12 +3337,17 @@ impl TabManager {
             return;
         }
 
-        let target_id = self
+        // Never migrate normal tabs into the ephemeral incognito workspace.
+        let Some(target_id) = self
             .workspaces
             .iter()
-            .find(|workspace| workspace.id != workspace_id)
+            .find(|workspace| {
+                workspace.id != workspace_id && !Self::is_private_workspace(workspace.id)
+            })
             .map(|workspace| workspace.id)
-            .unwrap_or(Workspace::DEFAULT_ID);
+        else {
+            return;
+        };
         let old_name = self.workspace_name(workspace_id);
         let archived = Workspace::archived_folder(&old_name);
         let default_was_deleted = self
@@ -3230,8 +3522,19 @@ impl TabManager {
         self.resize_active_tab_view();
     }
 
+    /// Drop any not-yet-spawned browser and navigation watchdog for a tab that
+    /// is being closed or hibernated.
+    fn cancel_pending_browser_spawn(&mut self, tab_id: u64) {
+        self.pending_browser_spawns
+            .retain(|(id, _, _)| *id != tab_id);
+        self.pending_navigation_checks.remove(&tab_id);
+    }
+
     /// Queue a browser creation request for the next `about_to_wait` tick.
     fn queue_browser_spawn(&mut self, tab_id: u64, url: String, mode: BrowserSpawnMode) {
+        if self.shutting_down {
+            return;
+        }
         if self
             .pending_browser_spawns
             .iter()
@@ -3246,11 +3549,16 @@ impl TabManager {
     /// Create queued browsers on the UI thread, outside winit window events.
     /// Returns `true` when at least one browser creation was attempted.
     fn drain_browser_spawns(&mut self) -> bool {
+        if self.shutting_down {
+            self.pending_browser_spawns.clear();
+            return false;
+        }
         let mut spawned = false;
         while let Some((tab_id, url, mode)) = self.pending_browser_spawns.pop_front() {
             let still_needed = self.tabs.iter().any(|tab| {
                 tab.id == tab_id
                     && tab.browser.is_none()
+                    && tab.state != TabState::Hibernated
                     && mode.allows(Some(tab_id) == self.active_tab_id)
             });
             if !still_needed {
@@ -3334,6 +3642,9 @@ impl TabManager {
     /// middle-clicked background tab from flashing over the active page.
     /// Returns `true` when CEF accepted the creation request.
     fn spawn_browser(&mut self, tab_id: u64, url: &str, hidden: bool) -> bool {
+        if self.shutting_down {
+            return false;
+        }
         // Private tabs receive CEF's in-memory request context. Keeping it on
         // the UI thread avoids sharing a request context across FFI handlers.
         let mut private_context = if self.is_private_tab(tab_id) {
@@ -3402,6 +3713,7 @@ impl TabManager {
 
         let created = success == 1;
         if created {
+            self.pending_browser_creates = self.pending_browser_creates.saturating_add(1);
             tracing::info!("Spawned browser for tab {} (url: {})", tab_id, url);
         } else {
             tracing::error!("cef::browser_host_create_browser failed for tab {}", tab_id);
@@ -3519,6 +3831,17 @@ impl TabManager {
     pub fn pump_events(&mut self) -> bool {
         let mut handled = false;
         while let Ok(event) = self.event_receiver.try_recv() {
+            // During teardown only browser lifecycle acknowledgements may be
+            // processed; page events must not enqueue new persistence writes
+            // after the shutdown snapshot.
+            if self.shutting_down
+                && !matches!(
+                    event,
+                    BrowserEvent::BrowserClosed { .. } | BrowserEvent::BrowserCreated { .. }
+                )
+            {
+                continue;
+            }
             self.handle_browser_event(event);
             handled = true;
         }
@@ -3691,12 +4014,51 @@ impl TabManager {
                     return;
                 };
                 let origin = normalize_permission_origin(&origin);
+                let requested = MediaAccessPermissions::from_bits(permissions);
+                if origin.is_empty() {
+                    resolve_permission_callback(callback, false, permissions);
+                    return;
+                }
+                // Desktop capture is authorized only after the user selected a
+                // source in the native picker. Denying here blocks legacy
+                // chromeMediaSource constraints, page-callable resolvers and
+                // unshimmed getDisplayMedia documents before any prompt.
+                let desktop_requested = requested.contains(MediaAccessPermissions::DESKTOP_AUDIO)
+                    || requested.contains(MediaAccessPermissions::DESKTOP_VIDEO);
+                if desktop_requested {
+                    let tab_origin = self
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == tab_id)
+                        .map(|tab| normalize_permission_origin(&tab.url))
+                        .unwrap_or_default();
+                    let authorized = consume_desktop_capture_authorization(
+                        &mut self.desktop_capture_authorizations,
+                        tab_id,
+                        &origin,
+                        &tab_origin,
+                        Instant::now(),
+                    );
+                    if !authorized {
+                        tracing::warn!(
+                            "Denying desktop capture for tab {tab_id}: no matching, unexpired native picker authorization"
+                        );
+                        resolve_permission_callback(callback, false, permissions);
+                        return;
+                    }
+                }
+                if self.pending_media_permissions.len() >= 64 {
+                    tracing::warn!(
+                        "Denying media permission {request_id}: too many unresolved prompts"
+                    );
+                    resolve_permission_callback(callback, false, permissions);
+                    return;
+                }
                 let saved = if private {
                     &self.private_site_permissions
                 } else {
                     &self.saved_site_permissions
                 };
-                let requested = MediaAccessPermissions::from_bits(permissions);
                 let auto_decision = if requested.has_unrecognized_bits() {
                     None
                 } else {
@@ -3773,7 +4135,14 @@ impl TabManager {
                 }
             }
             BrowserEvent::DisplayMediaPickerRequested { tab_id, token } => {
+                // Only the visible tab may open the picker, one at a time, and
+                // the token is bounded. This stops a background page or a
+                // console-loop from repeatedly triggering native window
+                // enumeration or stacking picker entries.
                 if self.pending_display_media_pickers.contains_key(&token)
+                    || !self.pending_display_media_pickers.is_empty()
+                    || token.len() > 128
+                    || self.active_tab_id != Some(tab_id)
                     || !self.tabs.iter().any(|tab| tab.id == tab_id)
                 {
                     return;
@@ -3807,8 +4176,11 @@ impl TabManager {
                 origin,
                 token,
             } => {
-                // A request from a tab that closed while the console message
-                // was in flight has no page left to answer.
+                // The emitter attached the trusted main-frame origin at the
+                // moment the page requested permission. Using it here (instead
+                // of re-reading the mutable tab URL on the UI thread) prevents
+                // navigation between emission and handling from changing the
+                // origin bound to the prompt.
                 let Some(private) = self
                     .tabs
                     .iter()
@@ -3818,7 +4190,17 @@ impl TabManager {
                     return;
                 };
                 let origin = normalize_permission_origin(&origin);
-                if origin.is_empty() || origin == "null" || token.is_empty() {
+                if token.is_empty() {
+                    return;
+                }
+                if origin.is_empty() {
+                    // Still settle the renderer promise so requestPermission()
+                    // never hangs for opaque/invalid origins.
+                    self.evaluate_notification_permission(tab_id, &token, "denied");
+                    return;
+                }
+                if self.pending_notification_permissions.len() >= 64 {
+                    self.evaluate_notification_permission(tab_id, &token, "default");
                     return;
                 }
                 let saved = if private {
@@ -3847,6 +4229,9 @@ impl TabManager {
                     .push_back(request_id);
             }
             BrowserEvent::WebNotificationShown(mut notification) => {
+                // The emitter attached the trusted main-frame origin at the
+                // moment the notification was shown; never use the payload's
+                // historical page-supplied origin or a later navigation.
                 let Some(private) = self
                     .tabs
                     .iter()
@@ -3862,7 +4247,6 @@ impl TabManager {
                     &self.saved_site_permissions
                 };
                 if origin.is_empty()
-                    || origin == "null"
                     || saved.get(&(origin.clone(), "notifications".to_string())) != Some(&true)
                 {
                     tracing::warn!(
@@ -3872,6 +4256,9 @@ impl TabManager {
                     return;
                 }
                 notification.origin = origin;
+                notification.title = sanitize_chrome_text(&notification.title);
+                notification.body = sanitize_chrome_text(&notification.body);
+                notification.tag = sanitize_chrome_text(&notification.tag);
                 // A tag replaces the previous notification from the same tab,
                 // matching the Web Notification API's replacement semantics.
                 if !notification.tag.is_empty() {
@@ -3879,6 +4266,10 @@ impl TabManager {
                         !(existing.tab_id == notification.tab_id
                             && existing.tag == notification.tag)
                     });
+                }
+                const MAX_WEB_NOTIFICATIONS: usize = 64;
+                while self.web_notifications.len() >= MAX_WEB_NOTIFICATIONS {
+                    self.web_notifications.pop_front();
                 }
                 self.web_notifications.push_back(notification);
             }
@@ -3889,7 +4280,34 @@ impl TabManager {
                 }
             }
             BrowserEvent::BrowserCreated { tab_id, browser } => {
+                self.pending_browser_creates = self.pending_browser_creates.saturating_sub(1);
                 tracing::info!("CEF browser created for tab {tab_id}");
+                // A browser whose tab was closed, hibernated, or whose shutdown
+                // already started must be closed instead of installed as an
+                // unmanaged live browser.
+                let install = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .is_some_and(|tab| {
+                        browser_created_should_install(
+                            self.shutting_down,
+                            true,
+                            tab.browser.is_some(),
+                            tab.state == TabState::Hibernated,
+                        )
+                    });
+                if !install {
+                    if let Some(host) = browser.host() {
+                        self.pending_browser_closes.insert(browser.identifier());
+                        tracing::info!(
+                            "Closing late-created CEF browser for tab {tab_id} (shutdown={})",
+                            self.shutting_down
+                        );
+                        host.close_browser(1);
+                    }
+                    return;
+                }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.browser = Some(browser);
                 }
@@ -3938,6 +4356,7 @@ impl TabManager {
                 // icon only after a real URL has committed.
             }
             BrowserEvent::TitleChange { tab_id, title } => {
+                let title = sanitize_chrome_text(&title);
                 let private = self.is_private_tab(tab_id);
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.title = title.clone();
@@ -4055,14 +4474,8 @@ impl TabManager {
                     return;
                 }
                 if !current.is_some_and(|result| result.request_id == request_id) {
-                    // Late payload from a superseded query. It can still carry
-                    // an active-match update for the current query, so only the
-                    // count/snippet payload is dropped here.
-                    if active_ordinal > 0 && snippets.is_empty() {
-                        if let Some(result) = self.find_results.get_mut(&tab_id) {
-                            result.active_ordinal = active_ordinal;
-                        }
-                    }
+                    // Late payload from a superseded query or a page-forged
+                    // request id: ignore it completely.
                     return;
                 }
                 if !snippets.is_empty() {
@@ -4114,20 +4527,41 @@ impl TabManager {
                 message,
                 callback,
             } => self.handle_print_job_finished(tab_id, success, message, callback),
-            BrowserEvent::BrowserClosed { tab_id } => {
+            BrowserEvent::BrowserClosed { tab_id, browser_id } => {
+                // CEF browser is gone (user tab close, hibernation, or app shutdown).
+                // Never remove the tab metadata here — only release the matching
+                // handle and discard its prompts when the identity/lifecycle matches.
+                tracing::info!(
+                    "Received BrowserClosed for tab {} browser {:?} (pending before: {})",
+                    tab_id,
+                    browser_id,
+                    self.pending_browser_closes()
+                );
+                let current_id = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .and_then(|tab| tab.browser.as_ref())
+                    .map(|browser| browser.identifier());
+                let tracked = self.acknowledge_browser_close(browser_id);
+                if browser_id.is_some() && !tracked {
+                    tracing::warn!(
+                        "Ignoring unmatched BrowserClosed for tab {tab_id} browser {browser_id:?}"
+                    );
+                }
+                if !browser_close_applies_to_tab(current_id, browser_id) {
+                    tracing::info!(
+                        "Ignoring stale BrowserClosed for tab {tab_id}: live browser {current_id:?} differs from {browser_id:?}"
+                    );
+                    return;
+                }
                 self.pending_navigation_checks.remove(&tab_id);
                 self.discard_media_permissions_for_tab(tab_id);
                 self.release_print_resources_for_tab(tab_id);
-                // CEF browser is gone (user tab close, hibernation, or app shutdown).
-                // Never remove the tab metadata here — only release the handle.
-                tracing::info!(
-                    "Received BrowserClosed for tab {} (pending before: {})",
-                    tab_id,
-                    self.pending_browser_closes
-                );
-                self.pending_browser_closes = self.pending_browser_closes.saturating_sub(1);
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.browser = None;
+                    if browser_identity_matches(current_id, browser_id) {
+                        tab.browser = None;
+                    }
                 }
             }
             BrowserEvent::BrowserShortcut { tab_id, shortcut } => match shortcut {
@@ -4192,12 +4626,17 @@ impl TabManager {
                 } else {
                     format!("view-source:{}", url)
                 };
-                let workspace_id = self
+                // Fail closed if the originating tab is gone: falling back to
+                // the active workspace could leak an incognito URL into the
+                // normal persistent space.
+                let Some(workspace_id) = self
                     .tabs
                     .iter()
                     .find(|tab| tab.id == tab_id)
                     .map(|tab| tab.workspace_id)
-                    .unwrap_or(self.active_workspace_id);
+                else {
+                    return;
+                };
                 if Self::is_private_workspace(workspace_id) {
                     self.ensure_private_workspace();
                 }
@@ -4306,12 +4745,16 @@ impl TabManager {
                 // Popups and middle-clicks inherit the originating tab's
                 // workspace, so an incognito page cannot escape to a normal
                 // (persisted) browser context.
-                let source_workspace = self
+                // Fail closed when the source tab is gone so a late incognito
+                // event can never open in the currently active normal space.
+                let Some(source_workspace) = self
                     .tabs
                     .iter()
                     .find(|tab| tab.id == tab_id)
                     .map(|tab| tab.workspace_id)
-                    .unwrap_or(self.active_workspace_id);
+                else {
+                    return;
+                };
                 if Self::is_private_workspace(source_workspace) {
                     self.ensure_private_workspace();
                 }
@@ -4756,11 +5199,24 @@ impl TabManager {
         }
 
         let configured = self.download_preferences.download_directory();
-        let directory = if configured.trim().is_empty() {
+        let trimmed = configured.trim();
+        let directory = if trimmed.is_empty() {
             default_download_directory()
         } else {
-            PathBuf::from(configured)
+            let path = PathBuf::from(trimmed);
+            if trimmed.contains('\0') || !path.is_absolute() {
+                PathBuf::new()
+            } else {
+                path
+            }
         };
+        if directory.as_os_str().is_empty() || !directory.is_absolute() {
+            let _ = sender.send(BrowserEvent::BrowserDataExported {
+                files: Vec::new(),
+                errors: vec!["No usable download directory is available for export".to_string()],
+            });
+            return;
+        }
         let storage = self.storage.clone();
         let fallback_bookmarks = self.bookmarks.clone();
         let fallback_history = self.history.clone();
@@ -5143,6 +5599,9 @@ impl TabManager {
                 self.request_history_refresh();
             }
             UiAction::PauseDownload { download_id } => {
+                if self.finalizing_downloads.contains(&download_id) {
+                    return;
+                }
                 if self.parallel_downloads.contains_key(&download_id) {
                     self.pause_native_download(download_id);
                 } else {
@@ -5153,6 +5612,9 @@ impl TabManager {
                 }
             }
             UiAction::ResumeDownload { download_id } => {
+                if self.finalizing_downloads.contains(&download_id) {
+                    return;
+                }
                 if self.parallel_downloads.contains_key(&download_id) {
                     self.resume_native_download(download_id);
                 } else {
@@ -5163,6 +5625,9 @@ impl TabManager {
                 }
             }
             UiAction::CancelDownload { download_id } => {
+                if self.finalizing_downloads.contains(&download_id) {
+                    return;
+                }
                 if self.parallel_downloads.contains_key(&download_id) {
                     self.cancel_native_download(download_id);
                 } else {
@@ -5174,41 +5639,73 @@ impl TabManager {
                 }
             }
             UiAction::RemoveDownload { download_id } => {
+                if self.finalizing_downloads.contains(&download_id) {
+                    return;
+                }
                 self.cancel_native_requests(download_id);
                 self.download_writer.cancel(download_id);
                 self.parallel_downloads.remove(&download_id);
-                self.download_callbacks.remove(&download_id);
-                // Keep the superseded id for the whole session: a late CEF
-                // cancellation callback must not resurrect a removed download.
+                let private = self.is_private_download_id(download_id);
+                if private {
+                    self.private_download_ids.insert(download_id);
+                }
+                if let Some(callback) = self.download_callbacks.remove(&download_id) {
+                    callback.cancel();
+                }
+                // Keep the tombstone for the whole session so a late CEF
+                // update cannot resurrect a removed download.
+                self.superseded_cef_downloads.insert(download_id);
                 self.downloads.retain(|download| download.id != download_id);
-                if !self.is_private_download_id(download_id) {
+                if !private {
                     if let Some(ref storage) = self.storage {
                         storage.remove_download(download_id);
                     }
                 }
             }
             UiAction::ClearCompletedDownloads => {
+                // Clearing downloads from the incognito workspace must never
+                // delete persistent normal-space rows.
+                let private_only = Self::is_private_workspace(self.active_workspace_id);
                 let finished: Vec<u32> = self
                     .downloads
                     .iter()
-                    .filter(|download| download.is_finished())
+                    .filter(|download| {
+                        download.is_finished()
+                            && (!private_only || self.is_private_download_id(download.id))
+                    })
                     .map(|download| download.id)
                     .collect();
                 for id in finished {
                     self.cancel_native_requests(id);
                     self.download_writer.cancel(id);
                     self.parallel_downloads.remove(&id);
-                    self.download_callbacks.remove(&id);
+                    if let Some(callback) = self.download_callbacks.remove(&id) {
+                        callback.cancel();
+                    }
+                    self.superseded_cef_downloads.insert(id);
+                    self.downloads.retain(|download| download.id != id);
                 }
-                self.downloads.retain(|download| !download.is_finished());
-                if let Some(ref storage) = self.storage {
-                    storage.clear_completed_downloads();
+                if !private_only {
+                    if let Some(ref storage) = self.storage {
+                        storage.clear_completed_downloads();
+                    }
                 }
             }
             UiAction::RetryDownload { download_id } => {
+                if self.finalizing_downloads.contains(&download_id) {
+                    return;
+                }
                 let private = self.is_private_download_id(download_id);
+                if private {
+                    self.private_download_ids.insert(download_id);
+                }
                 if let Some(info) = self.download_snapshot(download_id) {
                     if info.engine == DownloadEngine::Parallel {
+                        if private {
+                            // Lazily recreate the ephemeral context so retry
+                            // never falls back to the global profile context.
+                            let _ = self.private_context();
+                        }
                         self.start_native_download(info);
                     } else if private {
                         // Never replay an incognito URL into the persisted space:
@@ -5365,29 +5862,50 @@ impl TabManager {
         }
         self.retry_blank_initial_navigations(now);
 
-        // A part file can vanish before the writer renames it (for example if
-        // a temp directory is cleaned mid-transfer). Never leave the row marked
-        // Completed in that case.
+        // Finalization is asynchronous in the download writer. A row becomes
+        // Completed (and raises its notification) only after the writer confirms
+        // the rename/hard-link succeeded; a failure becomes Interrupted + Failed.
         for (download_id, ok) in self.download_writer.take_finalized() {
-            if !ok {
-                tracing::error!(
-                    "Native download {download_id} could not be finalized; marking interrupted"
-                );
-                let snapshot = self
-                    .downloads
-                    .iter_mut()
-                    .find(|item| item.id == download_id)
-                    .filter(|info| info.state == DownloadState::Completed)
-                    .map(|info| {
-                        info.state = DownloadState::Interrupted;
-                        info.current_speed = 0;
-                        info.updated_at = Self::now_unix_secs();
-                        info.clone()
-                    });
-                if let Some(snapshot) = snapshot {
-                    changed = true;
-                    self.persist_download(snapshot);
+            self.finalizing_downloads.remove(&download_id);
+            let snapshot = self
+                .downloads
+                .iter_mut()
+                .find(|item| item.id == download_id)
+                .filter(|info| info.state == DownloadState::InProgress)
+                .map(|info| {
+                    info.state = if ok {
+                        DownloadState::Completed
+                    } else {
+                        DownloadState::Interrupted
+                    };
+                    if ok {
+                        info.received_bytes = if info.total_bytes > 0 {
+                            info.total_bytes
+                        } else {
+                            info.received_bytes
+                        };
+                        info.percent_complete = 100;
+                    }
+                    info.current_speed = 0;
+                    info.updated_at = Self::now_unix_secs();
+                    info.clone()
+                });
+            if let Some(snapshot) = snapshot {
+                if !ok {
+                    tracing::error!(
+                        "Native download {download_id} could not be finalized; marking interrupted"
+                    );
                 }
+                changed = true;
+                self.persist_download(snapshot.clone());
+                self.queue_download_notification(
+                    &snapshot,
+                    if ok {
+                        DownloadNotificationKind::Completed
+                    } else {
+                        DownloadNotificationKind::Failed
+                    },
+                );
             }
         }
 
@@ -5494,9 +6012,9 @@ impl TabManager {
             .map(|t| TabInfo {
                 id: t.id,
                 workspace_id: t.workspace_id,
-                workspace_name: self.workspace_name(t.workspace_id),
+                workspace_name: sanitize_chrome_text(&self.workspace_name(t.workspace_id)),
                 url: t.url.clone(),
-                title: t.title.clone(),
+                title: sanitize_chrome_text(&t.title),
                 is_loading: t.is_loading,
                 display_state: match t.state {
                     TabState::Active => TabDisplayState::Active,
@@ -5533,7 +6051,7 @@ impl TabManager {
             .iter()
             .map(|workspace| WorkspaceInfo {
                 id: workspace.id,
-                name: workspace.name.clone(),
+                name: sanitize_chrome_text(&workspace.name),
                 icon: workspace.icon,
                 color: workspace.color,
                 is_default: workspace.is_default,
@@ -5542,7 +6060,16 @@ impl TabManager {
             .collect();
         state.active_workspace_id = self.active_workspace_id;
         state.downloads = self.downloads.clone();
-        state.history = self.history.clone();
+        state.history = self
+            .history
+            .iter()
+            .map(|item| HistoryItem {
+                url: item.url.clone(),
+                title: sanitize_chrome_text(&item.title),
+                visit_count: item.visit_count,
+                last_visited: item.last_visited,
+            })
+            .collect();
         state.bookmarks = self
             .bookmarks
             .iter()
@@ -5550,8 +6077,8 @@ impl TabManager {
                 id: bookmark.id,
                 workspace_id: bookmark.workspace_id,
                 url: bookmark.url.clone(),
-                title: bookmark.title.clone(),
-                folder: bookmark.folder.clone(),
+                title: sanitize_chrome_text(&bookmark.title),
+                folder: sanitize_chrome_text(&bookmark.folder),
             })
             .collect();
         state.sync_workspace_draft();
@@ -5636,1929 +6163,5 @@ impl TabManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        cef_window_bounds, closed_tab_from, fallback_favicon_url, idle_timeout_for_pressure,
-        insertion_index, is_blank_navigation_url, is_critical_pressure, merge_print_defaults,
-        needs_initial_navigation, next_navigation_retry_delay, normalize_workspace_selection,
-        pinned_insert_index, preferred_favicon_url, ram_pressure, record_media_permission,
-        record_site_permission_decision, remembered_permission_decision, restore_insert_index,
-        should_hibernate_tab, should_sync_omnibox, take_pending_permission, BrowserSpawnMode,
-        PendingMediaPermission, Tab, TabManager, TabState,
-    };
-    use crate::config::{
-        BrowserPreferences, Workspace, WorkspaceColor, WorkspaceIcon, WorkspaceStartupBehavior,
-        TAB_IDLE_TIMEOUT_NORMAL, TAB_IDLE_TIMEOUT_PRESSURE,
-    };
-    use crate::events::{
-        BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine, DownloadInfo,
-        DownloadNotificationKind, DownloadState, MediaAccessPermissions, MediaPermissionCallback,
-        PrintOptions, PrintPaperSize, TestPermissionCallback, UiAction, WebNotification,
-    };
-    use crate::storage::db::{
-        BookmarkItem, DbCommand, HistoryItem, SessionTabSnapshot, StorageHandle,
-    };
-    use crate::ui::chrome::{ChromeState, PermissionPromptKind};
-    use crate::ui::platform_view::ContentRect;
-    use std::collections::{BTreeMap, HashMap, VecDeque};
-    use std::time::{Duration, Instant};
-    use tokio::sync::mpsc::UnboundedReceiver;
-
-    #[test]
-    fn print_defaults_keep_ui_choices_but_refresh_cef_values() {
-        let previous = PrintOptions {
-            printer: "Office".to_string(),
-            paper: PrintPaperSize::A4,
-            copies: 7,
-            landscape: true,
-            color: false,
-            selection_only: true,
-        };
-        let defaults = PrintOptions {
-            printer: "Lab".to_string(),
-            paper: PrintPaperSize::Letter,
-            copies: 2,
-            landscape: false,
-            color: true,
-            selection_only: true,
-        };
-
-        let merged = merge_print_defaults(&previous, &defaults);
-        assert_eq!(merged.printer, "Lab");
-        assert_eq!(merged.paper, PrintPaperSize::A4);
-        assert_eq!(merged.copies, 2);
-        assert!(!merged.landscape);
-        assert!(merged.color);
-        assert!(!merged.selection_only);
-    }
-
-    #[test]
-    fn pending_permission_is_taken_once_and_removed_from_queue() {
-        let mut pending = HashMap::new();
-        pending.insert(9, "callback");
-        let mut queue = VecDeque::from(vec![8, 9, 10]);
-
-        assert_eq!(
-            take_pending_permission(&mut pending, &mut queue, 9),
-            Some("callback")
-        );
-        assert_eq!(queue, VecDeque::from(vec![8, 10]));
-        assert_eq!(take_pending_permission(&mut pending, &mut queue, 9), None);
-    }
-
-    fn permission_test_manager() -> TabManager {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        TabManager::new(
-            BrowserEventSender::new(tx, || {}),
-            rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 0,
-                y: 0,
-                width: 800,
-                height: 600,
-                scale_factor: 1.0,
-            },
-            None,
-            &BrowserPreferences::default(),
-            vec![Workspace::default_workspace()],
-            vec![],
-        )
-    }
-
-    fn add_permission_test_tab(manager: &mut TabManager, id: u64) {
-        manager.tabs.push(Tab {
-            id,
-            workspace_id: Workspace::DEFAULT_ID,
-            url: "https://meet.example".to_string(),
-            title: "Meet".to_string(),
-            is_loading: false,
-            can_go_back: false,
-            can_go_forward: false,
-            blocked_requests: 0,
-            pinned: false,
-            state: TabState::Active,
-            browser: None,
-            favicon: None,
-        });
-    }
-
-    #[test]
-    fn cef_browser_bounds_use_native_pixels_at_high_dpi() {
-        let rect = ContentRect {
-            x: 208,
-            y: 0,
-            width: 852,
-            height: 760,
-            scale_factor: 1.5,
-        };
-        let bounds = cef_window_bounds(rect);
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        assert_eq!(
-            (bounds.x, bounds.y, bounds.width, bounds.height),
-            (312, 0, 1278, 1140)
-        );
-        #[cfg(target_os = "macos")]
-        assert_eq!(
-            (bounds.x, bounds.y, bounds.width, bounds.height),
-            (208, 0, 852, 760)
-        );
-    }
-
-    #[test]
-    fn pump_events_reports_whether_any_event_was_handled() {
-        let mut manager = permission_test_manager();
-        assert!(!manager.pump_events());
-        manager
-            .event_sender
-            .send(BrowserEvent::RequestBlocked { tab_id: 9 })
-            .expect("send event");
-        assert!(manager.pump_events());
-        assert!(!manager.pump_events());
-    }
-
-    #[test]
-    fn idle_tick_does_not_request_a_redraw() {
-        let mut manager = permission_test_manager();
-        manager.sys = None;
-        let now = Instant::now();
-        manager.last_ram_check = now + Duration::from_secs(60);
-        manager.last_tick = now;
-        assert!(!manager.tick());
-        assert!(!manager.tick());
-    }
-
-    #[test]
-    fn tick_reports_visible_change_only_when_a_tab_hibernates() {
-        let mut manager = permission_test_manager();
-        manager.sys = None;
-        add_permission_test_tab(&mut manager, 1);
-        manager.active_tab_id = Some(1);
-        add_permission_test_tab(&mut manager, 2);
-        if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 2) {
-            tab.state = TabState::Background {
-                since: Instant::now() - Duration::from_secs(5),
-            };
-        }
-        manager.idle_timeout = Duration::from_secs(1);
-        manager.ram_used_bytes = 0;
-        manager.ram_total_bytes = 1;
-        let now = Instant::now();
-        manager.last_ram_check = now + Duration::from_secs(60);
-        manager.last_tick = now - Duration::from_secs(2);
-
-        assert!(manager.tick());
-        assert_eq!(
-            manager
-                .tabs
-                .iter()
-                .find(|tab| tab.id == 2)
-                .map(|tab| &tab.state),
-            Some(&TabState::Hibernated)
-        );
-        assert!(
-            !manager.tick(),
-            "a subsequent idle tick must not report a visible change"
-        );
-    }
-
-    #[test]
-    fn notification_permission_requests_queue_a_native_prompt() {
-        let mut manager = permission_test_manager();
-        add_permission_test_tab(&mut manager, 7);
-        manager
-            .event_sender
-            .send(BrowserEvent::NotificationPermissionRequested {
-                request_id: 11,
-                tab_id: 7,
-                origin: "https://chat.example/".to_string(),
-                token: "token-1".to_string(),
-            })
-            .expect("send notification permission");
-        manager.pump_events();
-
-        assert_eq!(manager.pending_notification_permissions.len(), 1);
-        assert_eq!(
-            manager.active_notification_permission_request_id(),
-            Some(11)
-        );
-        let mut state = ChromeState::default();
-        manager.update_chrome_state(&mut state);
-        let prompt = state.permission_prompt.expect("notification prompt");
-        assert_eq!(prompt.kind, PermissionPromptKind::Notifications);
-        assert_eq!(prompt.origin, "https://chat.example");
-        assert_eq!(prompt.label, "notifications");
-
-        manager.handle_ui_action(UiAction::ResolveNotificationPermission {
-            request_id: 11,
-            granted: true,
-            persist: true,
-        });
-        assert!(manager.pending_notification_permissions.is_empty());
-        assert_eq!(
-            manager.saved_site_permissions.get(&(
-                "https://chat.example".to_string(),
-                "notifications".to_string()
-            )),
-            Some(&true)
-        );
-    }
-
-    #[test]
-    fn saved_notification_permission_resolves_without_a_prompt() {
-        let mut manager = permission_test_manager();
-        add_permission_test_tab(&mut manager, 7);
-        manager.saved_site_permissions.insert(
-            (
-                "https://chat.example".to_string(),
-                "notifications".to_string(),
-            ),
-            true,
-        );
-        manager
-            .event_sender
-            .send(BrowserEvent::NotificationPermissionRequested {
-                request_id: 12,
-                tab_id: 7,
-                origin: "https://chat.example".to_string(),
-                token: "token-2".to_string(),
-            })
-            .expect("send notification permission");
-        manager.pump_events();
-
-        assert!(manager.pending_notification_permissions.is_empty());
-    }
-
-    #[test]
-    fn notifications_without_a_saved_grant_are_dropped() {
-        let mut manager = permission_test_manager();
-        add_permission_test_tab(&mut manager, 7);
-        let notification = WebNotification {
-            id: "kn-1".to_string(),
-            tab_id: 7,
-            origin: "https://chat.example".to_string(),
-            title: "Build finished".to_string(),
-            body: String::new(),
-            tag: String::new(),
-            require_interaction: false,
-        };
-        manager
-            .event_sender
-            .send(BrowserEvent::WebNotificationShown(notification.clone()))
-            .expect("send notification");
-        manager.pump_events();
-        assert!(manager.consume_web_notifications().is_empty());
-
-        manager.saved_site_permissions.insert(
-            (
-                "https://chat.example".to_string(),
-                "notifications".to_string(),
-            ),
-            true,
-        );
-        manager
-            .event_sender
-            .send(BrowserEvent::WebNotificationShown(notification))
-            .expect("send granted notification");
-        manager.pump_events();
-        let shown = manager.consume_web_notifications();
-        assert_eq!(shown.len(), 1);
-        assert_eq!(shown[0].origin, "https://chat.example");
-    }
-
-    #[test]
-    fn notification_permission_record_respects_private_spaces() {
-        let mut saved = BTreeMap::new();
-        let mut private = BTreeMap::new();
-        record_site_permission_decision(
-            &mut saved,
-            &mut private,
-            None,
-            "https://chat.example",
-            "notifications",
-            true,
-            true,
-        );
-        assert!(saved.is_empty());
-        assert_eq!(
-            private.get(&(
-                "https://chat.example".to_string(),
-                "notifications".to_string()
-            )),
-            Some(&true)
-        );
-    }
-
-    fn add_pending_permission(
-        manager: &mut TabManager,
-        request_id: u64,
-        tab_id: u64,
-    ) -> TestPermissionCallback {
-        add_pending_permission_with(
-            manager,
-            request_id,
-            tab_id,
-            MediaAccessPermissions::AUDIO | MediaAccessPermissions::VIDEO,
-            None,
-        )
-    }
-
-    fn add_pending_permission_with(
-        manager: &mut TabManager,
-        request_id: u64,
-        tab_id: u64,
-        permissions: u32,
-        prompt_id: Option<u64>,
-    ) -> TestPermissionCallback {
-        let callback = TestPermissionCallback::default();
-        manager.pending_media_permissions.insert(
-            request_id,
-            PendingMediaPermission {
-                tab_id,
-                origin: "https://meet.example".to_string(),
-                permissions,
-                private: false,
-                callback: MediaPermissionCallback::Test(callback.clone()),
-                prompt_id,
-                auto_resolve: None,
-            },
-        );
-        manager.pending_media_permission_queue.push_back(request_id);
-        callback
-    }
-
-    fn assert_permission_discarded(manager: &TabManager, callback: &TestPermissionCallback) {
-        assert_eq!(callback.calls(), 0);
-        assert!(manager.pending_media_permissions.is_empty());
-        assert!(manager.pending_media_permission_queue.is_empty());
-    }
-
-    #[test]
-    fn committed_navigation_discards_permission_callback() {
-        let mut manager = permission_test_manager();
-        add_permission_test_tab(&mut manager, 1);
-        let callback = add_pending_permission(&mut manager, 10, 1);
-
-        manager.handle_browser_event(BrowserEvent::AddressChange {
-            tab_id: 1,
-            url: "https://meet.example/call".to_string(),
-        });
-
-        assert_permission_discarded(&manager, &callback);
-    }
-
-    #[test]
-    fn browser_closed_discards_permission_callback() {
-        let mut manager = permission_test_manager();
-        add_permission_test_tab(&mut manager, 1);
-        let callback = add_pending_permission(&mut manager, 11, 1);
-
-        manager.handle_browser_event(BrowserEvent::BrowserClosed { tab_id: 1 });
-
-        assert_permission_discarded(&manager, &callback);
-    }
-
-    #[test]
-    fn hibernation_discards_permission_callback() {
-        let mut manager = permission_test_manager();
-        add_permission_test_tab(&mut manager, 1);
-        let callback = add_pending_permission(&mut manager, 12, 1);
-
-        manager.hibernate_tab(1);
-
-        assert_permission_discarded(&manager, &callback);
-    }
-
-    #[test]
-    fn shutdown_and_tab_close_discard_permission_callbacks() {
-        let mut manager = permission_test_manager();
-        add_permission_test_tab(&mut manager, 1);
-        add_permission_test_tab(&mut manager, 2);
-        let first = add_pending_permission(&mut manager, 13, 1);
-        let second = add_pending_permission(&mut manager, 14, 2);
-
-        manager.close_tab(1);
-        assert_eq!(first.calls(), 0);
-        assert!(manager
-            .pending_media_permissions
-            .values()
-            .all(|pending| pending.tab_id != 1));
-
-        manager.close_all_browsers();
-        assert_eq!(second.calls(), 0);
-        assert!(manager.pending_media_permissions.is_empty());
-        assert!(manager.pending_media_permission_queue.is_empty());
-    }
-
-    #[test]
-    fn explicit_permission_resolution_invokes_callback_once() {
-        let mut manager = permission_test_manager();
-        add_permission_test_tab(&mut manager, 1);
-        let callback = add_pending_permission(&mut manager, 15, 1);
-
-        manager.resolve_media_permission(15, true, true);
-        assert_eq!(
-            callback.granted.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-        assert_eq!(callback.calls(), 1);
-
-        manager.resolve_media_permission(15, false, true);
-        assert_eq!(callback.calls(), 1);
-        assert!(manager.pending_media_permissions.is_empty());
-    }
-
-    #[test]
-    fn one_decision_resolves_the_matching_permission_group() {
-        let mut manager = permission_test_manager();
-        add_permission_test_tab(&mut manager, 1);
-        let content_prompt = add_pending_permission_with(
-            &mut manager,
-            16,
-            1,
-            MediaAccessPermissions::AUDIO | MediaAccessPermissions::VIDEO,
-            Some(7),
-        );
-        let media_access = add_pending_permission_with(
-            &mut manager,
-            17,
-            1,
-            MediaAccessPermissions::AUDIO | MediaAccessPermissions::VIDEO,
-            None,
-        );
-        let unrelated =
-            add_pending_permission_with(&mut manager, 18, 1, MediaAccessPermissions::VIDEO, None);
-
-        manager.resolve_media_permission(16, true, true);
-
-        assert_eq!(
-            content_prompt
-                .granted
-                .load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-        assert_eq!(
-            media_access
-                .granted
-                .load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-        assert_eq!(unrelated.calls(), 0);
-        assert_eq!(
-            manager.pending_media_permission_queue,
-            VecDeque::from(vec![18])
-        );
-    }
-
-    #[test]
-    fn remembered_audio_waits_for_a_video_request_before_resolving() {
-        let mut manager = permission_test_manager();
-        add_permission_test_tab(&mut manager, 1);
-        let audio =
-            add_pending_permission_with(&mut manager, 19, 1, MediaAccessPermissions::AUDIO, None);
-        manager
-            .pending_media_permissions
-            .get_mut(&19)
-            .expect("audio request")
-            .auto_resolve = Some((Instant::now() + Duration::from_secs(60), true));
-
-        manager.resolve_ready_auto_media_permissions();
-        assert_eq!(audio.calls(), 0);
-        assert_eq!(manager.active_media_permission_request_id(), None);
-
-        manager
-            .pending_media_permissions
-            .get_mut(&19)
-            .expect("audio request")
-            .auto_resolve = Some((Instant::now() - Duration::from_millis(1), true));
-        manager.resolve_ready_auto_media_permissions();
-        assert_eq!(audio.granted.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(manager.pending_media_permissions.is_empty());
-    }
-
-    #[test]
-    fn saved_permission_decision_requires_a_uniform_answer() {
-        let mut saved = BTreeMap::new();
-        saved.insert(
-            ("https://example.com".to_string(), "camera".to_string()),
-            true,
-        );
-        saved.insert(
-            ("https://example.com".to_string(), "microphone".to_string()),
-            true,
-        );
-
-        assert_eq!(
-            remembered_permission_decision(&saved, "https://example.com", 3),
-            Some(true)
-        );
-        assert_eq!(
-            remembered_permission_decision(&saved, "https://other.example", 3),
-            None
-        );
-        assert_eq!(
-            remembered_permission_decision(&saved, "https://example.com", 0),
-            None
-        );
-
-        saved.insert(
-            ("https://example.com".to_string(), "microphone".to_string()),
-            false,
-        );
-        assert_eq!(
-            remembered_permission_decision(&saved, "https://example.com", 3),
-            None
-        );
-    }
-
-    #[test]
-    fn incognito_media_permissions_bypass_sqlite() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let storage = StorageHandle::from_sender(tx);
-        let mut saved = BTreeMap::new();
-        let mut private = BTreeMap::new();
-
-        record_media_permission(
-            &mut saved,
-            &mut private,
-            Some(&storage),
-            "https://meet.example",
-            3,
-            true,
-            true,
-        );
-        assert!(saved.is_empty());
-        assert_eq!(private.len(), 2);
-        assert!(rx.try_recv().is_err());
-
-        record_media_permission(
-            &mut saved,
-            &mut private,
-            Some(&storage),
-            "https://meet.example",
-            3,
-            false,
-            true,
-        );
-        assert_eq!(saved.len(), 2);
-        let mut written = Vec::new();
-        for _ in 0..2 {
-            match rx.try_recv().expect("site permission command") {
-                DbCommand::SaveSitePermission {
-                    origin,
-                    permission,
-                    allowed,
-                } => {
-                    assert_eq!(origin, "https://meet.example");
-                    assert!(allowed);
-                    written.push(permission);
-                }
-                other => panic!("unexpected command: {other:?}"),
-            }
-        }
-        assert_eq!(written, vec!["microphone", "camera"]);
-    }
-
-    fn test_download_info_with_id(id: u32, state: DownloadState) -> DownloadInfo {
-        DownloadInfo {
-            id,
-            tab_id: 1,
-            url: "https://example.com/file.zip".to_string(),
-            suggested_name: "file.zip".to_string(),
-            full_path: "/Downloads/file.zip".to_string(),
-            received_bytes: 10,
-            total_bytes: 10,
-            percent_complete: 100,
-            current_speed: 0,
-            state,
-            engine: DownloadEngine::Cef,
-            segments: 0,
-            temp_path: String::new(),
-            started_at: 1,
-            updated_at: 2,
-        }
-    }
-
-    fn test_download_info(state: DownloadState) -> DownloadInfo {
-        test_download_info_with_id(7, state)
-    }
-
-    #[test]
-    fn terminal_downloads_queue_native_notifications_once() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut manager = TabManager::new(
-            BrowserEventSender::new(tx, || {}),
-            rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 0,
-                y: 0,
-                width: 800,
-                height: 600,
-                scale_factor: 1.0,
-            },
-            None,
-            &BrowserPreferences::default(),
-            vec![Workspace::default_workspace()],
-            vec![],
-        );
-
-        manager.record_download(test_download_info(DownloadState::InProgress), None);
-        assert!(manager.consume_download_notifications().is_empty());
-
-        manager.record_download(test_download_info(DownloadState::Completed), None);
-        let notifications = manager.consume_download_notifications();
-        assert_eq!(notifications.len(), 1);
-        assert_eq!(notifications[0].download_id, 7);
-        assert_eq!(notifications[0].file_name, "file.zip");
-        assert_eq!(notifications[0].kind, DownloadNotificationKind::Completed);
-        assert!(manager.consume_download_notifications().is_empty());
-
-        manager.record_download(test_download_info(DownloadState::Interrupted), None);
-        let notifications = manager.consume_download_notifications();
-        assert_eq!(notifications.len(), 1);
-        assert_eq!(notifications[0].kind, DownloadNotificationKind::Failed);
-    }
-
-    #[test]
-    fn first_observed_terminal_download_still_notifies() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut manager = TabManager::new(
-            BrowserEventSender::new(tx, || {}),
-            rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 0,
-                y: 0,
-                width: 800,
-                height: 600,
-                scale_factor: 1.0,
-            },
-            None,
-            &BrowserPreferences::default(),
-            vec![Workspace::default_workspace()],
-            vec![],
-        );
-
-        manager.record_download(
-            test_download_info_with_id(8, DownloadState::Completed),
-            None,
-        );
-        let notifications = manager.consume_download_notifications();
-        assert_eq!(notifications.len(), 1);
-        assert_eq!(notifications[0].download_id, 8);
-        assert_eq!(notifications[0].kind, DownloadNotificationKind::Completed);
-    }
-
-    #[test]
-    fn background_browser_spawns_run_while_another_tab_is_active() {
-        assert!(BrowserSpawnMode::Background.allows(false));
-        assert!(BrowserSpawnMode::Background.allows(true));
-        assert!(!BrowserSpawnMode::ActiveOnly.allows(false));
-        assert!(BrowserSpawnMode::ActiveOnly.allows(true));
-    }
-
-    #[test]
-    fn ram_pressure_handles_normal_and_zero_total_memory() {
-        assert_eq!(ram_pressure(50, 100), 0.5);
-        assert_eq!(ram_pressure(0, 100), 0.0);
-        assert_eq!(ram_pressure(10, 0), 0.0);
-        assert_eq!(ram_pressure(120, 100), 1.2);
-    }
-
-    #[test]
-    fn memory_pressure_thresholds_use_exact_boundaries() {
-        assert!(!is_critical_pressure(0.899_999));
-        assert!(is_critical_pressure(0.9));
-        assert!(is_critical_pressure(1.0));
-
-        assert_eq!(
-            idle_timeout_for_pressure(0.0, TAB_IDLE_TIMEOUT_NORMAL),
-            TAB_IDLE_TIMEOUT_NORMAL
-        );
-        assert_eq!(
-            idle_timeout_for_pressure(0.799_999, TAB_IDLE_TIMEOUT_NORMAL),
-            TAB_IDLE_TIMEOUT_NORMAL
-        );
-        assert_eq!(
-            idle_timeout_for_pressure(0.8, TAB_IDLE_TIMEOUT_NORMAL),
-            TAB_IDLE_TIMEOUT_PRESSURE
-        );
-        assert_eq!(
-            idle_timeout_for_pressure(0.95, TAB_IDLE_TIMEOUT_NORMAL),
-            TAB_IDLE_TIMEOUT_PRESSURE
-        );
-        assert_ne!(TAB_IDLE_TIMEOUT_NORMAL, Duration::from_secs(30));
-
-        // A shorter user timeout is never lengthened by RAM pressure.
-        let short = Duration::from_secs(20);
-        assert_eq!(idle_timeout_for_pressure(0.95, short), short);
-        assert_eq!(idle_timeout_for_pressure(0.1, short), short);
-    }
-
-    #[test]
-    fn omnibox_sync_respects_focus_and_identity_changes() {
-        assert!(!should_sync_omnibox(
-            true,
-            Some(1),
-            "https://old.example",
-            Some(1),
-            "https://new.example",
-            "typing"
-        ));
-        assert!(!should_sync_omnibox(
-            false,
-            Some(1),
-            "https://example.com",
-            Some(1),
-            "https://example.com",
-            "https://example.com"
-        ));
-        assert!(should_sync_omnibox(
-            false,
-            Some(1),
-            "https://old.example",
-            Some(2),
-            "https://new.example",
-            "https://old.example"
-        ));
-        assert!(should_sync_omnibox(
-            false,
-            Some(1),
-            "https://old.example",
-            Some(1),
-            "https://new.example",
-            "https://old.example"
-        ));
-        assert!(should_sync_omnibox(
-            false,
-            Some(1),
-            "https://example.com",
-            Some(1),
-            "https://example.com",
-            "https://typed.example"
-        ));
-        assert!(should_sync_omnibox(
-            false,
-            Some(1),
-            "https://example.com",
-            None,
-            "",
-            ""
-        ));
-    }
-
-    #[test]
-    fn hibernation_decision_respects_active_state_and_idle_boundary() {
-        let now = Instant::now();
-        let timeout = Duration::from_secs(30);
-
-        assert!(!should_hibernate_tab(
-            &TabState::Active,
-            false,
-            now,
-            timeout
-        ));
-        assert!(!should_hibernate_tab(
-            &TabState::Hibernated,
-            false,
-            now,
-            timeout
-        ));
-
-        let fresh = TabState::Background {
-            since: now - Duration::from_secs(10),
-        };
-        assert!(!should_hibernate_tab(&fresh, false, now, timeout));
-
-        let expired = TabState::Background {
-            since: now - Duration::from_secs(30),
-        };
-        assert!(should_hibernate_tab(&expired, false, now, timeout));
-        assert!(!should_hibernate_tab(&expired, true, now, timeout));
-
-        let long_idle = TabState::Background {
-            since: now - TAB_IDLE_TIMEOUT_NORMAL,
-        };
-        assert!(!should_hibernate_tab(
-            &long_idle,
-            false,
-            now,
-            TAB_IDLE_TIMEOUT_NORMAL + Duration::from_secs(1)
-        ));
-    }
-
-    #[test]
-    fn fallback_favicon_url_only_uses_http_origins() {
-        assert_eq!(
-            fallback_favicon_url("https://www.youtube.com/watch?v=x"),
-            Some("https://www.youtube.com/favicon.ico".to_string())
-        );
-        assert_eq!(
-            fallback_favicon_url("http://example.com:8080/path?q=1"),
-            Some("http://example.com:8080/favicon.ico".to_string())
-        );
-        assert_eq!(
-            fallback_favicon_url("view-source:https://example.com/"),
-            Some("https://example.com/favicon.ico".to_string())
-        );
-        assert_eq!(fallback_favicon_url("ftp://example.com"), None);
-        assert_eq!(fallback_favicon_url("file:///tmp/page.html"), None);
-        assert_eq!(fallback_favicon_url("not a url"), None);
-    }
-
-    #[test]
-    fn blank_navigation_urls_are_detected_case_insensitively() {
-        assert!(is_blank_navigation_url(""));
-        assert!(is_blank_navigation_url("   "));
-        assert!(is_blank_navigation_url("about:blank"));
-        assert!(is_blank_navigation_url(" ABOUT:BLANK "));
-        assert!(!is_blank_navigation_url("https://example.com"));
-    }
-
-    #[test]
-    fn navigation_retry_delays_are_finite_and_increase() {
-        assert_eq!(
-            next_navigation_retry_delay(0),
-            Some(Duration::from_millis(750))
-        );
-        assert_eq!(
-            next_navigation_retry_delay(1),
-            Some(Duration::from_millis(1_500))
-        );
-        assert_eq!(
-            next_navigation_retry_delay(2),
-            Some(Duration::from_millis(3_000))
-        );
-        assert_eq!(next_navigation_retry_delay(3), None);
-    }
-
-    #[test]
-    fn initial_navigation_is_reissued_only_for_blank_frames() {
-        assert!(needs_initial_navigation("", "https://example.com"));
-        assert!(needs_initial_navigation("   ", "https://example.com"));
-        assert!(needs_initial_navigation(
-            "about:blank",
-            "https://example.com"
-        ));
-        assert!(needs_initial_navigation(
-            "ABOUT:BLANK",
-            "https://example.com"
-        ));
-        assert!(!needs_initial_navigation(
-            "https://example.com",
-            "https://example.com"
-        ));
-        assert!(!needs_initial_navigation("about:blank", ""));
-    }
-
-    #[test]
-    fn restore_insert_index_clamps_to_current_tab_count() {
-        assert_eq!(restore_insert_index(0, 0), 0);
-        assert_eq!(restore_insert_index(2, 5), 2);
-        assert_eq!(restore_insert_index(5, 5), 5);
-        assert_eq!(restore_insert_index(99, 3), 3);
-    }
-
-    #[test]
-    fn closed_tab_captures_url_title_and_original_position() {
-        let tab = Tab {
-            id: 7,
-            workspace_id: 1,
-            url: "https://example.com/article".to_string(),
-            title: "Example Article".to_string(),
-            is_loading: false,
-            can_go_back: true,
-            can_go_forward: false,
-            blocked_requests: 12,
-            pinned: true,
-            state: TabState::Background {
-                since: Instant::now(),
-            },
-            browser: None,
-            favicon: None,
-        };
-
-        let closed = closed_tab_from(&tab, 3);
-        assert_eq!(closed.url, tab.url);
-        assert_eq!(closed.title, tab.title);
-        assert_eq!(closed.index, 3);
-        assert!(closed.pinned);
-    }
-
-    #[test]
-    fn pinned_insertion_indexes_preserve_section_order() {
-        let tabs = vec![
-            Tab {
-                id: 1,
-                workspace_id: 1,
-                url: "https://pinned.example".to_string(),
-                title: "Pinned".to_string(),
-                is_loading: false,
-                can_go_back: false,
-                can_go_forward: false,
-                blocked_requests: 0,
-                pinned: true,
-                state: TabState::Active,
-                browser: None,
-                favicon: None,
-            },
-            Tab {
-                id: 2,
-                workspace_id: 1,
-                url: "https://pinned-two.example".to_string(),
-                title: "Pinned Two".to_string(),
-                is_loading: false,
-                can_go_back: false,
-                can_go_forward: false,
-                blocked_requests: 0,
-                pinned: true,
-                state: TabState::Hibernated,
-                browser: None,
-                favicon: None,
-            },
-            Tab {
-                id: 3,
-                workspace_id: 1,
-                url: "https://regular.example".to_string(),
-                title: "Regular".to_string(),
-                is_loading: false,
-                can_go_back: false,
-                can_go_forward: false,
-                blocked_requests: 0,
-                pinned: false,
-                state: TabState::Hibernated,
-                browser: None,
-                favicon: None,
-            },
-        ];
-
-        assert_eq!(pinned_insert_index(&tabs, 1, None), 2);
-        assert_eq!(pinned_insert_index(&tabs, 1, Some(0)), 1);
-        assert_eq!(insertion_index(&tabs, 1, None, true), 2);
-        assert_eq!(insertion_index(&tabs, 1, Some(99), true), 2);
-        assert_eq!(insertion_index(&tabs, 1, None, false), 3);
-        assert_eq!(insertion_index(&tabs, 1, Some(0), false), 2);
-    }
-
-    #[test]
-    fn close_other_tabs_never_closes_pinned_tabs() {
-        let (mut manager, mut db_rx, active_id) = test_manager_with_storage();
-        let pinned_id = manager.create_tab(Some("https://pinned.example".to_string()), false);
-        manager.toggle_pin_tab(pinned_id);
-        let other_id = manager.create_tab(Some("https://other.example".to_string()), false);
-        let _ = drain_db_commands(&mut db_rx);
-
-        manager.handle_ui_action(UiAction::CloseOtherTabs { tab_id: active_id });
-
-        let mut remaining: Vec<u64> = manager.tabs.iter().map(|tab| tab.id).collect();
-        remaining.sort_unstable();
-        let mut expected = vec![active_id, pinned_id];
-        expected.sort_unstable();
-        assert_eq!(remaining, expected, "pinned tab must survive close-other");
-        assert!(!remaining.contains(&other_id));
-
-        // A pinned source tab may still close the other unpinned tabs.
-        manager.handle_ui_action(UiAction::CloseOtherTabs { tab_id: pinned_id });
-        let remaining: Vec<u64> = manager.tabs.iter().map(|tab| tab.id).collect();
-        assert_eq!(remaining, vec![pinned_id]);
-    }
-
-    #[test]
-    fn insertion_indexes_respect_workspace_groups() {
-        let tabs = vec![
-            Tab {
-                id: 1,
-                workspace_id: 1,
-                url: "https://one.example".to_string(),
-                title: "One".to_string(),
-                is_loading: false,
-                can_go_back: false,
-                can_go_forward: false,
-                blocked_requests: 0,
-                pinned: true,
-                state: TabState::Hibernated,
-                browser: None,
-                favicon: None,
-            },
-            Tab {
-                id: 2,
-                workspace_id: 1,
-                url: "https://two.example".to_string(),
-                title: "Two".to_string(),
-                is_loading: false,
-                can_go_back: false,
-                can_go_forward: false,
-                blocked_requests: 0,
-                pinned: false,
-                state: TabState::Hibernated,
-                browser: None,
-                favicon: None,
-            },
-            Tab {
-                id: 3,
-                workspace_id: 2,
-                url: "https://three.example".to_string(),
-                title: "Three".to_string(),
-                is_loading: false,
-                can_go_back: false,
-                can_go_forward: false,
-                blocked_requests: 0,
-                pinned: true,
-                state: TabState::Hibernated,
-                browser: None,
-                favicon: None,
-            },
-            Tab {
-                id: 4,
-                workspace_id: 2,
-                url: "https://four.example".to_string(),
-                title: "Four".to_string(),
-                is_loading: false,
-                can_go_back: false,
-                can_go_forward: false,
-                blocked_requests: 0,
-                pinned: false,
-                state: TabState::Hibernated,
-                browser: None,
-                favicon: None,
-            },
-        ];
-
-        assert_eq!(pinned_insert_index(&tabs, 2, None), 1);
-        assert_eq!(insertion_index(&tabs, 2, None, true), 3);
-        assert_eq!(insertion_index(&tabs, 2, None, false), 4);
-        assert_eq!(insertion_index(&tabs, 1, None, true), 1);
-        assert_eq!(insertion_index(&tabs, 1, None, false), 2);
-    }
-
-    #[test]
-    fn workspaces_own_tabs_and_bookmark_folders() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut manager = TabManager::new(
-            BrowserEventSender::new(tx, || {}),
-            rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 180,
-                y: 0,
-                width: 1100,
-                height: 800,
-                scale_factor: 1.0,
-            },
-            None,
-            &BrowserPreferences::default(),
-            vec![Workspace::default_workspace()],
-            vec![],
-        );
-
-        manager.create_tab(Some("https://personal.example".to_string()), true);
-        manager.create_workspace(
-            "Work".to_string(),
-            WorkspaceIcon::Code,
-            WorkspaceColor::Green,
-        );
-
-        assert_eq!(manager.active_workspace_id, 2);
-        let work_tab_id = manager
-            .active_tab_id
-            .expect("new workspace has an active tab");
-        assert_eq!(
-            manager
-                .tabs
-                .iter()
-                .find(|tab| tab.id == work_tab_id)
-                .map(|tab| tab.workspace_id),
-            Some(2)
-        );
-
-        manager.add_bookmark(work_tab_id);
-        assert_eq!(manager.bookmarks[0].folder, "Work");
-
-        manager.update_workspace(
-            2,
-            "Studio".to_string(),
-            WorkspaceIcon::Palette,
-            WorkspaceColor::Purple,
-        );
-        assert_eq!(manager.bookmarks[0].folder, "Studio");
-
-        manager.switch_workspace(1);
-        assert_eq!(manager.active_workspace_id, 1);
-
-        manager.delete_workspace(2);
-        assert!(manager.workspaces.iter().all(|workspace| workspace.id != 2));
-        assert_eq!(
-            manager
-                .tabs
-                .iter()
-                .filter(|tab| tab.workspace_id == 1)
-                .count(),
-            manager.tabs.len()
-        );
-        assert_eq!(manager.bookmarks[0].folder, "Archived Studio");
-
-        let original_url = manager.bookmarks[0].url.clone();
-        manager.save_bookmark(
-            2,
-            original_url,
-            1,
-            "https://edited.example".to_string(),
-            "Edited title".to_string(),
-            "Personal".to_string(),
-        );
-        assert_eq!(manager.bookmarks[0].workspace_id, 1);
-        assert_eq!(manager.bookmarks[0].folder, "Personal");
-        assert_eq!(manager.bookmarks[0].title, "Edited title");
-        assert_eq!(manager.bookmarks[0].url, "https://edited.example");
-
-        manager.delete_bookmark(1, "https://edited.example".to_string());
-        assert!(manager.bookmarks.is_empty());
-    }
-
-    #[test]
-    fn moving_a_bookmark_onto_an_existing_url_is_rejected() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut workspaces = vec![Workspace::default_workspace()];
-        let mut work = Workspace::default_workspace();
-        work.id = 2;
-        work.name = "Work".to_string();
-        work.is_default = false;
-        work.is_active = false;
-        workspaces.push(work);
-
-        let mut manager = TabManager::new(
-            BrowserEventSender::new(tx, || {}),
-            rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 0,
-                y: 0,
-                width: 800,
-                height: 600,
-                scale_factor: 1.0,
-            },
-            None,
-            &BrowserPreferences::default(),
-            workspaces,
-            vec![],
-        );
-        // Same URL in two workspaces. Moving the Personal row into Work must
-        // be rejected because Work already owns that URL.
-        manager.bookmarks.push(BookmarkItem {
-            id: -1,
-            workspace_id: 1,
-            url: "https://shared.example".to_string(),
-            title: "Old".to_string(),
-            folder: "Personal".to_string(),
-        });
-        manager.bookmarks.push(BookmarkItem {
-            id: -1,
-            workspace_id: 2,
-            url: "https://shared.example".to_string(),
-            title: "Target".to_string(),
-            folder: "Work".to_string(),
-        });
-
-        manager.save_bookmark(
-            1,
-            "https://shared.example".to_string(),
-            2,
-            "https://shared.example".to_string(),
-            "Edited".to_string(),
-            "Work".to_string(),
-        );
-
-        assert_eq!(manager.bookmarks.len(), 2);
-        assert_eq!(manager.bookmarks[0].workspace_id, 1);
-        assert_eq!(manager.bookmarks[0].url, "https://shared.example");
-        assert_eq!(manager.bookmarks[0].title, "Old");
-        assert_eq!(manager.bookmarks[1].workspace_id, 2);
-        assert_eq!(manager.bookmarks[1].title, "Target");
-    }
-
-    #[test]
-    fn closing_the_last_tab_stays_in_the_same_workspace() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut manager = TabManager::new(
-            BrowserEventSender::new(tx, || {}),
-            rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 180,
-                y: 0,
-                width: 1100,
-                height: 800,
-                scale_factor: 1.0,
-            },
-            None,
-            &BrowserPreferences::default(),
-            vec![Workspace::default_workspace()],
-            vec![],
-        );
-
-        manager.create_tab(Some("https://personal.example".to_string()), true);
-        manager.create_workspace(
-            "Work".to_string(),
-            WorkspaceIcon::Code,
-            WorkspaceColor::Green,
-        );
-        manager.switch_workspace(1);
-
-        let personal_id = manager.active_tab_id.expect("personal tab is active");
-        manager.close_tab(personal_id);
-
-        assert_eq!(manager.active_workspace_id, 1);
-        let active = manager
-            .tabs
-            .iter()
-            .find(|tab| Some(tab.id) == manager.active_tab_id)
-            .expect("a replacement tab is opened");
-        assert_eq!(active.workspace_id, 1);
-    }
-
-    #[test]
-    fn restore_session_normalizes_unknown_workspace_ids() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut manager = TabManager::new(
-            BrowserEventSender::new(tx, || {}),
-            rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 180,
-                y: 0,
-                width: 1100,
-                height: 800,
-                scale_factor: 1.0,
-            },
-            None,
-            &BrowserPreferences::default(),
-            vec![Workspace::default_workspace()],
-            vec![],
-        );
-
-        manager.restore_session(vec![SessionTabSnapshot {
-            workspace_id: 99,
-            url: "https://stale.example".to_string(),
-            title: "Stale".to_string(),
-            is_active: true,
-            is_hibernated: true,
-            is_pinned: false,
-        }]);
-
-        assert_eq!(manager.active_workspace_id, 1);
-        assert!(manager.tabs.iter().all(|tab| tab.workspace_id == 1));
-    }
-
-    #[test]
-    fn workspace_selection_prefers_last_active_over_default() {
-        let mut workspaces = vec![
-            Workspace {
-                id: 1,
-                name: "Personal".to_string(),
-                icon: WorkspaceIcon::Work,
-                color: WorkspaceColor::Blue,
-                is_default: true,
-                is_active: false,
-            },
-            Workspace {
-                id: 2,
-                name: "Studio".to_string(),
-                icon: WorkspaceIcon::Palette,
-                color: WorkspaceColor::Purple,
-                is_default: false,
-                is_active: true,
-            },
-        ];
-        assert_eq!(
-            normalize_workspace_selection(&mut workspaces, WorkspaceStartupBehavior::LastActive),
-            2
-        );
-        assert!(!workspaces[0].is_active);
-        assert!(workspaces[1].is_active);
-        assert!(workspaces[0].is_default);
-        assert!(!workspaces[1].is_default);
-    }
-
-    #[test]
-    fn workspace_selection_can_prefer_the_default_space() {
-        let mut workspaces = vec![
-            Workspace {
-                id: 1,
-                name: "Personal".to_string(),
-                icon: WorkspaceIcon::Work,
-                color: WorkspaceColor::Blue,
-                is_default: true,
-                is_active: false,
-            },
-            Workspace {
-                id: 2,
-                name: "Studio".to_string(),
-                icon: WorkspaceIcon::Palette,
-                color: WorkspaceColor::Purple,
-                is_default: false,
-                is_active: true,
-            },
-        ];
-        assert_eq!(
-            normalize_workspace_selection(
-                &mut workspaces,
-                WorkspaceStartupBehavior::DefaultWorkspace
-            ),
-            1
-        );
-        assert!(workspaces[0].is_active);
-        assert!(!workspaces[1].is_active);
-        assert!(workspaces[0].is_default);
-    }
-
-    #[test]
-    fn last_active_workspace_restores_and_default_stays_separate() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut manager = TabManager::new(
-            BrowserEventSender::new(tx, || {}),
-            rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 180,
-                y: 0,
-                width: 1100,
-                height: 800,
-                scale_factor: 1.0,
-            },
-            None,
-            &BrowserPreferences::default(),
-            vec![
-                Workspace {
-                    is_active: false,
-                    ..Workspace::default_workspace()
-                },
-                Workspace {
-                    id: 2,
-                    name: "Studio".to_string(),
-                    icon: WorkspaceIcon::Palette,
-                    color: WorkspaceColor::Purple,
-                    is_default: false,
-                    is_active: true,
-                },
-            ],
-            vec![],
-        );
-
-        // The workspace open at shutdown, not the default, opens at startup.
-        assert_eq!(manager.active_workspace_id, 2);
-        assert!(manager.workspaces[0].is_default);
-        assert!(!manager.workspaces[1].is_default);
-
-        manager.set_default_workspace(2);
-        assert!(!manager.workspaces[0].is_default);
-        assert!(manager.workspaces[1].is_default);
-        assert_eq!(manager.active_workspace_id, 2);
-
-        let snapshots = manager.workspace_snapshots();
-        assert!(!snapshots[0].is_default);
-        assert!(snapshots[1].is_default);
-        assert!(!snapshots[0].is_active);
-        assert!(snapshots[1].is_active);
-
-        let (restart_tx, restart_rx) = crossbeam_channel::unbounded();
-        let restarted = TabManager::new(
-            BrowserEventSender::new(restart_tx, || {}),
-            restart_rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 180,
-                y: 0,
-                width: 1100,
-                height: 800,
-                scale_factor: 1.0,
-            },
-            None,
-            &BrowserPreferences::default(),
-            snapshots,
-            vec![],
-        );
-        assert_eq!(restarted.active_workspace_id, 2);
-    }
-
-    #[test]
-    fn restore_keeps_default_workspace_when_it_has_no_saved_tabs() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut manager = TabManager::new(
-            BrowserEventSender::new(tx, || {}),
-            rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 180,
-                y: 0,
-                width: 1100,
-                height: 800,
-                scale_factor: 1.0,
-            },
-            None,
-            &BrowserPreferences::default(),
-            vec![
-                Workspace {
-                    is_default: false,
-                    is_active: false,
-                    ..Workspace::default_workspace()
-                },
-                Workspace {
-                    id: 2,
-                    name: "Studio".to_string(),
-                    icon: WorkspaceIcon::Palette,
-                    color: WorkspaceColor::Purple,
-                    is_default: true,
-                    is_active: false,
-                },
-            ],
-            vec![],
-        );
-
-        manager.restore_session(vec![SessionTabSnapshot {
-            workspace_id: 1,
-            url: "https://personal.example".to_string(),
-            title: "Personal".to_string(),
-            is_active: true,
-            is_hibernated: true,
-            is_pinned: false,
-        }]);
-
-        assert_eq!(manager.active_workspace_id, 2);
-        let active = manager
-            .tabs
-            .iter()
-            .find(|tab| Some(tab.id) == manager.active_tab_id)
-            .expect("fresh tab is created");
-        assert_eq!(active.workspace_id, 2);
-    }
-
-    #[test]
-    fn deleting_the_default_workspace_reassigns_it() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut manager = TabManager::new(
-            BrowserEventSender::new(tx, || {}),
-            rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 180,
-                y: 0,
-                width: 1100,
-                height: 800,
-                scale_factor: 1.0,
-            },
-            None,
-            &BrowserPreferences::default(),
-            vec![
-                Workspace::default_workspace(),
-                Workspace {
-                    id: 2,
-                    name: "Studio".to_string(),
-                    icon: WorkspaceIcon::Palette,
-                    color: WorkspaceColor::Purple,
-                    is_default: false,
-                    is_active: false,
-                },
-            ],
-            vec![],
-        );
-
-        manager.delete_workspace(1);
-
-        assert_eq!(manager.workspaces.len(), 1);
-        assert_eq!(manager.workspaces[0].id, 2);
-        assert!(manager.workspaces[0].is_default);
-    }
-
-    #[test]
-    fn preferred_favicon_url_prefers_site_icon_candidates() {
-        assert_eq!(preferred_favicon_url(&[]), None);
-
-        let urls = vec![
-            "https://example.com/apple-touch-icon.png".to_string(),
-            "https://example.com/icon-512.png".to_string(),
-            "https://example.com/favicon.ico".to_string(),
-        ];
-        assert_eq!(
-            preferred_favicon_url(&urls),
-            Some("https://example.com/favicon.ico".to_string())
-        );
-
-        let urls = vec![
-            "https://example.com/apple-touch-icon.png".to_string(),
-            "https://example.com/theme-icon.png".to_string(),
-        ];
-        assert_eq!(
-            preferred_favicon_url(&urls),
-            Some("https://example.com/apple-touch-icon.png".to_string())
-        );
-
-        let urls = vec![
-            "https://example.com/favicon-32x32.png".to_string(),
-            "https://example.com/legacy.ico".to_string(),
-        ];
-        assert_eq!(
-            preferred_favicon_url(&urls),
-            Some("https://example.com/favicon-32x32.png".to_string())
-        );
-
-        let urls = vec![
-            "https://cdn.example.com/a.png".to_string(),
-            "https://cdn.example.com/b.png".to_string(),
-        ];
-        assert_eq!(
-            preferred_favicon_url(&urls),
-            Some("https://cdn.example.com/a.png".to_string())
-        );
-    }
-
-    type DbReceiver = UnboundedReceiver<DbCommand>;
-
-    fn test_manager_with_storage() -> (TabManager, DbReceiver, u64) {
-        let (event_tx, event_rx) = crossbeam_channel::unbounded();
-        let (db_tx, mut db_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut manager = TabManager::new(
-            BrowserEventSender::new(event_tx, || {}),
-            event_rx,
-            std::ptr::null_mut(),
-            ContentRect {
-                x: 0,
-                y: 0,
-                width: 800,
-                height: 600,
-                scale_factor: 1.0,
-            },
-            Some(StorageHandle::from_sender(db_tx)),
-            &BrowserPreferences::default(),
-            vec![Workspace::default_workspace()],
-            vec![],
-        );
-        let normal_tab_id = manager.create_tab(Some("https://personal.example".to_string()), true);
-        let _ = drain_db_commands(&mut db_rx);
-        (manager, db_rx, normal_tab_id)
-    }
-
-    fn drain_db_commands(receiver: &mut DbReceiver) -> Vec<DbCommand> {
-        let mut commands = Vec::new();
-        while let Ok(command) = receiver.try_recv() {
-            commands.push(command);
-        }
-        commands
-    }
-
-    fn private_tab_id(manager: &TabManager) -> u64 {
-        manager
-            .tabs
-            .iter()
-            .find(|tab| Workspace::is_private_id(tab.workspace_id))
-            .map(|tab| tab.id)
-            .expect("incognito tab should exist")
-    }
-
-    fn assert_public_snapshots(commands: &[DbCommand]) {
-        for command in commands {
-            match command {
-                DbCommand::SaveSession { tabs } => assert!(
-                    tabs.iter()
-                        .all(|tab| !Workspace::is_private_id(tab.workspace_id)),
-                    "private tab reached the session snapshot"
-                ),
-                DbCommand::SaveWorkspaces { workspaces } => assert!(
-                    workspaces
-                        .iter()
-                        .all(|workspace| !Workspace::is_private_id(workspace.id)),
-                    "private workspace reached the workspace snapshot"
-                ),
-                DbCommand::AddBookmark { workspace_id, .. }
-                | DbCommand::DeleteBookmark { workspace_id, .. } => assert!(
-                    !Workspace::is_private_id(*workspace_id),
-                    "private bookmark reached SQLite"
-                ),
-                DbCommand::SaveBookmark {
-                    original_workspace_id,
-                    workspace_id,
-                    ..
-                } => assert!(
-                    !Workspace::is_private_id(*original_workspace_id)
-                        && !Workspace::is_private_id(*workspace_id),
-                    "private bookmark edit reached SQLite"
-                ),
-                _ => {}
-            }
-        }
-    }
-
-    #[test]
-    fn incognito_shortcut_reuses_one_private_workspace() {
-        let (mut manager, mut db_rx, _normal_tab_id) = test_manager_with_storage();
-
-        manager.new_private_window();
-        assert_eq!(manager.active_workspace_id, Workspace::PRIVATE_ID);
-        assert_eq!(
-            manager
-                .workspaces
-                .iter()
-                .filter(|workspace| Workspace::is_private_id(workspace.id))
-                .count(),
-            1
-        );
-        let first_private = private_tab_id(&manager);
-
-        manager.new_private_window();
-        assert_eq!(
-            manager
-                .tabs
-                .iter()
-                .filter(|tab| Workspace::is_private_id(tab.workspace_id))
-                .count(),
-            2
-        );
-        assert_eq!(
-            manager
-                .workspaces
-                .iter()
-                .filter(|workspace| Workspace::is_private_id(workspace.id))
-                .count(),
-            1
-        );
-        let private_ids: Vec<u64> = manager
-            .tabs
-            .iter()
-            .filter(|tab| Workspace::is_private_id(tab.workspace_id))
-            .map(|tab| tab.id)
-            .collect();
-        assert_eq!(private_ids.len(), 2);
-        assert_ne!(private_ids[0], private_ids[1]);
-        assert!(private_ids.contains(&first_private));
-        assert_public_snapshots(&drain_db_commands(&mut db_rx));
-    }
-
-    #[test]
-    fn incognito_navigation_and_snapshots_never_emit_history_writes() {
-        let (mut manager, mut db_rx, _normal_tab_id) = test_manager_with_storage();
-        manager.new_private_window();
-        let private_id = private_tab_id(&manager);
-        let _ = drain_db_commands(&mut db_rx);
-
-        manager.handle_browser_event(BrowserEvent::AddressChange {
-            tab_id: private_id,
-            url: "https://secret.example/path".to_string(),
-        });
-        manager.handle_browser_event(BrowserEvent::TitleChange {
-            tab_id: private_id,
-            title: "Secret title".to_string(),
-        });
-        manager.sync_session();
-
-        let commands = drain_db_commands(&mut db_rx);
-        assert!(
-            commands
-                .iter()
-                .all(|command| !matches!(command, DbCommand::RecordVisit { .. })),
-            "incognito navigation wrote a history visit"
-        );
-        assert_public_snapshots(&commands);
-        assert!(manager
-            .session_snapshots()
-            .iter()
-            .all(|tab| !Workspace::is_private_id(tab.workspace_id)
-                && tab.url != "https://secret.example/path"));
-        assert!(manager
-            .workspace_snapshots()
-            .iter()
-            .all(|workspace| !Workspace::is_private_id(workspace.id)));
-    }
-
-    #[test]
-    fn incognito_popups_and_view_source_inherit_private_workspace() {
-        let (mut manager, mut db_rx, normal_tab_id) = test_manager_with_storage();
-        manager.new_private_window();
-        let private_id = private_tab_id(&manager);
-        let _ = drain_db_commands(&mut db_rx);
-
-        manager.handle_browser_event(BrowserEvent::OpenUrlFromTab {
-            tab_id: private_id,
-            url: "https://popup.example".to_string(),
-            background: false,
-        });
-        manager.handle_browser_event(BrowserEvent::OpenUrlFromTab {
-            tab_id: private_id,
-            url: "https://background.example".to_string(),
-            background: true,
-        });
-        manager.handle_browser_event(BrowserEvent::ViewSource {
-            tab_id: private_id,
-            url: "https://secret.example".to_string(),
-        });
-
-        let private_tabs: Vec<_> = manager
-            .tabs
-            .iter()
-            .filter(|tab| Workspace::is_private_id(tab.workspace_id))
-            .collect();
-        assert_eq!(private_tabs.len(), 4);
-        assert_eq!(
-            manager
-                .tabs
-                .iter()
-                .filter(|tab| tab.id == normal_tab_id)
-                .count(),
-            1
-        );
-        assert!(private_tabs
-            .iter()
-            .any(|tab| tab.url == "https://popup.example"));
-        assert!(private_tabs
-            .iter()
-            .any(|tab| tab.url == "https://background.example"));
-        assert!(private_tabs
-            .iter()
-            .any(|tab| tab.url == "view-source:https://secret.example"));
-
-        let commands = drain_db_commands(&mut db_rx);
-        assert!(
-            commands
-                .iter()
-                .all(|command| !matches!(command, DbCommand::RecordVisit { .. })),
-            "incognito popup wrote a history visit"
-        );
-        assert_public_snapshots(&commands);
-    }
-
-    #[test]
-    fn closing_last_incognito_tab_returns_to_the_previous_workspace() {
-        let (mut manager, mut db_rx, normal_tab_id) = test_manager_with_storage();
-        manager.new_private_window();
-        let private_id = private_tab_id(&manager);
-        let _ = drain_db_commands(&mut db_rx);
-
-        manager.close_tab(private_id);
-
-        assert!(!manager
-            .workspaces
-            .iter()
-            .any(|workspace| Workspace::is_private_id(workspace.id)));
-        assert_eq!(manager.active_workspace_id, Workspace::DEFAULT_ID);
-        assert_eq!(manager.active_tab_id, Some(normal_tab_id));
-        assert!(manager.private_context.is_none());
-        assert_eq!(
-            manager.recently_closed.last().map(|tab| tab.workspace_id),
-            Some(Workspace::PRIVATE_ID)
-        );
-        assert_public_snapshots(&drain_db_commands(&mut db_rx));
-    }
-
-    #[test]
-    fn incognito_bookmarks_and_downloads_bypass_sqlite() {
-        let (mut manager, mut db_rx, normal_tab_id) = test_manager_with_storage();
-        manager.new_private_window();
-        let private_id = private_tab_id(&manager);
-        let _ = drain_db_commands(&mut db_rx);
-
-        let mut info = test_download_info_with_id(91, DownloadState::InProgress);
-        info.tab_id = private_id;
-        manager.record_download(info, None);
-        manager.add_bookmark(private_id);
-        manager.save_bookmark(
-            Workspace::PRIVATE_ID,
-            "https://secret.example".to_string(),
-            Workspace::PRIVATE_ID,
-            "https://secret.example".to_string(),
-            "Secret".to_string(),
-            Workspace::PRIVATE_NAME.to_string(),
-        );
-        manager.delete_bookmark(Workspace::PRIVATE_ID, "https://secret.example".to_string());
-
-        let commands = drain_db_commands(&mut db_rx);
-        assert!(
-            commands.iter().all(|command| !matches!(
-                command,
-                DbCommand::SaveDownload { .. }
-                    | DbCommand::AddBookmark { .. }
-                    | DbCommand::SaveBookmark { .. }
-                    | DbCommand::DeleteBookmark { .. }
-            )),
-            "incognito bookmark or download reached SQLite"
-        );
-        assert_public_snapshots(&commands);
-
-        // The same channel still carries normal writes, so the assertions above
-        // prove privacy rather than a disconnected storage handle.
-        manager.add_bookmark(normal_tab_id);
-        assert!(drain_db_commands(&mut db_rx)
-            .iter()
-            .any(|command| matches!(command, DbCommand::AddBookmark { .. })));
-    }
-
-    #[test]
-    fn retrying_a_private_download_reopens_it_incognito() {
-        let (mut manager, mut db_rx, _normal_tab_id) = test_manager_with_storage();
-        manager.new_private_window();
-        let private_id = private_tab_id(&manager);
-        let _ = drain_db_commands(&mut db_rx);
-
-        let mut info = test_download_info_with_id(92, DownloadState::Interrupted);
-        info.tab_id = private_id;
-        manager.record_download(info, None);
-        let _ = drain_db_commands(&mut db_rx);
-
-        manager.close_tab(private_id);
-        let _ = drain_db_commands(&mut db_rx);
-        assert_eq!(manager.active_workspace_id, Workspace::DEFAULT_ID);
-
-        manager.handle_ui_action(UiAction::RetryDownload { download_id: 92 });
-
-        let active_id = manager.active_tab_id.expect("retry opens a tab");
-        let active = manager
-            .tabs
-            .iter()
-            .find(|tab| tab.id == active_id)
-            .expect("active tab exists");
-        assert_eq!(active.workspace_id, Workspace::PRIVATE_ID);
-        assert_eq!(active.url, "https://example.com/file.zip");
-        assert_public_snapshots(&drain_db_commands(&mut db_rx));
-    }
-
-    #[test]
-    fn restore_ignores_private_rows_from_a_stale_database() {
-        let (mut manager, mut db_rx, _normal_tab_id) = test_manager_with_storage();
-
-        manager.restore_session(vec![SessionTabSnapshot {
-            workspace_id: Workspace::PRIVATE_ID,
-            url: "https://secret.example".to_string(),
-            title: "Secret".to_string(),
-            is_active: true,
-            is_hibernated: true,
-            is_pinned: false,
-        }]);
-
-        assert!(manager
-            .tabs
-            .iter()
-            .all(|tab| !Workspace::is_private_id(tab.workspace_id)
-                && tab.url != "https://secret.example"));
-        assert_ne!(manager.active_workspace_id, Workspace::PRIVATE_ID);
-        assert_public_snapshots(&drain_db_commands(&mut db_rx));
-    }
-
-    #[test]
-    fn reloaded_bookmarks_and_history_mirror_into_chrome_state() {
-        let mut manager = permission_test_manager();
-        manager
-            .event_sender
-            .send(BrowserEvent::BookmarksReloaded {
-                bookmarks: vec![
-                    BookmarkItem {
-                        id: 1,
-                        workspace_id: Workspace::DEFAULT_ID,
-                        url: "https://docs.example".to_string(),
-                        title: "Docs".to_string(),
-                        folder: "Personal".to_string(),
-                    },
-                    BookmarkItem {
-                        id: 2,
-                        workspace_id: Workspace::PRIVATE_ID,
-                        url: "https://secret.example".to_string(),
-                        title: "Secret".to_string(),
-                        folder: "Private".to_string(),
-                    },
-                ],
-            })
-            .expect("send bookmark reload");
-        manager
-            .event_sender
-            .send(BrowserEvent::HistoryLoaded {
-                items: vec![HistoryItem {
-                    url: "https://docs.example".to_string(),
-                    title: "Docs".to_string(),
-                    visit_count: 2,
-                    last_visited: 100,
-                }],
-            })
-            .expect("send history load");
-        manager.pump_events();
-
-        let mut state = ChromeState::default();
-        manager.update_chrome_state(&mut state);
-        assert_eq!(state.bookmarks.len(), 1);
-        assert_eq!(state.bookmarks[0].url, "https://docs.example");
-        assert_eq!(state.history.len(), 1);
-        assert_eq!(state.history[0].url, "https://docs.example");
-    }
-
-    #[test]
-    fn history_shortcut_event_is_consumed_once() {
-        let mut manager = permission_test_manager();
-        manager
-            .event_sender
-            .send(BrowserEvent::BrowserShortcut {
-                tab_id: 0,
-                shortcut: BrowserShortcut::OpenHistory,
-            })
-            .expect("send history shortcut");
-        manager.pump_events();
-
-        assert!(manager.consume_history_request());
-        assert!(!manager.consume_history_request());
-    }
-}
+#[path = "hibernation/tests.rs"]
+mod tests;

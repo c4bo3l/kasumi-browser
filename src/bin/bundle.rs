@@ -5,6 +5,34 @@ fn bundle_version() -> Result<semver::Version, semver::Error> {
     semver::Version::parse(env!("CARGO_PKG_VERSION"))
 }
 
+/// Copy optional user-downloaded adblock filter lists next to the executable
+/// so release builds can find `assets/filters` relative to the bundle.
+fn copy_optional_filter_assets(
+    manifest_dir: &std::path::Path,
+    executable_dir: &std::path::Path,
+) -> std::io::Result<bool> {
+    let filters = manifest_dir.join("assets/filters");
+    if !filters.is_dir() {
+        return Ok(false);
+    }
+    let destination = executable_dir.join("assets/filters");
+    std::fs::create_dir_all(&destination)?;
+    let mut copied = false;
+    for entry in std::fs::read_dir(&filters)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("txt") {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        std::fs::copy(&path, destination.join(name))?;
+        copied = true;
+    }
+    Ok(copied)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     {
@@ -35,6 +63,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             resources_path,
             bundle_info,
         )?;
+
+        let executable_dir = bundle_path.join("Contents/MacOS");
+        if copy_optional_filter_assets(
+            &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            &executable_dir,
+        )? {
+            println!("Copied optional adblock filter lists into the app bundle");
+        }
 
         // cef::build_util generates camera and microphone usage descriptions,
         // but Chromium's macOS screen/audio capture also needs these TCC keys.
@@ -192,114 +228,5 @@ fn xml_escape(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::bundle_version;
-    #[cfg(target_os = "macos")]
-    use super::{add_capture_usage_keys, insert_plist_string_key, xml_escape};
-    use std::path::Path;
-
-    const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-    fn repo_file(relative: &str) -> String {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
-        std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()))
-    }
-
-    #[test]
-    fn bundle_version_is_derived_from_cargo_package_version() {
-        let version = bundle_version().expect("valid package version");
-        assert_eq!(version.to_string(), PACKAGE_VERSION);
-    }
-
-    #[test]
-    fn clean_scripts_remove_runtime_and_legacy_cef_caches() {
-        let makefile = repo_file("Makefile");
-        assert!(makefile.contains("rm -rf target/cache target/cef_cache"));
-        let dev_sh = repo_file("scripts/dev.sh");
-        assert!(dev_sh.contains("rm -rf target/cache target/cef_cache"));
-        let dev_bat = repo_file("scripts/dev.bat");
-        assert!(dev_bat.contains("if exist target\\cache rmdir /s /q target\\cache"));
-        assert!(dev_bat.contains("if exist target\\cef_cache rmdir /s /q target\\cef_cache"));
-    }
-
-    #[test]
-    fn installer_script_has_required_safety_guards() {
-        let installer = repo_file("installer/kasumi-browser.nsi");
-        assert!(installer.contains("Unicode True"));
-        assert!(installer.contains("SetRegView 64"));
-        assert!(installer.contains("SetShellVarContext all"));
-        assert!(installer.contains("CheckKasumiNotRunning"));
-        assert!(installer.contains("IfErrors"));
-        assert!(installer.contains("WriteRegStr HKLM \"${UNINSTALLKEY}\" \"UninstallString\" '\"$INSTDIR\\Uninstall.exe\"'"));
-        assert!(installer.contains("MessageBox MB_YESNO"));
-        assert!(installer.contains("RMDir /r \"$UserDataDir\""));
-    }
-
-    #[test]
-    fn documented_and_installer_versions_match_cargo_toml() {
-        let cargo_toml = repo_file("Cargo.toml");
-        assert!(cargo_toml.contains(&format!("version = \"{PACKAGE_VERSION}\"")));
-
-        let agents = repo_file("AGENTS.md");
-        assert!(agents.contains(&format!("version = \"{PACKAGE_VERSION}\"")));
-
-        let readme = repo_file("README.md");
-        assert!(readme.contains(&format!("Current version: **{PACKAGE_VERSION}**")));
-
-        let release_notes = repo_file("RELEASE_NOTES.md");
-        let latest_heading = release_notes
-            .lines()
-            .find(|line| line.starts_with("## v"))
-            .unwrap_or_default();
-        assert!(
-            latest_heading.starts_with(&format!("## v{PACKAGE_VERSION}")),
-            "latest release-notes heading was {latest_heading:?}, expected v{PACKAGE_VERSION}"
-        );
-
-        let installer = repo_file("installer/kasumi-browser.nsi");
-        assert!(
-            installer.contains(&format!("!define APPVERSION \"{PACKAGE_VERSION}\"")),
-            "NSIS default version must match Cargo.toml"
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn adds_screen_and_audio_capture_keys_for_helpers() {
-        let plist =
-            "<dict>\n\t<key>NSCameraUsageDescription</key>\n\t<string>Camera</string>\n</dict>";
-        let updated = add_capture_usage_keys(plist);
-        assert!(updated.contains("<key>NSScreenCaptureUsageDescription</key>"));
-        assert!(updated.contains("<key>NSAudioCaptureUsageDescription</key>"));
-        assert!(updated.contains("<key>NSCameraUsageDescription</key>"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn adds_missing_usage_description_before_the_plist_dictionary_closes() {
-        let plist = "<?xml version=\"1.0\"?>\n<plist><dict>\n\t<key>CFBundleName</key>\n\t<string>KasumiBrowser</string>\n</dict></plist>\n";
-        let updated =
-            insert_plist_string_key(plist, "NSScreenCaptureUsageDescription", "Share a screen");
-        assert!(updated.contains(
-            "\t<key>NSScreenCaptureUsageDescription</key>\n\t<string>Share a screen</string>\n</dict>"
-        ));
-        assert!(updated.ends_with("</dict></plist>\n"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn existing_usage_description_is_not_duplicated() {
-        let plist = "<dict>\n\t<key>NSScreenCaptureUsageDescription</key>\n\t<string>Original</string>\n</dict>";
-        assert_eq!(
-            insert_plist_string_key(plist, "NSScreenCaptureUsageDescription", "Replacement"),
-            plist
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn usage_descriptions_are_xml_escaped() {
-        assert_eq!(xml_escape("A & B < C"), "A &amp; B &lt; C");
-    }
-}
+#[path = "bundle/tests.rs"]
+mod tests;

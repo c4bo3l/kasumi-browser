@@ -5,12 +5,13 @@
 
 #![allow(dead_code)]
 
-use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::browser::client::{is_internal_view_url, new_tab_disposition};
+use crate::browser::client::new_tab_disposition;
 use crate::events::{BrowserEvent, BrowserEventSender};
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
@@ -43,30 +44,93 @@ const STARTER_RULES: &[&str] = &[
     "||advertising.com^",
 ];
 
+/// Maximum size of an optional filter list loaded from disk.
+const MAX_FILTER_LIST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Candidate filter-list paths anchored to the executable directory and, for
+/// development builds only, the build manifest. The process working directory
+/// is never consulted, and release builds never read source-tree assets.
+pub fn filter_list_candidates(
+    name: &str,
+    executable_dir: Option<&Path>,
+    manifest_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = executable_dir {
+        paths.push(dir.join("assets/filters").join(name));
+    }
+    if let Some(dir) = manifest_dir {
+        paths.push(dir.join("assets/filters").join(name));
+    }
+    paths
+}
+
+fn current_filter_list_candidates(name: &str) -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let manifest_dir = if cfg!(debug_assertions) {
+        Some(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"))))
+    } else {
+        None
+    };
+    filter_list_candidates(name, exe_dir.as_deref(), manifest_dir.as_deref())
+}
+
+/// Open the file once, verify the handle's metadata, and read at most
+/// `max_bytes + 1` bytes from that same handle so a path swap or growth after
+/// the metadata check cannot bypass the size cap.
+pub fn read_filter_list_limited(path: &Path, max_bytes: u64) -> std::io::Result<Option<String>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > max_bytes {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+        return Ok(None);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+fn load_filter_list(name: &str, filter_set: &mut FilterSet, parse_opts: ParseOptions) -> bool {
+    for path in current_filter_list_candidates(name) {
+        match read_filter_list_limited(&path, MAX_FILTER_LIST_BYTES) {
+            Ok(Some(content)) => {
+                filter_set.add_filter_list(content, parse_opts);
+                tracing::info!("Loaded adblock filter list {}", path.display());
+                return true;
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                "Could not read adblock filter list {}: {error}",
+                path.display()
+            ),
+        }
+    }
+    false
+}
+
 /// Create and compile the adblock engine.
 pub fn create_adblock_engine() -> Arc<Engine> {
     let mut filter_set = FilterSet::default();
     let parse_opts = ParseOptions::default();
 
-    let easylist_path = Path::new("assets/filters/easylist.txt");
-    let easyprivacy_path = Path::new("assets/filters/easyprivacy.txt");
-
     let mut rules_loaded = 0;
 
-    if easylist_path.exists() {
-        if let Ok(content) = fs::read_to_string(easylist_path) {
-            filter_set.add_filter_list(content, parse_opts);
-            rules_loaded += 1;
-            tracing::info!("Loaded EasyList from {:?}", easylist_path);
-        }
+    if load_filter_list("easylist.txt", &mut filter_set, parse_opts) {
+        rules_loaded += 1;
     }
-
-    if easyprivacy_path.exists() {
-        if let Ok(content) = fs::read_to_string(easyprivacy_path) {
-            filter_set.add_filter_list(content, parse_opts);
-            rules_loaded += 1;
-            tracing::info!("Loaded EasyPrivacy from {:?}", easyprivacy_path);
-        }
+    if load_filter_list("easyprivacy.txt", &mut filter_set, parse_opts) {
+        rules_loaded += 1;
     }
 
     if rules_loaded == 0 {
@@ -116,7 +180,7 @@ wrap_resource_request_handler! {
     impl ResourceRequestHandler {
         fn on_before_resource_load(
             &self,
-            _browser: Option<&mut cef::Browser>,
+            browser: Option<&mut cef::Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut cef::Request>,
             _callback: Option<&mut Callback>,
@@ -135,8 +199,16 @@ wrap_resource_request_handler! {
                 return ReturnValue::CONTINUE;
             }
 
-            let first_party_url = frame
-                .map(|f| CefString::from(&f.url()).to_string())
+            // Third-party/domain rules must be evaluated against the top-level
+            // document, not the subframe that issued the request. Fall back to
+            // the request frame only when the main frame URL is unavailable.
+            let first_party_url = browser
+                .and_then(|browser| browser.main_frame())
+                .map(|frame| CefString::from(&frame.url()).to_string())
+                .filter(|url| !url.is_empty())
+                .or_else(|| {
+                    frame.map(|f| CefString::from(&f.url()).to_string())
+                })
                 .unwrap_or_default();
 
             let req_type = map_resource_type(req.resource_type());
@@ -144,7 +216,8 @@ wrap_resource_request_handler! {
                 return ReturnValue::CONTINUE;
             }
 
-            if let Ok(adblock_req) = Request::new(&url, &first_party_url, req_type, "") {
+            let method = CefString::from(&req.method()).to_string();
+            if let Ok(adblock_req) = Request::new(&url, &first_party_url, req_type, &method) {
                 let result = self.engine.check_network_request(&adblock_req);
                 if result.filter.is_some() && result.exception.is_none() {
                     let _ = self.event_sender.send(BrowserEvent::RequestBlocked {
@@ -163,6 +236,18 @@ wrap_resource_request_handler! {
             ReturnValue::CONTINUE
         }
     }
+}
+
+/// Translate an `on_open_urlfrom_tab` request into a Kasumi tab event.
+/// Chromium internal views (view-source/devtools) are routed through the same
+/// verified tab manager path as ordinary popups so no untracked CEF popup can
+/// inherit this tab's client.
+pub fn route_open_url(url: &str, disposition: WindowOpenDisposition) -> Option<(String, bool)> {
+    if url.is_empty() {
+        return None;
+    }
+    let background = new_tab_disposition(disposition)?;
+    Some((url.to_string(), background))
 }
 
 wrap_request_handler! {
@@ -185,10 +270,7 @@ wrap_request_handler! {
                 return 0;
             };
             let url = url.to_string();
-            if url.is_empty() || is_internal_view_url(&url) {
-                return 0;
-            }
-            let Some(background) = new_tab_disposition(target_disposition) else {
+            let Some((url, background)) = route_open_url(&url, target_disposition) else {
                 return 0;
             };
 
@@ -229,101 +311,5 @@ pub fn create_tab_request_handler(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{adblock_applies_to, create_adblock_engine, map_resource_type};
-    use adblock::request::Request;
-    use cef::ResourceType;
-
-    #[test]
-    fn resource_types_map_to_adblock_names() {
-        assert_eq!(map_resource_type(ResourceType::MAIN_FRAME), "main_frame");
-        assert_eq!(map_resource_type(ResourceType::SUB_FRAME), "sub_frame");
-        assert_eq!(map_resource_type(ResourceType::STYLESHEET), "stylesheet");
-        assert_eq!(map_resource_type(ResourceType::SCRIPT), "script");
-        assert_eq!(map_resource_type(ResourceType::IMAGE), "image");
-        assert_eq!(map_resource_type(ResourceType::FAVICON), "image");
-        assert_eq!(map_resource_type(ResourceType::FONT_RESOURCE), "font");
-        assert_eq!(map_resource_type(ResourceType::MEDIA), "media");
-        assert_eq!(map_resource_type(ResourceType::XHR), "xmlhttprequest");
-        assert_eq!(map_resource_type(ResourceType::PING), "ping");
-        assert_eq!(map_resource_type(ResourceType::WORKER), "other");
-        assert_eq!(map_resource_type(ResourceType::SUB_RESOURCE), "other");
-    }
-
-    #[test]
-    fn main_frame_navigations_are_never_blocked() {
-        assert!(!adblock_applies_to("main_frame"));
-        for resource_type in [
-            "script",
-            "image",
-            "stylesheet",
-            "xmlhttprequest",
-            "sub_frame",
-            "media",
-            "font",
-            "other",
-        ] {
-            assert!(
-                adblock_applies_to(resource_type),
-                "{resource_type} should still be filterable"
-            );
-        }
-    }
-
-    #[test]
-    fn starter_rules_block_known_trackers() {
-        let engine = create_adblock_engine();
-
-        for (url, source) in [
-            (
-                "https://doubleclick.net/pagead/ad.js",
-                "https://example.com/",
-            ),
-            (
-                "https://www.google-analytics.com/analytics.js",
-                "https://example.com/",
-            ),
-            (
-                "https://adnxs.com/ads?callback=1",
-                "https://news.example.org/",
-            ),
-            ("https://facebook.com/tr?ev=PageView", "https://blog.test/"),
-        ] {
-            let request = Request::new(url, source, "script", "GET")
-                .unwrap_or_else(|err| panic!("valid test request {url}: {err:?}"));
-            let result = engine.check_network_request(&request);
-            assert!(result.filter.is_some(), "expected block for {url}");
-            assert!(result.exception.is_none(), "unexpected exception for {url}");
-        }
-    }
-
-    #[test]
-    fn starter_rules_allow_first_party_resources() {
-        let engine = create_adblock_engine();
-        let request = Request::new(
-            "https://example.com/app.js",
-            "https://example.com/",
-            "script",
-            "GET",
-        )
-        .expect("valid first-party request");
-        let result = engine.check_network_request(&request);
-        assert!(result.filter.is_none());
-        assert!(result.exception.is_none());
-    }
-
-    #[test]
-    fn malformed_urls_do_not_panic() {
-        let engine = create_adblock_engine();
-        assert!(Request::new("not a url", "https://example.com/", "script", "GET").is_err());
-        // Defensive check: a valid but unmatched query must not panic.
-        let request = Request::new(
-            "https://example.com/",
-            "https://example.com/",
-            "other",
-            "GET",
-        )
-        .expect("valid unmatched request");
-        let _ = engine.check_network_request(&request);
-    }
-}
+#[path = "adblocker/tests.rs"]
+mod tests;

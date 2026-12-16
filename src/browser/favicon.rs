@@ -16,7 +16,15 @@ fn image_status_is_ok(http_status_code: i32) -> bool {
 }
 
 fn bitmap_dimensions_are_valid(width: i32, height: i32) -> bool {
-    width > 0 && height > 0
+    width > 0 && height > 0 && width <= 512 && height <= 512
+}
+
+/// RGBA8888 bitmaps must contain exactly width * height * 4 bytes.
+fn bitmap_byte_len_matches(width: i32, height: i32, size: usize) -> bool {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    size > 0 && expected == Some(size)
 }
 
 wrap_download_image_callback! {
@@ -65,7 +73,7 @@ wrap_download_image_callback! {
 
             let size = binary.size();
             let data = binary.raw_data();
-            if size == 0 || data.is_null() {
+            if data.is_null() || !bitmap_byte_len_matches(width, height, size) {
                 return;
             }
 
@@ -98,29 +106,5 @@ pub fn create_favicon_download_callback(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{bitmap_dimensions_are_valid, image_status_is_ok};
-
-    #[test]
-    fn favicon_http_status_accepts_success_and_data_urls() {
-        assert!(image_status_is_ok(0));
-        assert!(image_status_is_ok(200));
-        assert!(image_status_is_ok(204));
-        assert!(image_status_is_ok(299));
-        assert!(!image_status_is_ok(-1));
-        assert!(!image_status_is_ok(199));
-        assert!(!image_status_is_ok(300));
-        assert!(!image_status_is_ok(404));
-        assert!(!image_status_is_ok(500));
-    }
-
-    #[test]
-    fn favicon_bitmap_must_have_positive_dimensions() {
-        assert!(bitmap_dimensions_are_valid(1, 1));
-        assert!(bitmap_dimensions_are_valid(16, 32));
-        assert!(!bitmap_dimensions_are_valid(0, 16));
-        assert!(!bitmap_dimensions_are_valid(16, 0));
-        assert!(!bitmap_dimensions_are_valid(-1, 16));
-        assert!(!bitmap_dimensions_are_valid(16, -1));
-    }
-}
+#[path = "favicon/tests.rs"]
+mod tests;
