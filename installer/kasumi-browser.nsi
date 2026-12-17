@@ -105,7 +105,7 @@ Section "Kasumi Browser" SecApp
 
   SetOutPath "$INSTDIR"
   ClearErrors
-  File /r "${STAGING_DIR}/*.*"
+  File /r "${STAGING_DIR}\*.*"
   IfErrors 0 install_files_ok
     MessageBox MB_OK|MB_ICONSTOP "Could not copy Kasumi Browser files to $INSTDIR. Close any running instance or check disk permissions and try again." /SD IDOK
     Goto install_abort

@@ -55,7 +55,7 @@ fn installer_script_has_required_safety_guards() {
         assert!(installer.contains(label), "missing installer guard {label}");
     }
     let file_pos = installer
-        .find("File /r \"${STAGING_DIR}/*.*\"")
+        .find("File /r \"${STAGING_DIR}\\*.*\"")
         .expect("staging copy");
     let uninstaller_pos = installer
         .find("WriteUninstaller \"$INSTDIR\\Uninstall.exe\"")

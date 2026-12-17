@@ -29,6 +29,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - Bumped the package, bundle, canonical spec, docs, and installer default version from `0.18.1` to `0.18.2`.
 - Replaced the README roadmap with a prioritized plan for CEF sandbox enablement, workspace and banking isolation, PQC verification, download quarantine and scanning, URL reputation blocking, Chromium `chrome://` settings access, external-app handoff, clear-data and DNS controls, signed auto-update, picture-in-picture, local AI, and extension support.
 - Restored non-macOS compilation of the runtime data directory cache by importing `OnceLock` on every platform.
+- Pass the Windows installer staging directory to NSIS as a Windows-native path so the installer job packages staged files correctly.
 - Moved inline unit-test modules into per-module `tests.rs` files while keeping them compiled inside their parent modules so private helpers remain testable.
 - Upgraded CEF bindings to `158.1.1` (matching CEF 158.0.7 binaries), the egui stack to 0.38, `egui_material_icons` to 0.10, `rusqlite` to 0.44, and `windows-sys` to 0.101. `wgpu` remains on 30 because `egui-wgpu` 0.38.1 depends on `wgpu` 30.
 - Resolve the macOS development CEF framework through `cef::sys::get_cef_dir()` and versioned `.cef` layouts instead of a hardcoded flat path, so CEF upgrades pick the matching framework automatically.

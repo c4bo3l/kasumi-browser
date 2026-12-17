@@ -129,7 +129,7 @@ jobs:
             makensis_bin="/c/Program Files (x86)/NSIS/makensis.exe"
           fi
           test -x "$makensis_bin"
-          staging_win="$(cygpath -m "$GITHUB_WORKSPACE/$staging_dir")"
+          staging_win="$(cygpath -w "$(pwd)/$staging_dir")"
           "$makensis_bin" -DAPPVERSION="$version" -DSTAGING_DIR="$staging_win" installer/kasumi-browser.nsi
 
           setup="target/kasumi-browser-$version-setup.exe"
