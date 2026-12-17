@@ -3181,6 +3181,49 @@ fn runtime_data_dir() -> Result<PathBuf, String> {
     cached_runtime_data_dir(&RUNTIME_DATA_DIRECTORY, compute_runtime_data_dir)
 }
 
+#[cfg(target_os = "macos")]
+fn resolve_dev_cef_framework_dir(
+    manifest_dir: &Path,
+    env_cef_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
+    const PLATFORM_DIR: &str = "cef_macos_x86_64";
+
+    // `cef-dll-sys` is the source of truth for CEF_PATH/versioned layouts and
+    // the auto-downloaded CEF directory. Prefer its resolved directory so the
+    // framework loaded at startup always matches the bindings linked by the
+    // current build.
+    if let Some(cef_dir) = env_cef_dir {
+        let framework = cef_dir.join(FRAMEWORK);
+        if framework.is_dir() {
+            return Some(framework);
+        }
+    }
+
+    // Direct launches (without cargo's CEF_PATH environment) fall back to the
+    // repository `.cef` directory. Prefer the highest versioned distribution
+    // over a flat/stale copy, matching cef-rs's versioned download layout.
+    let cef_root = manifest_dir.join(".cef").join(PLATFORM_DIR);
+    let mut versioned = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&cef_root) {
+        for entry in entries.flatten() {
+            let Ok(version) = semver::Version::parse(&entry.file_name().to_string_lossy()) else {
+                continue;
+            };
+            let framework = entry.path().join(PLATFORM_DIR).join(FRAMEWORK);
+            if framework.is_dir() {
+                versioned.push((version, framework));
+            }
+        }
+    }
+    if let Some((_, framework)) = versioned.into_iter().max_by(|a, b| a.0.cmp(&b.0)) {
+        return Some(framework);
+    }
+
+    let flat = cef_root.join(FRAMEWORK);
+    flat.is_dir().then_some(flat)
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -3213,10 +3256,20 @@ fn main() {
             }
             (Some(loader), Some(bundle_framework), true)
         } else {
-            let fallback_dir = PathBuf::from(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/.cef/cef_macos_x86_64/Chromium Embedded Framework.framework"
-            ));
+            let fallback_dir = resolve_dev_cef_framework_dir(
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                cef::sys::get_cef_dir(),
+            )
+            .map(|path| match std::fs::canonicalize(&path) {
+                Ok(canonical) => canonical,
+                Err(_) => path,
+            })
+            .unwrap_or_else(|| {
+                PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/.cef/cef_macos_x86_64/Chromium Embedded Framework.framework"
+                ))
+            });
             let framework_binary = fallback_dir.join("Chromium Embedded Framework");
             use std::os::unix::ffi::OsStrExt;
             let loaded = if let Ok(cpath) =
@@ -3227,7 +3280,10 @@ fn main() {
                 false
             };
             if !loaded {
-                eprintln!("[Kasumi Browser] FATAL: dev fallback CEF framework load failed");
+                eprintln!(
+                    "[Kasumi Browser] FATAL: dev fallback CEF framework load failed: {}",
+                    framework_binary.display()
+                );
                 std::process::exit(1);
             }
             (None, Some(fallback_dir), false)

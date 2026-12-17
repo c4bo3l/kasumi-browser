@@ -16,7 +16,10 @@ use winit::keyboard::{Key, ModifiersState};
 use winit::keyboard::NamedKey;
 
 #[cfg(target_os = "macos")]
-use {super::native_shortcuts::shortcut_from_parts, objc2_app_kit::NSEventModifierFlags as Flags};
+use {
+    super::native_shortcuts::shortcut_from_parts, super::resolve_dev_cef_framework_dir,
+    objc2_app_kit::NSEventModifierFlags as Flags,
+};
 
 #[test]
 fn shortcuts_accept_ctrl_or_cmd_without_conflicting_modifiers() {
@@ -667,4 +670,68 @@ fn startup_failure_marks_handler_for_teardown_and_nonzero_exit() {
     assert!(handler.shutdown_requested);
     assert!(handler.needs_redraw);
     assert_eq!(handler.exit_status(), 1);
+}
+
+#[cfg(target_os = "macos")]
+fn cef_resolver_fixture(name: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "kasumi-cef-resolver-{}-{name}-{id}",
+        std::process::id()
+    ))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn dev_cef_framework_prefers_resolved_cef_dir_then_versioned_repo_copy() {
+    const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
+    let fixture = cef_resolver_fixture("env");
+    let repo = fixture.join("repo");
+    let nested = repo
+        .join(".cef/cef_macos_x86_64/158.0.7/cef_macos_x86_64")
+        .join(FRAMEWORK);
+    let env_dir = fixture.join("cef-from-env");
+    let env_framework = env_dir.join(FRAMEWORK);
+    assert!(std::fs::create_dir_all(&nested).is_ok());
+    assert!(std::fs::create_dir_all(&env_framework).is_ok());
+
+    assert_eq!(
+        resolve_dev_cef_framework_dir(&repo, Some(env_dir)),
+        Some(env_framework)
+    );
+    assert_eq!(resolve_dev_cef_framework_dir(&repo, None), Some(nested));
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn dev_cef_framework_picks_highest_versioned_distribution_and_flat_fallback() {
+    const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
+    let fixture = cef_resolver_fixture("versions");
+    let repo = fixture.join("repo");
+    let platform = repo.join(".cef/cef_macos_x86_64");
+    let older = platform.join("158.0.7/cef_macos_x86_64").join(FRAMEWORK);
+    let newer = platform.join("158.0.10/cef_macos_x86_64").join(FRAMEWORK);
+    assert!(std::fs::create_dir_all(&older).is_ok());
+    assert!(std::fs::create_dir_all(&newer).is_ok());
+    assert_eq!(
+        resolve_dev_cef_framework_dir(&repo, None),
+        Some(newer.clone())
+    );
+
+    assert!(std::fs::remove_dir_all(&newer).is_ok());
+    assert_eq!(
+        resolve_dev_cef_framework_dir(&repo, None),
+        Some(older.clone())
+    );
+
+    assert!(std::fs::remove_dir_all(platform.join("158.0.7")).is_ok());
+    let flat = platform.join(FRAMEWORK);
+    assert!(std::fs::create_dir_all(&flat).is_ok());
+    assert_eq!(
+        resolve_dev_cef_framework_dir(&repo, Some(fixture.join("missing-cef"))),
+        Some(flat)
+    );
+    let _ = std::fs::remove_dir_all(&fixture);
 }
