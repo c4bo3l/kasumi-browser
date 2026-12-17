@@ -16,9 +16,7 @@ mod ui;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-#[cfg(target_os = "macos")]
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use app::KasumiBrowserApp;
 use browser::hibernation::TabManager;
