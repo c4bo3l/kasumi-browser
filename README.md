@@ -269,7 +269,32 @@ Windows and Linux native child-view, tooltip, download, bookmark, history-manage
 
 ## Roadmap
 
-Up next: cross-platform verification, auto-update, PiP, local AI, and extension support. See [RELEASE_NOTES.md](RELEASE_NOTES.md) for completed work and [Future development](RELEASE_NOTES.md#future-development) for deferred items.
+Prioritized by dependency and user risk. P0 unblocks the security guarantees, P1 completes the daily-driver protections and requested integrations, and P2/P3 are follow-ups. See [RELEASE_NOTES.md](RELEASE_NOTES.md) for completed work and [Future development](RELEASE_NOTES.md#future-development) for deferred items.
+
+### P0 — Trust foundation
+
+1. **Re-enable the CEF sandbox (macOS first).** Remove the macOS `no-sandbox`, `disable-gpu-sandbox`, and `in-process-gpu` workarounds, sign helpers with ad-hoc or locally trusted signing plus per-helper entitlements (no paid Apple Developer account required for local use), and verify pages, WebGL, and video. Then stage the Windows sandbox bootstrap and Linux helper isolation.
+2. **Per-workspace profile isolation and a banking workspace.** Give each persistent workspace its own CEF request context (cookies, cache, storage), keep private spaces memory-only, and add a dedicated banking workspace that clears session data on exit and disables autofill, password, and payment saving.
+3. **Connection safety and PQC verification.** Keep Chromium's default hybrid post-quantum TLS key exchange (X25519MLKEM768) enabled, verify negotiation on a supporting endpoint, surface HTTPS/TLS status, and enforce HTTPS-First plus certificate-error cancellation in the banking workspace. Chromium already handles mixed-content blocking and Certificate Transparency; no custom TLS stack is used for page loads.
+4. **Cross-platform verification.** Hands-on verify Windows and Linux chrome, overlays, downloads, permissions, find, printing, and browser import, and fix the Windows command palette issue.
+
+### P1 — Protection and requested integrations
+
+5. **Download quarantine and scanning.** Hold completed downloads in quarantine until an async worker returns a verdict, with scanning and blocked states in the downloads UI. Use macOS `com.apple.quarantine`, Windows Mark-of-the-Web or Defender, and optional local `clamd` on Linux.
+6. **URL reputation and malicious-domain blocking.** Gate main-frame navigations with locally cached threat feeds (for example URLhaus, PhishTank, and malware host lists) as the default. Optional Google Safe Browsing or Web Risk hashed-prefix lookups use a user-supplied key or proxy, never an embedded shared key. Show an interstitial on a match instead of cancelling to `about:blank`.
+7. **Chrome settings access.** Open Chromium `chrome://` settings and diagnostics pages inside Kasumi from the omnibox and command palette. Unsupported internal pages show a native explanation instead of a blank view.
+8. **External app handoff.** When a page requests an external protocol such as `whatsapp:` or `msteams:`, show a native confirmation naming the target before launching the OS handler on every request. Never remember an allow, and block unsafe schemes.
+9. **Clear-data controls and malware-filtering DNS.** Add per-workspace clear-data and clear-on-exit controls, plus an optional filtered DNS-over-HTTPS resolver setting where Chromium supports it (otherwise documented as OS or router configuration).
+10. **Signed auto-update.** Update metadata and artifacts verified before install.
+
+### P2 — Daily-driver polish
+
+11. **Picture-in-picture** for video sites.
+12. **Lock-down verification and security docs.** Confirm disabled Chromium autofill, password, and extension surfaces, and document the threat model, limitations, and manual checks.
+
+### P3 — Larger bets
+
+13. **Local AI** and **extension support** as separate efforts; extensions stay disabled in the banking workspace.
 
 ## Adblock filter lists
 
