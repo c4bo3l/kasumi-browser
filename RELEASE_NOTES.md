@@ -4,6 +4,38 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.18.2 — Unreleased
+
+### Security
+
+- Bind notification permission prompts, persisted `site_permissions`, and native notification origins to the trusted browser main-frame origin captured when the renderer request is emitted, never a page-supplied console payload or a later mutable tab URL; settle invalid/empty origins as denied/default instead of hanging the page promise.
+- Authorize desktop capture only after the user selects a source in the native display picker and the shim script was delivered to a live frame; bind the authorization to the tab origin with expiry and a small request budget covering the macOS audio-to-video fallback, clear it on navigation/close/hibernation, deny desktop media requests without a matching authorization, restrict picker requests to the active tab (one at a time, bounded token), reject legacy `chromeMediaSource` constraints in the page `getUserMedia` wrapper, and make the shim installation guard non-preemptible by page-created window properties.
+- Neutralize spreadsheet formula prefixes in exported history CSV and add regression coverage.
+- Create browser-import SQLite snapshots in a unique private per-import 0700 directory with exclusive 0600 files, copy WAL/SHM sidecars, propagate sidecar copy failures instead of silently dropping WAL data, and always clean up.
+- Validate persisted `download_directory` and environment home/XDG locations as absolute paths, ignore relative values, and replace predictable shared-temp fallbacks with unique random private `0700` directories that refuse pre-existing or symlinked paths. Database/runtime/import directory creation applies `0700` only to newly created Kasumi leaf directories and never chmods existing shared parents such as `/tmp`.
+- Sanitize server-provided download names (Windows reserved device/stream names, ADS colons, trailing dots/spaces, control/bidi/format characters, shell metacharacters, and length) on every platform; open Windows downloads through the full `explorer.exe` path with a single argv element instead of `cmd /C start`.
+- Validate HTTP `Content-Range` segment start/end/total and byte counts, use per-download temporary `.kasumi.part` paths, exclude a retrying download from its own collision check, detect destination collisions case-insensitively, replace explicit Save-As targets only after overwrite confirmation, finalize implicit downloads atomically without clobbering, track writer byte-range coverage/disjointness/short writes, and mark Completed/notify only after the writer acknowledges finalization (failed finalize becomes Interrupted plus a Failed notification).
+- Drop stale open-tab/view-source events instead of falling back to the active workspace; keep closed private tab ids private for the session; clear only private finished downloads in incognito; tombstone removed downloads and cancel callbacks.
+- Reject deletion targets that would migrate normal tabs into the private workspace; validate `focus_tab` before hiding the current view; close late-created CEF browsers for closed/hibernated tabs or during shutdown, preserve `Option` browser identity, match `BrowserClosed` by concrete browser id, purge queued browser spawns on close/hibernate/shutdown, and ignore page events during teardown while shutdown waits for in-flight creations.
+- Guard shutdown from new UI actions/shortcuts and browser events, inspect the SQLite WAL checkpoint busy/result and propagate acknowledgement failures, and close in-flight browser creations during teardown.
+- Use the top-level document URL and real HTTP method in the adblocker; load optional filter lists in release builds only from the executable directory (manifest path is debug-only) via a single bounded file handle, and route internal-view `on_open_urlfrom_tab` requests consistently through the tab manager.
+- Sanitize restored session URLs to `http`/`https`/`file`/`about:blank`/`view-source` web documents; validate restore/site-permission origins; do not write a Chromium BLOCK content setting for transient media prompt dismissal.
+- Keep reliable unbounded CEF-to-UI event delivery for lifecycle and download bytes, rate-limit per-tab console ingress, cap pending notification/display/media prompt queues and web-notification entries, cap display-media/notification token lengths, and remove the mismatched-request find-result active-ordinal mutation.
+- Fix wgpu texture leaks on failed surface acquisition in all five renderers, validate favicon bitmap dimensions/buffer length and bound them, and apply a shared native-chrome sanitizer for control, bidi, and format characters at title/ingestion and truncation boundaries across tab, workspace, bookmark, history, and notification surfaces.
+- Make the legacy bookmarks migration transactional, escape `LIKE` wildcards in history prefix search, make `build.rs` fall back to the next resource compiler on spawn errors as well as failed exits, and add installer ordering/rollback/error guards so uninstaller/shortcut/registry failures abort cleanly.
+
+### Changed
+
+- Bumped the package, bundle, canonical spec, docs, and installer default version from `0.18.1` to `0.18.2`.
+- Replaced the README roadmap with a prioritized plan for CEF sandbox enablement, workspace and banking isolation, PQC verification, download quarantine and scanning, URL reputation blocking, Chromium `chrome://` settings access, external-app handoff, clear-data and DNS controls, signed auto-update, picture-in-picture, local AI, and extension support.
+- Restored non-macOS compilation of the runtime data directory cache by importing `OnceLock` on every platform.
+- Pass the Windows installer staging directory to NSIS as a Windows-native path so the installer job packages staged files correctly.
+- Moved inline unit-test modules into per-module `tests.rs` files while keeping them compiled inside their parent modules so private helpers remain testable.
+- Upgraded CEF bindings to `158.1.1` (matching CEF 158.0.7 binaries), the egui stack to 0.38, `egui_material_icons` to 0.10, `rusqlite` to 0.44, and `windows-sys` to 0.101. `wgpu` remains on 30 because `egui-wgpu` 0.38.1 depends on `wgpu` 30.
+- Resolve the macOS development CEF framework through `cef::sys::get_cef_dir()` and versioned `.cef` layouts instead of a hardcoded flat path, so CEF upgrades pick the matching framework automatically.
+
+---
+
 ## v0.18.1 — Unreleased
 
 ### Added

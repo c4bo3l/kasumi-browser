@@ -62,6 +62,10 @@ windows-staging: build-windows
 	cp $(WINDOWS_RELEASE_DIR)/dxcompiler.dll $(WINDOWS_STAGING_DIR)/
 	cp -r $(WINDOWS_RELEASE_DIR)/locales $(WINDOWS_STAGING_DIR)/
 	cp assets/icons/windows/kasumi-browser.ico $(WINDOWS_STAGING_DIR)/assets/icons/windows/
+	@if [ -d assets/filters ]; then \
+		mkdir -p $(WINDOWS_STAGING_DIR)/assets/filters; \
+		cp -R assets/filters/. $(WINDOWS_STAGING_DIR)/assets/filters/; \
+	fi
 
 windows-installer:
 	@test -f "$(WINDOWS_STAGING_DIR)/kasumi-browser.exe" || { \

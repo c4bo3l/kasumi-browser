@@ -8,9 +8,9 @@ use crate::browser::notifications::{
     NOTIFICATION_SHOW_CONSOLE_PREFIX,
 };
 use crate::events::{
-    BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine, DownloadInfo, DownloadState,
-    MediaAccessPermissions, MediaPermissionCallback, PrintOptions, WebNotification,
-    DISPLAY_MEDIA_CONSOLE_PREFIX,
+    normalize_permission_origin, BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine,
+    DownloadInfo, DownloadState, MediaAccessPermissions, MediaPermissionCallback, PrintOptions,
+    WebNotification, DISPLAY_MEDIA_CONSOLE_PREFIX,
 };
 use cef::*;
 use crossbeam_channel::Receiver;
@@ -18,6 +18,71 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Cap on page-supplied console payloads accepted from one tab. Internal
+/// control messages share this budget, so a console flood cannot enqueue an
+/// unbounded stream of renderer events on the UI channel.
+const MAX_CONSOLE_MESSAGE_BYTES: usize = 64 * 1024;
+const CONSOLE_EVENTS_PER_SECOND: u64 = 64;
+
+/// Per-window token cap stored in one atomic so CEF's UI thread never takes a
+/// mutex or blocks under a page console flood.
+struct ConsoleRateLimiter {
+    state: AtomicU64,
+}
+
+impl ConsoleRateLimiter {
+    fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+        }
+    }
+
+    fn allow_at(&self, window_secs: u64) -> bool {
+        loop {
+            let state = self.state.load(Ordering::Relaxed);
+            let window = state >> 32;
+            let count = state & 0xffff_ffff;
+            let next = if window != window_secs {
+                (window_secs << 32) | 1
+            } else if count >= CONSOLE_EVENTS_PER_SECOND {
+                return false;
+            } else {
+                state + 1
+            };
+            if self
+                .state
+                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn allow_now(&self) -> bool {
+        let window = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        self.allow_at(window)
+    }
+}
+
+/// The page-supplied console payload is untrusted. The origin stored on
+/// permission and notification events always comes from the browser's
+/// main-frame URL when the event is emitted.
+pub(crate) fn trusted_notification_origin(main_frame_url: &str, _payload_origin: &str) -> String {
+    normalize_permission_origin(main_frame_url)
+}
+
+fn browser_main_frame_origin(browser: Option<&mut Browser>) -> String {
+    let url = browser
+        .and_then(|browser| browser.main_frame())
+        .map(|frame| CefString::from(&frame.url()).to_string())
+        .unwrap_or_default();
+    trusted_notification_origin(&url, "")
+}
 
 /// Shared snapshot of download preferences exposed to the CEF download
 /// handler. `ask_where_to_save` is an atomic flag (like `adblock_enabled`), and
@@ -105,11 +170,19 @@ wrap_life_span_handler! {
             );
             1
         }
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
             // Only report that the CEF browser is gone. Do NOT remove the tab here:
             // hibernation also closes browsers, and the tab metadata must survive.
-            tracing::info!("CEF on_before_close for tab {}", self.tab_id);
-            let _ = self.event_sender.send(BrowserEvent::BrowserClosed { tab_id: self.tab_id });
+            let browser_id = browser.as_ref().map(|browser| browser.identifier());
+            tracing::info!(
+                "CEF on_before_close for tab {} (browser id {:?})",
+                self.tab_id,
+                browser_id
+            );
+            let _ = self.event_sender.send(BrowserEvent::BrowserClosed {
+                tab_id: self.tab_id,
+                browser_id,
+            });
         }
         fn on_before_popup(
             &self,
@@ -133,13 +206,10 @@ wrap_life_span_handler! {
                     return 1;
                 }
 
-                // DevTools and view-source windows are part of the browser
-                // itself; routing them through the normal new-tab popup path
-                // makes them invisible or useless in this shell.
-                if is_internal_view_url(&url_str) {
-                    return 0;
-                }
-
+                // Never allow CEF to create an untracked popup that inherits
+                // this tab's client and tab_id (its BrowserCreated would
+                // overwrite tab.browser). Route every popup, including
+                // view-source/devtools URLs, through Kasumi's tab manager.
                 let background = new_tab_disposition(target_disposition).unwrap_or(false);
                 let _ = self.event_sender.send(BrowserEvent::OpenUrlFromTab {
                     tab_id: self.tab_id,
@@ -238,6 +308,20 @@ fn send_media_permission_request(
     1
 }
 
+/// Desktop capture is only ever authorized for a top-level document. Keeping
+/// this check in the permission handler rejects legacy desktop constraints
+/// invoked from same-origin subframes whose native getUserMedia is not wrapped
+/// by the main-frame renderer shim.
+pub(crate) fn desktop_capture_frame_allowed(
+    requested_permissions: u32,
+    is_main_frame: bool,
+) -> bool {
+    let requested = MediaAccessPermissions::from_bits(requested_permissions);
+    let desktop_requested = requested.contains(MediaAccessPermissions::DESKTOP_AUDIO)
+        || requested.contains(MediaAccessPermissions::DESKTOP_VIDEO);
+    !desktop_requested || is_main_frame
+}
+
 wrap_permission_handler! {
     pub struct TabPermissionHandler {
         tab_id: u64,
@@ -248,7 +332,7 @@ wrap_permission_handler! {
         fn on_request_media_access_permission(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             requesting_origin: Option<&CefString>,
             requested_permissions: u32,
             callback: Option<&mut MediaAccessCallback>,
@@ -263,6 +347,16 @@ wrap_permission_handler! {
             let requested = MediaAccessPermissions::from_bits(requested_permissions);
             if requested.bits() == 0 {
                 return 0;
+            }
+            let is_main_frame = frame.map(|frame| frame.is_main() != 0).unwrap_or(false);
+            if !desktop_capture_frame_allowed(requested_permissions, is_main_frame) {
+                tracing::warn!(
+                    "Denying desktop capture for tab {}: request did not come from the main frame",
+                    self.tab_id
+                );
+                MediaPermissionCallback::MediaAccess(callback.clone())
+                    .resolve(false, requested_permissions);
+                return 1;
             }
             let origin = requesting_origin
                 .map(|origin| origin.to_string())
@@ -440,6 +534,7 @@ wrap_display_handler! {
     pub struct TabDisplayHandler {
         tab_id: u64,
         event_sender: BrowserEventSender,
+        console_limiter: Arc<ConsoleRateLimiter>,
     }
 
     impl DisplayHandler {
@@ -502,7 +597,7 @@ wrap_display_handler! {
 
         fn on_console_message(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _level: LogSeverity,
             message: Option<&CefString>,
             _source: Option<&CefString>,
@@ -511,14 +606,26 @@ wrap_display_handler! {
             let Some(message) = message else {
                 return 0;
             };
+            // Charge the per-tab budget before copying/handling anything so a
+            // flood of oversized console messages cannot bypass the limiter.
+            if !self.console_limiter.allow_now() {
+                return 1;
+            }
+            if message
+                .as_slice()
+                .is_some_and(|slice| slice.len() > MAX_CONSOLE_MESSAGE_BYTES)
+            {
+                return 1;
+            }
             let message = message.to_string();
+            let trusted_origin = browser_main_frame_origin(browser);
 
             if message.starts_with(DISPLAY_MEDIA_CONSOLE_PREFIX) {
                 let Some(token) = message.strip_prefix(DISPLAY_MEDIA_CONSOLE_PREFIX) else {
                     return 0;
                 };
                 let token = token.trim().to_string();
-                if token.is_empty() {
+                if token.is_empty() || token.len() > 128 {
                     return 0;
                 }
                 let _ = self.event_sender.send(BrowserEvent::DisplayMediaPickerRequested {
@@ -549,12 +656,15 @@ wrap_display_handler! {
                 let Some(payload) = parse_permission_message(&message) else {
                     return 0;
                 };
+                if payload.token.len() > 256 {
+                    return 0;
+                }
                 let _ =
                     self.event_sender
                         .send(BrowserEvent::NotificationPermissionRequested {
                             request_id: next_notification_permission_request_id(),
                             tab_id: self.tab_id,
-                            origin: payload.origin,
+                            origin: trusted_origin.clone(),
                             token: payload.token,
                         });
                 return 1;
@@ -568,7 +678,7 @@ wrap_display_handler! {
                     WebNotification {
                         id: payload.id,
                         tab_id: self.tab_id,
-                        origin: payload.origin,
+                        origin: trusted_origin.clone(),
                         title: payload.title,
                         body: payload.body,
                         tag: payload.tag,
@@ -619,14 +729,6 @@ const VK_Z: i32 = 0x5A;
 const VK_OEM_COMMA: i32 = 0xBC;
 const VK_OEM_PERIOD: i32 = 0xBE;
 const VK_F12: i32 = 0x7B;
-
-/// URLs rendered by Chromium's own tool windows. These must stay in CEF-owned
-/// popups instead of becoming ordinary Kasumi tabs.
-pub(crate) fn is_internal_view_url(url: &str) -> bool {
-    url.starts_with("devtools://")
-        || url.starts_with("chrome-devtools://")
-        || url.starts_with("view-source:")
-}
 
 /// Translate a Chromium link-activation disposition into a Kasumi tab request.
 ///
@@ -831,7 +933,10 @@ fn download_state(item: &DownloadItem) -> DownloadState {
 /// expects a full file path (not just a directory); without the filename it
 /// can lose the suggested extension and fall back to an extensionless name.
 fn download_target_path(directory: &Path, suggested_name: &str) -> Option<PathBuf> {
-    if suggested_name.trim().is_empty() {
+    if directory.as_os_str().is_empty()
+        || !directory.is_absolute()
+        || suggested_name.trim().is_empty()
+    {
         return None;
     }
     let file_name = crate::browser::parallel_download::safe_file_name(suggested_name);
@@ -927,19 +1032,34 @@ wrap_download_handler! {
             // must include the filename so the suggested extension survives.
             let ask = self.download_preferences.ask_where_to_save();
             let configured = self.download_preferences.download_directory();
-            let directory = if configured.trim().is_empty() {
-                crate::config::default_download_directory()
+            let trimmed = configured.trim();
+            let directory = if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_absolute() && !trimmed.contains('\0') {
+                    path
+                } else {
+                    tracing::warn!("Ignoring non-absolute configured download directory");
+                    PathBuf::new()
+                }
+            } else if ask {
+                // The native Save-As dialog chooses the destination; avoid
+                // computing the pure fallback path on the CEF callback thread.
+                PathBuf::new()
             } else {
-                PathBuf::from(&configured)
+                crate::config::default_download_directory()
             };
             let show_dialog = if ask { 1 } else { 0 };
+            if !ask && (directory.as_os_str().is_empty() || !directory.is_absolute()) {
+                tracing::error!("No usable download directory is available; canceling download");
+                return 0;
+            }
             if let Some(path) = download_target_path(&directory, &suggested_name) {
                 let path_text = path.to_string_lossy().to_string();
                 let cef_path = CefString::from(path_text.as_str());
                 callback.cont(Some(&cef_path), show_dialog);
             } else {
-                // No usable server-provided name: let CEF derive one from the
-                // URL and Content-Disposition instead of forcing "download".
+                // No usable server-provided name (or dialog-only destination):
+                // let CEF derive one from the URL and Content-Disposition.
                 callback.cont(None, show_dialog);
             }
             1
@@ -1104,7 +1224,11 @@ pub fn create_tab_client(
 ) -> Client {
     let life_span_handler = TabLifeSpanHandler::new(tab_id, event_sender.clone());
     let load_handler = TabLoadHandler::new(tab_id, event_sender.clone());
-    let display_handler = TabDisplayHandler::new(tab_id, event_sender.clone());
+    let display_handler = TabDisplayHandler::new(
+        tab_id,
+        event_sender.clone(),
+        Arc::new(ConsoleRateLimiter::new()),
+    );
     let find_handler = TabFindHandler::new(tab_id, event_sender.clone());
     let keyboard_handler = TabKeyboardHandler::new(tab_id, event_sender.clone());
     let context_menu_handler = TabContextMenuHandler::new(tab_id, event_sender.clone());
@@ -1135,321 +1259,5 @@ pub fn create_tab_client(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::download_target_path;
-    use super::media_permissions_for_prompt_types;
-    use super::new_tab_disposition;
-    use super::{browser_shortcut, browser_shortcut_from_char, is_internal_view_url};
-    use crate::events::{BrowserShortcut, MediaAccessPermissions};
-    use cef::{PermissionRequestTypes, WindowOpenDisposition};
-    use std::path::Path;
-
-    #[test]
-    fn chrome_runtime_prompt_types_map_to_media_permissions() {
-        let camera = PermissionRequestTypes::CAMERA_STREAM.get_raw() as u32;
-        let camera_ptz = PermissionRequestTypes::CAMERA_PAN_TILT_ZOOM.get_raw() as u32;
-        let microphone = PermissionRequestTypes::MIC_STREAM.get_raw() as u32;
-        assert_eq!(
-            media_permissions_for_prompt_types(camera),
-            Some(MediaAccessPermissions::VIDEO)
-        );
-        assert_eq!(
-            media_permissions_for_prompt_types(camera_ptz),
-            Some(MediaAccessPermissions::VIDEO)
-        );
-        assert_eq!(
-            media_permissions_for_prompt_types(microphone),
-            Some(MediaAccessPermissions::AUDIO)
-        );
-        assert_eq!(
-            media_permissions_for_prompt_types(camera | camera_ptz | microphone),
-            Some(MediaAccessPermissions::AUDIO | MediaAccessPermissions::VIDEO)
-        );
-    }
-
-    #[test]
-    fn non_media_and_mixed_prompts_are_left_to_cef() {
-        let camera = PermissionRequestTypes::CAMERA_STREAM.get_raw() as u32;
-        assert_eq!(media_permissions_for_prompt_types(0), None);
-        assert_eq!(
-            media_permissions_for_prompt_types(
-                PermissionRequestTypes::GEOLOCATION.get_raw() as u32,
-            ),
-            None
-        );
-        assert_eq!(
-            media_permissions_for_prompt_types(
-                camera | PermissionRequestTypes::GEOLOCATION.get_raw() as u32
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn download_target_keeps_suggested_filename_and_extension() {
-        let directory = Path::new("/tmp/kasumi-downloads");
-        assert_eq!(
-            download_target_path(directory, "report (1).pdf"),
-            Some(directory.join("report (1).pdf"))
-        );
-        assert_eq!(
-            download_target_path(directory, "../../etc/passwd"),
-            Some(directory.join("passwd"))
-        );
-        assert_eq!(download_target_path(directory, "   "), None);
-    }
-
-    #[test]
-    fn middle_click_disposition_opens_a_background_tab() {
-        assert_eq!(
-            new_tab_disposition(WindowOpenDisposition::NEW_BACKGROUND_TAB),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn explicit_new_window_dispositions_open_foreground_tabs() {
-        for disposition in [
-            WindowOpenDisposition::NEW_FOREGROUND_TAB,
-            WindowOpenDisposition::NEW_POPUP,
-            WindowOpenDisposition::NEW_WINDOW,
-        ] {
-            assert_eq!(new_tab_disposition(disposition), Some(false));
-        }
-    }
-
-    #[test]
-    fn ordinary_navigations_stay_in_the_source_tab() {
-        for disposition in [
-            WindowOpenDisposition::UNKNOWN,
-            WindowOpenDisposition::CURRENT_TAB,
-            WindowOpenDisposition::SINGLETON_TAB,
-            WindowOpenDisposition::SWITCH_TO_TAB,
-        ] {
-            assert_eq!(new_tab_disposition(disposition), None);
-        }
-    }
-
-    #[test]
-    fn chromium_tool_views_are_not_routed_to_kasumi_tabs() {
-        for url in [
-            "devtools://devtools/bundled/inspector.html",
-            "chrome-devtools://devtools/bundled/inspector.html",
-            "view-source:https://example.com/",
-        ] {
-            assert!(is_internal_view_url(url), "{url} should stay in CEF");
-        }
-        assert!(!is_internal_view_url("https://example.com/"));
-    }
-
-    #[test]
-    fn web_view_forwards_all_shell_shortcuts() {
-        assert_eq!(
-            browser_shortcut(true, 0x54, 128),
-            Some(BrowserShortcut::NewTab)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x54, 4),
-            Some(BrowserShortcut::NewTab)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x54, 128 | 2),
-            Some(BrowserShortcut::ReopenClosedTab)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x4E, 128 | 2),
-            Some(BrowserShortcut::NewPrivateWindow)
-        );
-        assert_eq!(browser_shortcut(true, 0x4E, 128), None);
-        assert_eq!(
-            browser_shortcut(true, 0x5A, 128),
-            Some(BrowserShortcut::ReopenClosedTab)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x57, 128),
-            Some(BrowserShortcut::CloseTab)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x4B, 128),
-            Some(BrowserShortcut::OpenCommandPalette)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x4C, 4),
-            Some(BrowserShortcut::OpenCommandPalette)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x46, 128),
-            Some(BrowserShortcut::FindInPage)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x46, 4),
-            Some(BrowserShortcut::FindInPage)
-        );
-        assert_eq!(browser_shortcut(true, 0x46, 128 | 2), None);
-        assert_eq!(
-            browser_shortcut(true, 0x50, 128),
-            Some(BrowserShortcut::Print)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x50, 4),
-            Some(BrowserShortcut::Print)
-        );
-        assert_eq!(browser_shortcut(true, 0x50, 128 | 2), None);
-        assert_eq!(
-            browser_shortcut(true, 0x52, 128),
-            Some(BrowserShortcut::ReloadPage {
-                ignore_cache: false
-            })
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x52, 4),
-            Some(BrowserShortcut::ReloadPage {
-                ignore_cache: false
-            })
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x52, 128 | 2),
-            Some(BrowserShortcut::ReloadPage { ignore_cache: true })
-        );
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert_eq!(
-                browser_shortcut(true, 0x74, 0),
-                Some(BrowserShortcut::ReloadPage {
-                    ignore_cache: false
-                })
-            );
-            assert_eq!(
-                browser_shortcut(true, 0x74, 128),
-                Some(BrowserShortcut::ReloadPage { ignore_cache: true })
-            );
-            assert_eq!(
-                browser_shortcut(true, 0x74, 2),
-                Some(BrowserShortcut::ReloadPage { ignore_cache: true })
-            );
-            // Alt+F5 stays with the page; macOS does not claim F5 at all.
-            assert_eq!(browser_shortcut(true, 0x74, 128 | 8), None);
-        }
-        #[cfg(target_os = "macos")]
-        assert_eq!(browser_shortcut(true, 0x74, 0), None);
-        assert_eq!(
-            browser_shortcut(true, 0x4A, 128),
-            Some(BrowserShortcut::OpenDownloads)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x59, 128),
-            Some(BrowserShortcut::OpenHistory)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x59, 4),
-            Some(BrowserShortcut::OpenHistory)
-        );
-        // Shift+Y stays with the page so text shortcuts keep working.
-        assert_eq!(browser_shortcut(true, 0x59, 128 | 2), None);
-        assert_eq!(
-            browser_shortcut(true, 0x7B, 0),
-            Some(BrowserShortcut::OpenDevTools)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0x43, 128 | 2),
-            Some(BrowserShortcut::CopyUrl)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0xBC, 128),
-            Some(BrowserShortcut::OpenSettings)
-        );
-        assert_eq!(
-            browser_shortcut(true, 0xBE, 128),
-            Some(BrowserShortcut::OpenSettings)
-        );
-    }
-
-    #[test]
-    fn web_view_falls_back_to_utf16_characters_for_settings_shortcut() {
-        // CEF's Windows key code is not always populated for `Cmd+,` in a
-        // native macOS child view, so the UTF-16 character must also work.
-        assert_eq!(
-            browser_shortcut_from_char(true, ',' as u16, 128),
-            Some(BrowserShortcut::OpenSettings)
-        );
-        assert_eq!(
-            browser_shortcut_from_char(true, '<' as u16, 128),
-            Some(BrowserShortcut::OpenSettings)
-        );
-        assert_eq!(
-            browser_shortcut_from_char(true, '.' as u16, 4),
-            Some(BrowserShortcut::OpenSettings)
-        );
-        assert_eq!(
-            browser_shortcut_from_char(true, 'T' as u16, 128 | 2),
-            Some(BrowserShortcut::ReopenClosedTab)
-        );
-        assert_eq!(
-            browser_shortcut_from_char(true, 'N' as u16, 128 | 2),
-            Some(BrowserShortcut::NewPrivateWindow)
-        );
-        assert_eq!(browser_shortcut_from_char(true, 'n' as u16, 128), None);
-        assert_eq!(
-            browser_shortcut_from_char(true, 't' as u16, 128),
-            Some(BrowserShortcut::NewTab)
-        );
-        assert_eq!(
-            browser_shortcut_from_char(true, 'j' as u16, 128),
-            Some(BrowserShortcut::OpenDownloads)
-        );
-        assert_eq!(
-            browser_shortcut_from_char(true, 'y' as u16, 128),
-            Some(BrowserShortcut::OpenHistory)
-        );
-        assert_eq!(browser_shortcut_from_char(true, 'Y' as u16, 128 | 2), None);
-        assert_eq!(
-            browser_shortcut_from_char(true, 'p' as u16, 128),
-            Some(BrowserShortcut::Print)
-        );
-        assert_eq!(browser_shortcut_from_char(true, 'p' as u16, 128 | 2), None);
-        assert_eq!(
-            browser_shortcut_from_char(true, 'r' as u16, 128),
-            Some(BrowserShortcut::ReloadPage {
-                ignore_cache: false
-            })
-        );
-        assert_eq!(
-            browser_shortcut_from_char(true, 'R' as u16, 4),
-            Some(BrowserShortcut::ReloadPage {
-                ignore_cache: false
-            })
-        );
-        assert_eq!(
-            browser_shortcut_from_char(true, 'r' as u16, 128 | 2),
-            Some(BrowserShortcut::ReloadPage { ignore_cache: true })
-        );
-        assert_eq!(
-            browser_shortcut_from_char(true, 'C' as u16, 128 | 2),
-            Some(BrowserShortcut::CopyUrl)
-        );
-        // Plain Cmd/Ctrl+C stays with the page so text selection copies.
-        assert_eq!(browser_shortcut_from_char(true, 'c' as u16, 128), None);
-        assert_eq!(browser_shortcut_from_char(false, ',' as u16, 128), None);
-        assert_eq!(
-            browser_shortcut_from_char(true, ',' as u16, 128 | 8_192),
-            None
-        );
-    }
-
-    #[test]
-    fn web_view_ignores_repeats_and_unrelated_modifiers() {
-        assert_eq!(browser_shortcut(false, 0x54, 128), None);
-        assert_eq!(browser_shortcut(true, 0x54, 128 | 8_192), None);
-        assert_eq!(browser_shortcut(true, 0x54, 128 | 8), None);
-        assert_eq!(browser_shortcut(true, 0x54, 0), None);
-        assert_eq!(browser_shortcut(true, 0x54, 2), None);
-        assert_eq!(browser_shortcut(true, 0x57, 128 | 2), None);
-        // Plain Cmd/Ctrl+C belongs to the page selection, not the shell.
-        assert_eq!(browser_shortcut(true, 0x43, 128), None);
-        assert_eq!(browser_shortcut(true, 0x58, 128), None);
-        // Quit belongs to the shell so CEF must leave Cmd/Ctrl+Q alone; the
-        // native event monitor routes it through graceful winit shutdown.
-        assert_eq!(browser_shortcut(true, 0x51, 128), None);
-        assert_eq!(browser_shortcut_from_char(true, 'q' as u16, 128), None);
-    }
-}
+#[path = "client/tests.rs"]
+mod tests;

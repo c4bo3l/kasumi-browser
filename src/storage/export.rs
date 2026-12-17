@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::config::create_private_dir_all;
+
 use super::db::{BookmarkItem, HistoryItem};
 
 #[derive(Debug, Default)]
@@ -44,10 +46,25 @@ fn escape_html(raw: &str) -> String {
 }
 
 fn escape_csv(raw: &str) -> String {
-    if raw.chars().any(|ch| matches!(ch, ',' | '"' | '\n' | '\r')) {
-        format!("\"{}\"", raw.replace('"', "\"\""))
+    // Spreadsheet applications evaluate a field as a formula when its first
+    // non-whitespace character is one of = + - @ (or a tab/CR). Prefix such
+    // fields with a single quote so attacker-controlled page titles cannot
+    // execute as formulas when the exported history is opened.
+    let formula_trigger = raw.starts_with('\t')
+        || raw.starts_with('\r')
+        || raw
+            .chars()
+            .find(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\r'))
+            .is_some_and(|ch| matches!(ch, '=' | '+' | '-' | '@'));
+    let safe = if formula_trigger {
+        format!("'{raw}")
     } else {
         raw.to_string()
+    };
+    if safe.chars().any(|ch| matches!(ch, ',' | '"' | '\n' | '\r')) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 
@@ -189,7 +206,13 @@ pub fn export_data(
     history: Option<&[HistoryItem]>,
 ) -> ExportResult {
     let mut result = ExportResult::default();
-    if let Err(error) = fs::create_dir_all(directory) {
+    if directory.as_os_str().is_empty() || !directory.is_absolute() {
+        result
+            .errors
+            .push("Export folder is unavailable".to_string());
+        return result;
+    }
+    if let Err(error) = create_private_dir_all(directory) {
         result
             .errors
             .push(format!("Cannot open export folder: {error}"));
@@ -220,78 +243,5 @@ pub fn export_data(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn bookmark(id: i64, folder: &str, url: &str, title: &str) -> BookmarkItem {
-        BookmarkItem {
-            id,
-            workspace_id: 1,
-            url: url.to_string(),
-            title: title.to_string(),
-            folder: folder.to_string(),
-        }
-    }
-
-    #[test]
-    fn bookmarks_html_nests_folders_and_escapes_fields() {
-        let bookmarks = vec![
-            bookmark(2, "Imported / Dev", "https://a.example/?x=1&y=2", "A & B"),
-            bookmark(1, "Imported / Dev", "https://b.example", "B <C>"),
-            bookmark(3, "", "https://c.example", ""),
-        ];
-        let html = bookmarks_html(&bookmarks);
-
-        assert!(html.starts_with("<!DOCTYPE NETSCAPE-Bookmark-file-1>"));
-        assert!(html.contains("<DT><H3>Imported</H3>"));
-        assert!(html.contains("<DT><H3>Dev</H3>"));
-        assert!(html.contains("HREF=\"https://a.example/?x=1&amp;y=2\""));
-        assert!(html.contains("A &amp; B"));
-        assert!(html.contains("B &lt;C&gt;"));
-        assert!(html.contains("<H3>Bookmarks</H3>"));
-        assert!(html.contains("https://c.example</A>"));
-        assert!(html.ends_with("</DL><p>\n"));
-    }
-
-    #[test]
-    fn history_csv_quotes_fields_and_formats_utc() {
-        assert_eq!(format_iso_utc(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_iso_utc(1_700_000_000), "2023-11-14T22:13:20Z");
-
-        let history = vec![HistoryItem {
-            url: "https://a.example/?x=1,y=2".to_string(),
-            title: "A \"quote\"\nline".to_string(),
-            visit_count: 3,
-            last_visited: 1_700_000_000,
-        }];
-        let csv = history_csv(&history);
-        assert!(csv.starts_with("url,title,visit_count,last_visited_epoch,last_visited_utc\n"));
-        assert!(csv.contains("\"https://a.example/?x=1,y=2\""));
-        assert!(csv.contains("\"A \"\"quote\"\"\nline\""));
-        assert!(csv.contains("3,1700000000,2023-11-14T22:13:20Z"));
-    }
-
-    #[test]
-    fn export_data_writes_only_requested_files() {
-        let directory = std::env::temp_dir().join(format!(
-            "kasumi-export-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0)
-        ));
-        let bookmarks = vec![bookmark(1, "Personal", "https://example", "Example")];
-        let result = export_data(&directory, 42, Some(&bookmarks), None);
-
-        assert!(result.success());
-        assert_eq!(result.files.len(), 1);
-        assert_eq!(
-            result.files[0].file_name().and_then(|name| name.to_str()),
-            Some("kasumi-bookmarks-42.html")
-        );
-        let contents = fs::read_to_string(&result.files[0]).expect("read exported bookmarks");
-        assert!(contents.contains("https://example"));
-        fs::remove_dir_all(&directory).ok();
-    }
-}
+#[path = "export/tests.rs"]
+mod tests;

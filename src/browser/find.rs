@@ -39,7 +39,7 @@ pub struct FindResultPayload {
 /// Parse an internal console message emitted by the find shim.
 pub fn parse_result(message: &str) -> Option<FindResultPayload> {
     let payload = message.strip_prefix(FIND_RESULT_CONSOLE_PREFIX)?.trim();
-    if payload.is_empty() || payload.len() > MAX_PAYLOAD_BYTES {
+    if payload.is_empty() || payload.len() > MAX_PAYLOAD_BYTES || !payload.starts_with('{') {
         return None;
     }
     serde_json::from_str(payload).ok()
@@ -331,44 +331,5 @@ pub const RENDERER_SHIM: &str = r##"
 "##;
 
 #[cfg(test)]
-mod tests {
-    use super::{clear_script, focus_script, next_script, parse_result, run_script, RENDERER_SHIM};
-
-    #[test]
-    fn parses_bounded_rich_find_payloads() {
-        let message = concat!(
-            "__KASUMI_FIND_RESULT__:",
-            r#"{"requestId":7,"count":2,"activeOrdinal":1,"snippets":[],"error":"","cleared":false}"#
-        );
-        let payload = parse_result(message).expect("valid payload");
-        assert_eq!(payload.request_id, 7);
-        assert_eq!(payload.count, 2);
-        assert_eq!(payload.active_ordinal, 1);
-        assert!(parse_result("ordinary page logging").is_none());
-    }
-
-    #[test]
-    fn rejects_oversized_payloads() {
-        let oversized = format!(
-            "__KASUMI_FIND_RESULT__:{}",
-            "x".repeat(super::MAX_PAYLOAD_BYTES + 1)
-        );
-        assert!(parse_result(&oversized).is_none());
-    }
-
-    #[test]
-    fn renderer_scripts_target_the_installed_shim() {
-        let run = run_script(3, "error|timeout", true, false, false, true);
-        assert!(run.contains("__kasumiFind.run("));
-        assert!(run.contains("requestId"));
-        assert!(clear_script().contains("__kasumiFind.clear()"));
-        assert!(
-            run.contains("clear(false)"),
-            "internal reset must stay silent"
-        );
-        assert!(focus_script(4).contains("focus(3)"));
-        assert!(next_script(true).contains("next(true)"));
-        assert!(RENDERER_SHIM.contains("CSS.highlights"));
-        assert!(RENDERER_SHIM.contains("createTreeWalker"));
-    }
-}
+#[path = "find/tests.rs"]
+mod tests;

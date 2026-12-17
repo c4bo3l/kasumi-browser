@@ -59,12 +59,12 @@ Use these exact crate versions and release profile settings:
 ```toml
 [package]
 name = "kasumi-browser"
-version = "0.18.1"
+version = "0.18.2"
 edition = "2021"
 
 [dependencies]
-# CEF safe bindings (v156.x; auto-fetches matching CEF binary if CEF_PATH is unset)
-cef = "156.7"
+# CEF safe bindings (v158.x; auto-fetches matching CEF binary if CEF_PATH is unset)
+cef = "158.1.1"
 
 # Low-fragmentation global allocator
 mimalloc = { version = "0.1", default-features = false }
@@ -72,11 +72,11 @@ mimalloc = { version = "0.1", default-features = false }
 # Native windowing & GPU-accelerated Rust browser chrome
 winit = "0.30"
 raw-window-handle = "0.6"
-egui = { version = "0.37", features = ["default_fonts"] }
-egui-wgpu = "0.37"
-egui-winit = "0.37"
-# Material Symbols icon font, pinned to the egui 0.37-compatible release.
-egui_material_icons = "0.9"
+egui = { version = "0.38", features = ["default_fonts"] }
+egui-wgpu = "0.38"
+egui-winit = "0.38"
+# Material Symbols icon font, pinned to the egui 0.38-compatible release.
+egui_material_icons = "0.10"
 wgpu = "30"
 
 # System RAM pressure monitoring for aggressive tab hibernation
@@ -87,7 +87,7 @@ adblock = { version = "0.13.6", default-features = false, features = ["embedded-
 
 # Async storage worker & crash-safe SQLite persistence
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
@@ -102,7 +102,7 @@ pollster = "1"
 
 # Platform-specific child window positioning (HWND / NSView / X11)
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -226,7 +226,7 @@ pub struct Tab {
   - CEF Child Viewport Rect: `x = rail_width`, `y = 0`, `width = logical_window_width - rail_width`, `height = logical_window_height`.
   - macOS `NSView` frames use these logical values directly. CEF `WindowInfo.bounds` on Windows and Linux is in physical pixels, as are the Windows `HWND` and X11 APIs, so convert the logical rect with `scale_factor`.
   - While the command palette is open, show it in a transparent, always-on-top native overlay window so the page stays visible behind it; primary clicks outside the palette card dismiss the overlay and the browser keeps running. Rail tooltips use a separate transparent, click-through native overlay so they render above the page beside the hovered row without blocking page input.
-  - Rail icons use the Material Symbols icon font pinned to the egui 0.30-compatible release.
+  - Rail icons use the Material Symbols icon font pinned to the egui 0.38-compatible release.
 - **UI Elements in `egui`:**
   - **Vertical Workspace Rail:** Collapsible left rail with workspace label, Command button, New tab, vertically scrollable tabs (title, loading/hibernated badge, middle-click close, plus a hover-only × button on the row right in expanded mode and top-right in collapsed mode), shield badge, RAM readout, and Hibernate All button. Rail tooltips are visible in both modes, use high-contrast text, and render above the page beside the hovered row via a click-through overlay.
   - **Floating Command Palette:** `Cmd/Ctrl+K` or `Cmd/Ctrl+L` opens a centered command bar in a transparent overlay window with tab search, address/search resolution, keyboard selection (`↑`/`↓`, `Enter`, `Esc`), quick actions, immediate input focus, and click-outside dismissal.

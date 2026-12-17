@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.18.1**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.18.2**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -171,7 +171,7 @@ make windows-staging           # cross-build and populate target/windows-staging
 make windows-installer         # compile from the existing staging directory
 ```
 
-`windows-staging` copies the release executable, CEF runtime DLLs/data, locales, and icon into `target/windows-staging/`. `windows-installer` passes the version from `Cargo.toml` (`-DAPPVERSION=...`) to `installer/kasumi-browser.nsi` and writes `target/kasumi-browser-<version>-setup.exe`.
+`windows-staging` copies the release executable, CEF runtime DLLs/data, locales, icon, and optional `assets/filters` (when present) into `target/windows-staging/`. `windows-installer` passes the version from `Cargo.toml` (`-DAPPVERSION=...`) to `installer/kasumi-browser.nsi` and writes `target/kasumi-browser-<version>-setup.exe`.
 
 The NSIS installer is Unicode, uses the 64-bit registry view, creates all-users Start Menu and Desktop shortcuts, registers a 64-bit Add/Remove Programs entry with quoted `InstallLocation`, `UninstallString`, and `QuietUninstallString` values, and includes an uninstaller. Both install and uninstall refuse to proceed while `kasumi-browser.exe` is running. The uninstaller verifies that program files were removed before deleting shortcuts or registry entries, and asks whether to also remove the current user's data directory (`%LOCALAPPDATA%\KasumiBrowser`). If uninstalling as another administrator, the user-data prompt refers to that administrator profile; end users should run the uninstaller from their own account.
 
@@ -189,7 +189,7 @@ bundle-cef-app \
 open target/release/KasumiBrowser.app
 ```
 
-`cargo run --release --bin bundle` is the in-repo alternative; it writes `target/bundle/kasumi-browser.app`, includes the app icon from `assets/icons/mac/kasumi-browser.icns`, sets both `CFBundleIconFile` and `CFBundleIconName`, and adds camera, microphone, screen-recording, and system-audio usage descriptions to `Info.plist`.
+`cargo run --release --bin bundle` is the in-repo alternative; it writes `target/bundle/kasumi-browser.app`, includes the app icon from `assets/icons/mac/kasumi-browser.icns`, copies optional `assets/filters/*.txt` into `Contents/MacOS/assets/filters` when present, sets both `CFBundleIconFile` and `CFBundleIconName`, and adds camera, microphone, screen-recording, and system-audio usage descriptions to `Info.plist`.
 
 For WebRTC tests on macOS, launch the bundled app rather than the bare `target/release/kasumi-browser` binary from a terminal. macOS attributes TCC camera, microphone, screen, and system-audio permissions to the responsible app bundle; running the bare binary can make macOS prompt the terminal or IDE instead. Kasumi's Allow/Deny prompt records the origin decision, releases the CEF media request, and syncs Chromium's own camera/microphone content settings. `getDisplayMedia` opens Kasumi's native source picker because CEF Alloy cannot present Chrome's screen picker inside an embedded native child view on macOS. The chosen display or window is resolved through Chromium's legacy mandatory desktop-capture constraints, which carry the exact `DesktopMediaID` into CEF's media request. If macOS denies system-audio capture, Kasumi retries the share video-only so the selected display or window still works.
 
@@ -269,7 +269,32 @@ Windows and Linux native child-view, tooltip, download, bookmark, history-manage
 
 ## Roadmap
 
-Up next: cross-platform verification, auto-update, PiP, local AI, and extension support. See [RELEASE_NOTES.md](RELEASE_NOTES.md) for completed work and [Future development](RELEASE_NOTES.md#future-development) for deferred items.
+Prioritized by dependency and user risk. P0 unblocks the security guarantees, P1 completes the daily-driver protections and requested integrations, and P2/P3 are follow-ups. See [RELEASE_NOTES.md](RELEASE_NOTES.md) for completed work and [Future development](RELEASE_NOTES.md#future-development) for deferred items.
+
+### P0 — Trust foundation
+
+1. **Re-enable the CEF sandbox (macOS first).** Remove the macOS `no-sandbox`, `disable-gpu-sandbox`, and `in-process-gpu` workarounds, sign helpers with ad-hoc or locally trusted signing plus per-helper entitlements (no paid Apple Developer account required for local use), and verify pages, WebGL, and video. Then stage the Windows sandbox bootstrap and Linux helper isolation.
+2. **Per-workspace profile isolation and a banking workspace.** Give each persistent workspace its own CEF request context (cookies, cache, storage), keep private spaces memory-only, and add a dedicated banking workspace that clears session data on exit and disables autofill, password, and payment saving.
+3. **Connection safety and PQC verification.** Keep Chromium's default hybrid post-quantum TLS key exchange (X25519MLKEM768) enabled, verify negotiation on a supporting endpoint, surface HTTPS/TLS status, and enforce HTTPS-First plus certificate-error cancellation in the banking workspace. Chromium already handles mixed-content blocking and Certificate Transparency; no custom TLS stack is used for page loads.
+4. **Cross-platform verification.** Hands-on verify Windows and Linux chrome, overlays, downloads, permissions, find, printing, and browser import, and fix the Windows command palette issue.
+
+### P1 — Protection and requested integrations
+
+5. **Download quarantine and scanning.** Hold completed downloads in quarantine until an async worker returns a verdict, with scanning and blocked states in the downloads UI. Use macOS `com.apple.quarantine`, Windows Mark-of-the-Web or Defender, and optional local `clamd` on Linux.
+6. **URL reputation and malicious-domain blocking.** Gate main-frame navigations with locally cached threat feeds (for example URLhaus, PhishTank, and malware host lists) as the default. Optional Google Safe Browsing or Web Risk hashed-prefix lookups use a user-supplied key or proxy, never an embedded shared key. Show an interstitial on a match instead of cancelling to `about:blank`.
+7. **Chrome settings access.** Open Chromium `chrome://` settings and diagnostics pages inside Kasumi from the omnibox and command palette. Unsupported internal pages show a native explanation instead of a blank view.
+8. **External app handoff.** When a page requests an external protocol such as `whatsapp:` or `msteams:`, show a native confirmation naming the target before launching the OS handler on every request. Never remember an allow, and block unsafe schemes.
+9. **Clear-data controls and malware-filtering DNS.** Add per-workspace clear-data and clear-on-exit controls, plus an optional filtered DNS-over-HTTPS resolver setting where Chromium supports it (otherwise documented as OS or router configuration).
+10. **Signed auto-update.** Update metadata and artifacts verified before install.
+
+### P2 — Daily-driver polish
+
+11. **Picture-in-picture** for video sites.
+12. **Lock-down verification and security docs.** Confirm disabled Chromium autofill, password, and extension surfaces, and document the threat model, limitations, and manual checks.
+
+### P3 — Larger bets
+
+13. **Local AI** and **extension support** as separate efforts; extensions stay disabled in the banking workspace.
 
 ## Adblock filter lists
 
@@ -281,4 +306,4 @@ curl -Lo assets/filters/easylist.txt https://easylist.to/easylist/easylist.txt
 curl -Lo assets/filters/easyprivacy.txt https://easylist.to/easylist/easyprivacy.txt
 ```
 
-Filters are compiled on startup.
+Filters are compiled on startup. Development builds (`cargo run`/`make dev`) read the repository's `assets/filters/` directory (with a debug-only manifest fallback), while release builds load `assets/filters/` relative to the executable only: `assets/filters` beside `kasumi-browser.exe` on Windows, and `Contents/MacOS/assets/filters` inside `KasumiBrowser.app` on macOS. `make windows-staging` and `make bundle` copy `assets/filters/*.txt` into those locations when the directory exists; copy filter files there manually for other packaging layouts. If no filter files are present, the built-in starter rules remain active.

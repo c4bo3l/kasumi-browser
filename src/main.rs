@@ -16,15 +16,14 @@ mod ui;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-#[cfg(target_os = "macos")]
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use app::KasumiBrowserApp;
 use browser::hibernation::TabManager;
 use cef::CefString;
 use config::{
-    rail_width, BrowserPreferences, PAGE_HUD_HEIGHT, PAGE_HUD_MARGIN, SHUTDOWN_MAX_WAIT_TICKS,
+    create_private_dir_all, create_private_temp_dir, rail_width, BrowserPreferences,
+    PAGE_HUD_HEIGHT, PAGE_HUD_MARGIN, SHUTDOWN_MAX_WAIT_TICKS,
 };
 use events::{BrowserEventSender, BrowserShortcut, UiAction};
 use storage::db::{StorageHandle, StorageManager};
@@ -1507,6 +1506,9 @@ impl KasumiBrowserHandler {
     /// Dispatch a browser shortcut once, regardless of whether it came from
     /// winit, CEF, or the macOS native event monitor.
     fn handle_browser_shortcut(&mut self, shortcut: BrowserShortcut) {
+        if self.shutdown_requested {
+            return;
+        }
         match shortcut {
             BrowserShortcut::NewTab => {
                 if let Some(tm) = self.tab_manager.as_mut() {
@@ -1633,6 +1635,9 @@ impl KasumiBrowserHandler {
     /// Dispatch UI actions once, including preference persistence, so both the
     /// main window and the overlay window apply settings identically.
     fn handle_ui_actions(&mut self, actions: Vec<UiAction>) {
+        if self.shutdown_requested {
+            return;
+        }
         if !actions.is_empty() {
             self.needs_redraw = true;
         }
@@ -1914,6 +1919,106 @@ fn is_quit_shortcut(modifiers: ModifiersState, key: &Key) -> bool {
         && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("q"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DownloadOpenLaunch {
+    program: String,
+    args: Vec<String>,
+}
+
+fn valid_windows_system_root(root: &str) -> bool {
+    let trimmed = root.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.contains('\0')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '"' | '<' | '>' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    if trimmed
+        .split(['\\', '/'])
+        .any(|component| component == "..")
+    {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if drive_absolute {
+        return true;
+    }
+    if trimmed.starts_with("\\\\") {
+        if trimmed.starts_with("\\\\?\\") || trimmed.starts_with("\\\\.\\") {
+            return false;
+        }
+        let rest = trimmed.trim_start_matches(['\\', '/']);
+        let mut components = rest
+            .split(['\\', '/'])
+            .filter(|component| !component.is_empty());
+        return components.next().is_some() && components.next().is_some();
+    }
+    false
+}
+
+fn windows_explorer_program(system_root: Option<&str>) -> String {
+    let root = system_root
+        .map(str::trim)
+        .filter(|root| valid_windows_system_root(root))
+        .unwrap_or("C:\\Windows")
+        .trim_end_matches(['\\', '/']);
+    format!("{root}\\explorer.exe")
+}
+
+/// Build the exact argv used to open or reveal a finished download. The
+/// Windows branch invokes the full explorer.exe path with a single path
+/// argument, never `cmd /C start`, so server-controlled filename characters
+/// cannot be reinterpreted by a shell or resolved through PATH.
+fn download_open_launch(
+    path: &str,
+    reveal: bool,
+    platform: RuntimePlatform,
+    system_root: Option<&str>,
+) -> DownloadOpenLaunch {
+    match platform {
+        RuntimePlatform::Windows => DownloadOpenLaunch {
+            program: windows_explorer_program(system_root),
+            args: if reveal {
+                vec![format!("/select,{path}")]
+            } else {
+                vec![path.to_string()]
+            },
+        },
+        RuntimePlatform::MacOs => DownloadOpenLaunch {
+            program: "open".to_string(),
+            args: if reveal {
+                vec!["-R".to_string(), path.to_string()]
+            } else {
+                vec![path.to_string()]
+            },
+        },
+        RuntimePlatform::Linux => {
+            if reveal {
+                let parent = std::path::Path::new(path)
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                DownloadOpenLaunch {
+                    program: "xdg-open".to_string(),
+                    args: vec![parent.to_string_lossy().into_owned()],
+                }
+            } else {
+                DownloadOpenLaunch {
+                    program: "xdg-open".to_string(),
+                    args: vec![path.to_string()],
+                }
+            }
+        }
+    }
+}
+
 /// Launch the OS handler for a finished download. This runs on the winit
 /// thread only; CEF callbacks merely send the path in a `BrowserEvent`.
 fn open_download_path(path: &str, reveal: bool) {
@@ -1929,41 +2034,19 @@ fn open_download_path(path: &str, reveal: bool) {
         return;
     }
 
-    #[cfg(target_os = "macos")]
-    let result = if reveal {
-        Command::new("open").arg("-R").arg(path).spawn()
-    } else {
-        Command::new("open").arg(path).spawn()
-    };
-
-    #[cfg(windows)]
-    let result = if reveal {
-        Command::new("explorer")
-            .arg(format!("/select,{path}"))
-            .spawn()
-    } else {
-        Command::new("cmd")
-            .arg("/C")
-            .arg("start")
-            .arg("")
-            .arg(path)
-            .spawn()
-    };
-
-    #[cfg(target_os = "linux")]
-    let result = if reveal {
-        let parent = std::path::Path::new(path)
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        Command::new("xdg-open").arg(parent).spawn()
-    } else {
-        Command::new("xdg-open").arg(path).spawn()
-    };
-
-    match result {
+    let system_root = std::env::var("SystemRoot").ok();
+    let launch = download_open_launch(
+        path,
+        reveal,
+        current_runtime_platform(),
+        system_root.as_deref(),
+    );
+    match Command::new(&launch.program).args(&launch.args).spawn() {
         Ok(_) => {}
-        Err(error) => tracing::warn!("Could not open download {path}: {error}"),
+        Err(error) => tracing::warn!(
+            "Could not open download {path} with {}: {error}",
+            launch.program
+        ),
     }
 }
 
@@ -1981,9 +2064,11 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             }
             #[cfg(target_os = "macos")]
             KasumiEvent::NativeShortcut(shortcut) => {
-                self.handle_browser_shortcut(shortcut);
-                self.sync_chrome_overlay(event_loop);
-                self.sync_tooltip_overlay(event_loop);
+                if !self.shutdown_requested {
+                    self.handle_browser_shortcut(shortcut);
+                    self.sync_chrome_overlay(event_loop);
+                    self.sync_tooltip_overlay(event_loop);
+                }
             }
             #[cfg(target_os = "macos")]
             KasumiEvent::NativeMouseMoved { x, y } => {
@@ -2001,7 +2086,13 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         }
         tracing::info!("winit resumed — creating main window");
 
-        let db_path = runtime_data_dir().join("kasumi_browser.db");
+        let db_path = match runtime_data_dir() {
+            Ok(directory) => directory.join("kasumi_browser.db"),
+            Err(error) => {
+                self.fail_startup(&format!("Failed to prepare runtime directory: {error}"));
+                return;
+            }
+        };
         let preferences = StorageManager::load_preferences(&db_path);
 
         #[allow(unused_mut)]
@@ -2451,6 +2542,9 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                     },
                 ..
             } => {
+                if self.shutdown_requested {
+                    return;
+                }
                 let ctrl = is_primary_shortcut_modifier(self.modifiers);
                 let alt = self.modifiers.alt_key();
                 let shift = self.modifiers.shift_key();
@@ -2752,6 +2846,16 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                     self.shutdown_ticks
                 );
                 self.shutdown_finalization_requested = true;
+                // Wait for the SQLite worker to apply queued writes and
+                // checkpoint the WAL before tearing down / exiting. No new
+                // writes are accepted once shutdown_requested is set.
+                if let Some(storage) = self.storage_handle.as_ref() {
+                    if let Err(error) =
+                        storage.flush_wal_blocking(std::time::Duration::from_secs(5))
+                    {
+                        tracing::warn!("SQLite WAL flush failed during shutdown: {error}");
+                    }
+                }
                 // On macOS winit installs CFRunLoop observers that are torn
                 // down when run_app() returns, so CEF shutdown must happen
                 // before returning from run_app(). It also dispatches NSApp
@@ -2989,40 +3093,133 @@ fn resolve_runtime_data_dir(
     dev_dir: &Path,
     platform: RuntimePlatform,
     env: impl Fn(&str) -> Option<String>,
-) -> PathBuf {
+) -> Option<PathBuf> {
     if !dev_dir.as_os_str().is_empty()
         && !current_exe.as_os_str().is_empty()
         && current_exe.starts_with(dev_dir)
     {
-        return dev_dir.to_path_buf();
+        return Some(dev_dir.to_path_buf());
     }
 
-    let non_empty = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+    let absolute_env = |name: &str| {
+        env(name).and_then(|value| {
+            let trimmed = value.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 4096
+                || trimmed.contains('\0')
+                || !Path::new(trimmed).is_absolute()
+            {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        })
+    };
     let base = match platform {
-        RuntimePlatform::Windows => non_empty("LOCALAPPDATA")
-            .or_else(|| non_empty("APPDATA"))
-            .map(PathBuf::from),
-        RuntimePlatform::MacOs => non_empty("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-        }),
-        RuntimePlatform::Linux => non_empty("XDG_DATA_HOME").map(PathBuf::from).or_else(|| {
-            non_empty("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
-        }),
+        RuntimePlatform::Windows => {
+            absolute_env("LOCALAPPDATA").or_else(|| absolute_env("APPDATA"))
+        }
+        RuntimePlatform::MacOs => {
+            absolute_env("HOME").map(|home| home.join("Library").join("Application Support"))
+        }
+        RuntimePlatform::Linux => absolute_env("XDG_DATA_HOME")
+            .or_else(|| absolute_env("HOME").map(|home| home.join(".local").join("share"))),
     };
 
     base.map(|path| path.join("KasumiBrowser"))
-        .unwrap_or_else(|| std::env::temp_dir().join("KasumiBrowser"))
 }
 
-/// Return a writable application data directory resolved at runtime.
-fn runtime_data_dir() -> PathBuf {
+fn prepare_runtime_data_dir(
+    resolved: Option<PathBuf>,
+    fallback: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    match resolved {
+        Some(directory) => {
+            create_private_dir_all(&directory).map_err(|error| {
+                format!(
+                    "cannot create application data directory {}: {error}",
+                    directory.display()
+                )
+            })?;
+            Ok(directory)
+        }
+        None => fallback(),
+    }
+}
+
+fn cached_runtime_data_dir(
+    cell: &OnceLock<Result<PathBuf, String>>,
+    init: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    cell.get_or_init(init).clone()
+}
+
+fn compute_runtime_data_dir() -> Result<PathBuf, String> {
     let current_exe = std::env::current_exe().unwrap_or_default();
     let dev_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target"));
-    resolve_runtime_data_dir(&current_exe, &dev_dir, current_runtime_platform(), |name| {
-        std::env::var(name).ok()
+    let resolved =
+        resolve_runtime_data_dir(&current_exe, &dev_dir, current_runtime_platform(), |name| {
+            std::env::var(name).ok()
+        });
+    prepare_runtime_data_dir(resolved, || {
+        create_private_temp_dir("KasumiBrowser").map_err(|error| {
+            format!("cannot create private temporary application data directory: {error}")
+        })
     })
+}
+
+static RUNTIME_DATA_DIRECTORY: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+
+/// Return a writable application data directory resolved at runtime. Missing,
+/// relative, or unusable environment locations fall back to a unique private
+/// temp directory; if even that cannot be created, startup fails closed. The
+/// resolved/created result (including errors) is cached once per process so
+/// the CEF cache and SQLite database always use the same directory.
+fn runtime_data_dir() -> Result<PathBuf, String> {
+    cached_runtime_data_dir(&RUNTIME_DATA_DIRECTORY, compute_runtime_data_dir)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_dev_cef_framework_dir(
+    manifest_dir: &Path,
+    env_cef_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
+    const PLATFORM_DIR: &str = "cef_macos_x86_64";
+
+    // `cef-dll-sys` is the source of truth for CEF_PATH/versioned layouts and
+    // the auto-downloaded CEF directory. Prefer its resolved directory so the
+    // framework loaded at startup always matches the bindings linked by the
+    // current build.
+    if let Some(cef_dir) = env_cef_dir {
+        let framework = cef_dir.join(FRAMEWORK);
+        if framework.is_dir() {
+            return Some(framework);
+        }
+    }
+
+    // Direct launches (without cargo's CEF_PATH environment) fall back to the
+    // repository `.cef` directory. Prefer the highest versioned distribution
+    // over a flat/stale copy, matching cef-rs's versioned download layout.
+    let cef_root = manifest_dir.join(".cef").join(PLATFORM_DIR);
+    let mut versioned = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&cef_root) {
+        for entry in entries.flatten() {
+            let Ok(version) = semver::Version::parse(&entry.file_name().to_string_lossy()) else {
+                continue;
+            };
+            let framework = entry.path().join(PLATFORM_DIR).join(FRAMEWORK);
+            if framework.is_dir() {
+                versioned.push((version, framework));
+            }
+        }
+    }
+    if let Some((_, framework)) = versioned.into_iter().max_by(|a, b| a.0.cmp(&b.0)) {
+        return Some(framework);
+    }
+
+    let flat = cef_root.join(FRAMEWORK);
+    flat.is_dir().then_some(flat)
 }
 
 // ---------------------------------------------------------------------------
@@ -3057,10 +3254,20 @@ fn main() {
             }
             (Some(loader), Some(bundle_framework), true)
         } else {
-            let fallback_dir = PathBuf::from(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/.cef/cef_macos_x86_64/Chromium Embedded Framework.framework"
-            ));
+            let fallback_dir = resolve_dev_cef_framework_dir(
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                cef::sys::get_cef_dir(),
+            )
+            .map(|path| match std::fs::canonicalize(&path) {
+                Ok(canonical) => canonical,
+                Err(_) => path,
+            })
+            .unwrap_or_else(|| {
+                PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/.cef/cef_macos_x86_64/Chromium Embedded Framework.framework"
+                ))
+            });
             let framework_binary = fallback_dir.join("Chromium Embedded Framework");
             use std::os::unix::ffi::OsStrExt;
             let loaded = if let Ok(cpath) =
@@ -3071,7 +3278,10 @@ fn main() {
                 false
             };
             if !loaded {
-                eprintln!("[Kasumi Browser] FATAL: dev fallback CEF framework load failed");
+                eprintln!(
+                    "[Kasumi Browser] FATAL: dev fallback CEF framework load failed: {}",
+                    framework_binary.display()
+                );
                 std::process::exit(1);
             }
             (None, Some(fallback_dir), false)
@@ -3137,9 +3347,19 @@ fn main() {
     // builds (even on a machine with a repo checkout) use a per-user cache
     // directory, which is essential on Windows where a Unix-style build path
     // is not absolute.
-    let cache_dir = runtime_data_dir().join("cache");
-    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
-        tracing::warn!("Could not create CEF cache dir: {}", e);
+    let data_dir = match runtime_data_dir() {
+        Ok(directory) => directory,
+        Err(error) => {
+            tracing::error!("FATAL: {error}");
+            std::process::exit(1);
+        }
+    };
+    let cache_dir = data_dir.join("cache");
+    if let Err(error) = create_private_dir_all(&cache_dir) {
+        tracing::warn!(
+            "Could not create private CEF cache dir {}: {error}",
+            cache_dir.display()
+        );
     }
     if let Some(s) = cache_dir.to_str() {
         settings.root_cache_path = CefString::from(s);
@@ -3255,538 +3475,5 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        effective_scale_factor, is_copy_url_shortcut, is_history_shortcut,
-        is_new_private_window_shortcut, is_primary_shortcut_modifier, is_print_shortcut,
-        is_quit_shortcut, is_reopen_tab_shortcut, is_software_adapter, next_loop_deadline,
-        overlay_screen_position, pointer_is_past_rail, reload_shortcut, resolve_runtime_data_dir,
-        shutdown_poll_deadline, web_notification_physical_size, BrowserShortcut, RuntimePlatform,
-    };
-    use crate::config::rail_width;
-    use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
-    use winit::dpi::{PhysicalPosition, PhysicalSize};
-    use winit::keyboard::{Key, ModifiersState};
-
-    #[cfg(not(target_os = "macos"))]
-    use winit::keyboard::NamedKey;
-
-    #[cfg(target_os = "macos")]
-    use {
-        super::native_shortcuts::shortcut_from_parts, objc2_app_kit::NSEventModifierFlags as Flags,
-    };
-
-    #[test]
-    fn shortcuts_accept_ctrl_or_cmd_without_conflicting_modifiers() {
-        assert!(!is_primary_shortcut_modifier(ModifiersState::empty()));
-        assert!(is_primary_shortcut_modifier(ModifiersState::CONTROL));
-        assert!(is_primary_shortcut_modifier(ModifiersState::SUPER));
-        assert!(is_primary_shortcut_modifier(
-            ModifiersState::CONTROL | ModifiersState::SHIFT
-        ));
-        assert!(is_primary_shortcut_modifier(
-            ModifiersState::SUPER | ModifiersState::ALT
-        ));
-        assert!(!is_primary_shortcut_modifier(ModifiersState::SHIFT));
-        assert!(!is_primary_shortcut_modifier(ModifiersState::ALT));
-    }
-
-    #[test]
-    fn reopen_tab_shortcut_requires_primary_modifier_without_shift_or_alt() {
-        let z: Key = Key::Character("z".into());
-        let upper_z: Key = Key::Character("Z".into());
-
-        assert!(is_reopen_tab_shortcut(ModifiersState::CONTROL, &z));
-        assert!(is_reopen_tab_shortcut(ModifiersState::SUPER, &upper_z));
-        assert!(!is_reopen_tab_shortcut(ModifiersState::empty(), &z));
-        assert!(!is_reopen_tab_shortcut(ModifiersState::SHIFT, &z));
-        assert!(!is_reopen_tab_shortcut(
-            ModifiersState::CONTROL | ModifiersState::SHIFT,
-            &z
-        ));
-        assert!(!is_reopen_tab_shortcut(
-            ModifiersState::CONTROL | ModifiersState::ALT,
-            &z
-        ));
-        assert!(!is_reopen_tab_shortcut(
-            ModifiersState::CONTROL,
-            &Key::Character("t".into())
-        ));
-    }
-
-    #[test]
-    fn copy_url_shortcut_requires_shift_so_plain_copy_stays_with_the_page() {
-        let c: Key = Key::Character("c".into());
-        let upper_c: Key = Key::Character("C".into());
-
-        assert!(is_copy_url_shortcut(
-            ModifiersState::CONTROL | ModifiersState::SHIFT,
-            &c
-        ));
-        assert!(is_copy_url_shortcut(
-            ModifiersState::SUPER | ModifiersState::SHIFT,
-            &upper_c
-        ));
-        assert!(!is_copy_url_shortcut(ModifiersState::CONTROL, &c));
-        assert!(!is_copy_url_shortcut(ModifiersState::SUPER, &upper_c));
-        assert!(!is_copy_url_shortcut(ModifiersState::SHIFT, &c));
-        assert!(!is_copy_url_shortcut(
-            ModifiersState::SUPER | ModifiersState::SHIFT | ModifiersState::ALT,
-            &c
-        ));
-        assert!(!is_copy_url_shortcut(
-            ModifiersState::SUPER | ModifiersState::SHIFT,
-            &Key::Character("v".into())
-        ));
-    }
-
-    #[test]
-    fn history_shortcut_requires_primary_modifier_without_shift_or_alt() {
-        let y: Key = Key::Character("y".into());
-        let upper_y: Key = Key::Character("Y".into());
-
-        assert!(is_history_shortcut(ModifiersState::CONTROL, &y));
-        assert!(is_history_shortcut(ModifiersState::SUPER, &upper_y));
-        assert!(!is_history_shortcut(ModifiersState::empty(), &y));
-        assert!(!is_history_shortcut(ModifiersState::SHIFT, &y));
-        assert!(!is_history_shortcut(
-            ModifiersState::CONTROL | ModifiersState::SHIFT,
-            &y
-        ));
-        assert!(!is_history_shortcut(
-            ModifiersState::SUPER | ModifiersState::ALT,
-            &y
-        ));
-        assert!(!is_history_shortcut(
-            ModifiersState::CONTROL,
-            &Key::Character("h".into())
-        ));
-    }
-
-    #[test]
-    fn incognito_shortcut_requires_primary_and_shift_without_alt() {
-        let n: Key = Key::Character("n".into());
-        let upper_n: Key = Key::Character("N".into());
-
-        assert!(is_new_private_window_shortcut(
-            ModifiersState::CONTROL | ModifiersState::SHIFT,
-            &n
-        ));
-        assert!(is_new_private_window_shortcut(
-            ModifiersState::SUPER | ModifiersState::SHIFT,
-            &upper_n
-        ));
-        assert!(!is_new_private_window_shortcut(ModifiersState::CONTROL, &n));
-        assert!(!is_new_private_window_shortcut(ModifiersState::SHIFT, &n));
-        assert!(!is_new_private_window_shortcut(
-            ModifiersState::SUPER | ModifiersState::SHIFT | ModifiersState::ALT,
-            &n
-        ));
-        assert!(!is_new_private_window_shortcut(
-            ModifiersState::SUPER | ModifiersState::SHIFT,
-            &Key::Character("t".into())
-        ));
-    }
-
-    #[test]
-    fn print_shortcut_requires_primary_modifier_without_shift_or_alt() {
-        let p: Key = Key::Character("p".into());
-        let upper_p: Key = Key::Character("P".into());
-
-        assert!(is_print_shortcut(ModifiersState::CONTROL, &p));
-        assert!(is_print_shortcut(ModifiersState::SUPER, &upper_p));
-        assert!(!is_print_shortcut(ModifiersState::empty(), &p));
-        assert!(!is_print_shortcut(ModifiersState::SHIFT, &p));
-        assert!(!is_print_shortcut(
-            ModifiersState::SUPER | ModifiersState::SHIFT,
-            &p
-        ));
-        assert!(!is_print_shortcut(
-            ModifiersState::SUPER | ModifiersState::ALT,
-            &p
-        ));
-        assert!(!is_print_shortcut(
-            ModifiersState::CONTROL,
-            &Key::Character("f".into())
-        ));
-    }
-
-    #[test]
-    fn reload_shortcut_maps_normal_and_hard_reloads() {
-        let r: Key = Key::Character("r".into());
-        let upper_r: Key = Key::Character("R".into());
-
-        assert_eq!(reload_shortcut(ModifiersState::CONTROL, &r), Some(false));
-        assert_eq!(
-            reload_shortcut(ModifiersState::SUPER, &upper_r),
-            Some(false)
-        );
-        assert_eq!(
-            reload_shortcut(ModifiersState::CONTROL | ModifiersState::SHIFT, &r),
-            Some(true)
-        );
-        assert_eq!(
-            reload_shortcut(ModifiersState::SUPER | ModifiersState::SHIFT, &upper_r),
-            Some(true)
-        );
-        assert_eq!(reload_shortcut(ModifiersState::empty(), &r), None);
-        assert_eq!(reload_shortcut(ModifiersState::SHIFT, &r), None);
-        assert_eq!(
-            reload_shortcut(ModifiersState::SUPER | ModifiersState::ALT, &r),
-            None
-        );
-        assert_eq!(
-            reload_shortcut(ModifiersState::CONTROL, &Key::Character("f".into())),
-            None
-        );
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let f5: Key = Key::Named(NamedKey::F5);
-            assert_eq!(reload_shortcut(ModifiersState::empty(), &f5), Some(false));
-            assert_eq!(reload_shortcut(ModifiersState::CONTROL, &f5), Some(true));
-            assert_eq!(reload_shortcut(ModifiersState::SHIFT, &f5), Some(true));
-            assert_eq!(
-                reload_shortcut(ModifiersState::CONTROL | ModifiersState::ALT, &f5),
-                None
-            );
-        }
-    }
-
-    #[test]
-    fn quit_shortcut_requires_primary_modifier_without_other_modifiers() {
-        let q: Key = Key::Character("q".into());
-        let upper_q: Key = Key::Character("Q".into());
-
-        assert!(is_quit_shortcut(ModifiersState::CONTROL, &q));
-        assert!(is_quit_shortcut(ModifiersState::SUPER, &upper_q));
-        assert!(!is_quit_shortcut(ModifiersState::empty(), &q));
-        assert!(!is_quit_shortcut(ModifiersState::SHIFT, &q));
-        assert!(!is_quit_shortcut(
-            ModifiersState::SUPER | ModifiersState::SHIFT,
-            &q
-        ));
-        assert!(!is_quit_shortcut(
-            ModifiersState::SUPER | ModifiersState::ALT,
-            &q
-        ));
-        assert!(!is_quit_shortcut(
-            ModifiersState::CONTROL,
-            &Key::Character("w".into())
-        ));
-    }
-
-    #[test]
-    fn pointer_past_rail_uses_logical_rail_width() {
-        // The rail width is logical points, scaled to physical pixels.
-        let expanded_physical = f64::from(rail_width(true)) * 2.0;
-        assert!(!pointer_is_past_rail(expanded_physical - 1.0, 2.0, true));
-        assert!(pointer_is_past_rail(expanded_physical, 2.0, true));
-
-        let collapsed_physical = f64::from(rail_width(false));
-        assert!(!pointer_is_past_rail(collapsed_physical - 1.0, 1.0, false));
-        assert!(pointer_is_past_rail(collapsed_physical, 1.0, false));
-
-        // Invalid scale factors must not clear tooltips spuriously.
-        assert!(!pointer_is_past_rail(1_000.0, 0.0, true));
-    }
-
-    #[test]
-    fn overlay_position_uses_content_origin_and_pixel_scale() {
-        let position = overlay_screen_position(PhysicalPosition::new(100, 40), (188.0, 174.0), 2.0);
-        assert_eq!((position.x, position.y), (476, 388));
-
-        let position = overlay_screen_position(PhysicalPosition::new(100, 40), (52.0, 120.5), 1.0);
-        assert_eq!((position.x, position.y), (152, 161));
-    }
-
-    #[test]
-    fn overlay_position_follows_secondary_display_origins() {
-        // Displays to the left/above the primary display use negative physical
-        // coordinates; the overlay must preserve those, not clamp to zero.
-        let position =
-            overlay_screen_position(PhysicalPosition::new(-1920, -1080), (0.0, 0.0), 2.0);
-        assert_eq!((position.x, position.y), (-1920, -1080));
-
-        let position =
-            overlay_screen_position(PhysicalPosition::new(-1920, -1080), (100.0, 50.0), 2.0);
-        assert_eq!((position.x, position.y), (-1720, -980));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn native_monitor_captures_settings_shortcuts_while_page_has_focus() {
-        let cmd = Flags::Command;
-        assert_eq!(
-            shortcut_from_parts(',', 0x2B, cmd),
-            Some(BrowserShortcut::OpenSettings)
-        );
-        assert_eq!(
-            shortcut_from_parts('.', 0x2F, cmd),
-            Some(BrowserShortcut::OpenSettings)
-        );
-        assert_eq!(
-            shortcut_from_parts('<', 0x2B, cmd | Flags::Shift),
-            None,
-            "Shift+Cmd+, is not a shell shortcut"
-        );
-        assert_eq!(
-            shortcut_from_parts('a', 0x00, Flags::empty()),
-            None,
-            "plain typing must pass through to the page"
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn native_monitor_maps_all_shell_shortcuts() {
-        let cmd = Flags::Command;
-        let shift = Flags::Shift;
-        assert_eq!(
-            shortcut_from_parts('t', 0x11, cmd),
-            Some(BrowserShortcut::NewTab)
-        );
-        assert_eq!(
-            shortcut_from_parts('w', 0x13, cmd),
-            Some(BrowserShortcut::CloseTab)
-        );
-        assert_eq!(
-            shortcut_from_parts('l', 0x25, cmd),
-            Some(BrowserShortcut::OpenCommandPalette)
-        );
-        assert_eq!(
-            shortcut_from_parts('f', 0x03, cmd),
-            Some(BrowserShortcut::FindInPage)
-        );
-        assert_eq!(shortcut_from_parts('f', 0x03, cmd | shift), None);
-        assert_eq!(
-            shortcut_from_parts('p', 0x13, cmd),
-            Some(BrowserShortcut::Print)
-        );
-        assert_eq!(shortcut_from_parts('p', 0x13, cmd | shift), None);
-        assert_eq!(
-            shortcut_from_parts('r', 0x0F, cmd),
-            Some(BrowserShortcut::ReloadPage {
-                ignore_cache: false
-            })
-        );
-        assert_eq!(
-            shortcut_from_parts('r', 0x0F, cmd | shift),
-            Some(BrowserShortcut::ReloadPage { ignore_cache: true })
-        );
-        assert_eq!(
-            shortcut_from_parts('j', 0x26, cmd),
-            Some(BrowserShortcut::OpenDownloads)
-        );
-        assert_eq!(
-            shortcut_from_parts('y', 0x10, cmd),
-            Some(BrowserShortcut::OpenHistory)
-        );
-        assert_eq!(shortcut_from_parts('y', 0x10, cmd | shift), None);
-        assert_eq!(
-            shortcut_from_parts('t', 0x11, cmd | shift),
-            Some(BrowserShortcut::ReopenClosedTab)
-        );
-        assert_eq!(
-            shortcut_from_parts('n', 0x12, cmd | shift),
-            Some(BrowserShortcut::NewPrivateWindow)
-        );
-        // The monitor lowercases charactersIgnoringModifiers before classifying,
-        // so Shift+N arrives here as 'n'.
-        assert_eq!(
-            shortcut_from_parts('n', 0x12, cmd | shift),
-            Some(BrowserShortcut::NewPrivateWindow)
-        );
-        assert_eq!(shortcut_from_parts('n', 0x12, cmd), None);
-        assert_eq!(
-            shortcut_from_parts('\0', 0x58, cmd),
-            Some(BrowserShortcut::OpenDevTools)
-        );
-        assert_eq!(
-            shortcut_from_parts('q', 0x0C, cmd),
-            Some(BrowserShortcut::Quit)
-        );
-        assert_eq!(
-            shortcut_from_parts('q', 0x0C, cmd | shift),
-            None,
-            "Shift+Cmd+Q must not quit"
-        );
-        assert_eq!(
-            shortcut_from_parts('c', 0x08, cmd | shift),
-            Some(BrowserShortcut::CopyUrl)
-        );
-        assert_eq!(
-            shortcut_from_parts('c', 0x08, cmd),
-            None,
-            "plain Cmd+C must keep copying the page selection"
-        );
-    }
-
-    #[test]
-    fn notification_card_size_follows_the_display_scale_factor() {
-        assert_eq!(effective_scale_factor(2.0), 2.0);
-        assert_eq!(effective_scale_factor(0.0), 1.0);
-        assert_eq!(effective_scale_factor(f64::NAN), 1.0);
-
-        assert_eq!(
-            web_notification_physical_size(1.0),
-            PhysicalSize::new(368, 122)
-        );
-        assert_eq!(
-            web_notification_physical_size(1.5),
-            PhysicalSize::new(552, 183)
-        );
-        assert_eq!(
-            web_notification_physical_size(2.0),
-            PhysicalSize::new(736, 244)
-        );
-        assert_eq!(
-            web_notification_physical_size(f64::NAN),
-            PhysicalSize::new(368, 122)
-        );
-    }
-
-    #[test]
-    fn runtime_data_dir_uses_dev_target_only_for_executables_inside_it() {
-        let dev_dir = Path::new("/repo/target");
-        let dev_exe = dev_dir.join("debug").join("kasumi-browser");
-        assert_eq!(
-            resolve_runtime_data_dir(&dev_exe, dev_dir, RuntimePlatform::MacOs, |_| Some(
-                "/Users/dev/Library/Application Support".to_string()
-            )),
-            dev_dir.to_path_buf()
-        );
-
-        // A copied/installed executable outside the repo target directory must
-        // use per-user data even though the repo target/ exists on this machine.
-        let installed_exe =
-            Path::new("/Applications/KasumiBrowser.app/Contents/MacOS/kasumi-browser");
-        assert_eq!(
-            resolve_runtime_data_dir(installed_exe, dev_dir, RuntimePlatform::MacOs, |name| (name
-                == "HOME")
-                .then(|| "/Users/dev".to_string())),
-            PathBuf::from("/Users/dev/Library/Application Support/KasumiBrowser")
-        );
-    }
-
-    #[test]
-    fn runtime_data_dir_resolves_per_os_locations_and_env_fallbacks() {
-        let dev_dir = Path::new("/repo/target");
-        let installed_exe = Path::new("/opt/kasumi/kasumi-browser");
-
-        assert_eq!(
-            resolve_runtime_data_dir(installed_exe, dev_dir, RuntimePlatform::Windows, |name| {
-                match name {
-                    "LOCALAPPDATA" => Some("/users/dev/AppData/Local".to_string()),
-                    "APPDATA" => Some("/users/dev/AppData/Roaming".to_string()),
-                    _ => None,
-                }
-            }),
-            PathBuf::from("/users/dev/AppData/Local").join("KasumiBrowser")
-        );
-        assert_eq!(
-            resolve_runtime_data_dir(installed_exe, dev_dir, RuntimePlatform::Windows, |name| {
-                (name == "APPDATA").then(|| "/users/dev/AppData/Roaming".to_string())
-            }),
-            PathBuf::from("/users/dev/AppData/Roaming").join("KasumiBrowser")
-        );
-        assert_eq!(
-            resolve_runtime_data_dir(installed_exe, dev_dir, RuntimePlatform::Linux, |name| {
-                match name {
-                    "XDG_DATA_HOME" => Some("/data".to_string()),
-                    "HOME" => Some("/home/dev".to_string()),
-                    _ => None,
-                }
-            }),
-            PathBuf::from("/data").join("KasumiBrowser")
-        );
-        assert_eq!(
-            resolve_runtime_data_dir(installed_exe, dev_dir, RuntimePlatform::Linux, |name| {
-                (name == "HOME").then(|| "/home/dev".to_string())
-            }),
-            PathBuf::from("/home/dev/.local/share/KasumiBrowser")
-        );
-    }
-
-    #[test]
-    fn runtime_data_dir_falls_back_to_temp_dir_when_env_is_missing() {
-        let dev_dir = Path::new("/repo/target");
-        let installed_exe = Path::new("/opt/kasumi/kasumi-browser");
-        let temp_fallback = std::env::temp_dir().join("KasumiBrowser");
-        for platform in [
-            RuntimePlatform::Windows,
-            RuntimePlatform::MacOs,
-            RuntimePlatform::Linux,
-        ] {
-            assert_eq!(
-                resolve_runtime_data_dir(installed_exe, dev_dir, platform, |_| None),
-                temp_fallback
-            );
-            assert_eq!(
-                resolve_runtime_data_dir(installed_exe, dev_dir, platform, |_| Some(
-                    "   ".to_string()
-                )),
-                temp_fallback
-            );
-        }
-    }
-
-    #[test]
-    fn loop_deadline_takes_earlier_of_repaint_and_watchdog() {
-        let now = Instant::now();
-        let watchdog = now + Duration::from_secs(1);
-        let repaint = now + Duration::from_millis(50);
-        assert_eq!(next_loop_deadline(now, Some(repaint), watchdog), repaint);
-        assert_eq!(next_loop_deadline(now, None, watchdog), watchdog);
-        assert_eq!(
-            next_loop_deadline(now, Some(now + Duration::from_secs(5)), watchdog),
-            watchdog
-        );
-        assert_eq!(
-            next_loop_deadline(now, Some(now - Duration::from_secs(1)), watchdog),
-            now
-        );
-    }
-
-    #[test]
-    fn shutdown_poll_deadline_waits_sixteen_milliseconds() {
-        let now = Instant::now();
-        assert_eq!(shutdown_poll_deadline(now), now + Duration::from_millis(16));
-    }
-
-    #[test]
-    fn software_adapters_are_detected_for_animation_throttling() {
-        assert!(is_software_adapter(
-            wgpu::DeviceType::Cpu,
-            "Microsoft Basic Render Driver"
-        ));
-        assert!(is_software_adapter(
-            wgpu::DeviceType::Other,
-            "ANGLE (Google, Vulkan 1.3 SwiftShader)"
-        ));
-        assert!(is_software_adapter(
-            wgpu::DeviceType::VirtualGpu,
-            "llvmpipe"
-        ));
-        assert!(!is_software_adapter(
-            wgpu::DeviceType::DiscreteGpu,
-            "NVIDIA GeForce RTX 4070"
-        ));
-        assert!(!is_software_adapter(
-            wgpu::DeviceType::IntegratedGpu,
-            "Apple M3"
-        ));
-    }
-
-    #[test]
-    fn startup_failure_marks_handler_for_teardown_and_nonzero_exit() {
-        let mut handler = super::KasumiBrowserHandler::new();
-        assert_eq!(handler.exit_status(), 0);
-        handler.fail_startup("simulated wgpu failure");
-        assert!(handler.startup_failed);
-        assert!(handler.shutdown_requested);
-        assert!(handler.needs_redraw);
-        assert_eq!(handler.exit_status(), 1);
-    }
-}
+#[path = "tests.rs"]
+mod tests;

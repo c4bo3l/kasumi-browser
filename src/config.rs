@@ -1,6 +1,10 @@
 #![allow(dead_code)]
 
-use std::time::Duration;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -396,11 +400,23 @@ impl Default for BrowserPreferences {
 
 impl BrowserPreferences {
     /// Clamp values that could have been edited outside the Settings UI.
-    pub fn normalized(self) -> Self {
-        Self {
-            idle_timeout_minutes: normalize_idle_timeout_minutes(self.idle_timeout_minutes),
-            ..self
-        }
+    pub fn normalized(mut self) -> Self {
+        self.idle_timeout_minutes = normalize_idle_timeout_minutes(self.idle_timeout_minutes);
+        // Only an absolute, NUL-free, bounded directory path may be persisted
+        // as the download/export destination. Relative values would otherwise
+        // resolve against the process working directory (for example a literal
+        // `~/Downloads` typed into Settings).
+        let trimmed = self.download_directory.trim();
+        let valid_directory = !trimmed.is_empty()
+            && trimmed.len() <= 4096
+            && !trimmed.contains('\0')
+            && std::path::Path::new(trimmed).is_absolute();
+        self.download_directory = if valid_directory {
+            trimmed.to_string()
+        } else {
+            String::new()
+        };
+        self
     }
 
     pub fn idle_timeout(&self) -> Duration {
@@ -419,8 +435,12 @@ impl BrowserPreferences {
     /// preference wins; otherwise use the platform's standard Downloads
     /// location, falling back to a `Downloads` folder under the home directory.
     pub fn download_directory(&self) -> std::path::PathBuf {
-        if !self.download_directory.trim().is_empty() {
-            return std::path::PathBuf::from(&self.download_directory);
+        let trimmed = self.download_directory.trim();
+        if !trimmed.is_empty()
+            && !trimmed.contains('\0')
+            && std::path::Path::new(trimmed).is_absolute()
+        {
+            return std::path::PathBuf::from(trimmed);
         }
         default_download_directory()
     }
@@ -434,18 +454,193 @@ impl BrowserPreferences {
     }
 }
 
-/// Platform default download folder, used when no custom directory is set.
-/// Honors `XDG_DOWNLOAD_DIR` on Linux and falls back to `$HOME/Downloads`.
-pub fn default_download_directory() -> std::path::PathBuf {
-    if let Some(downloads) = std::env::var_os("XDG_DOWNLOAD_DIR") {
-        if !downloads.is_empty() {
-            return std::path::PathBuf::from(downloads);
+/// Create a directory tree, applying private `0700` permissions only to the
+/// directory components this call actually creates. Existing components are
+/// never chmodded: a path may legitimately sit under a shared parent such as
+/// `/tmp`, and tightening that parent would break the rest of the system.
+pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to create an empty directory path",
+        ));
+    }
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        match std::fs::metadata(&current) {
+            Ok(metadata) if metadata.is_dir() => break,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a directory", current.display()),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(current.clone());
+                match current.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => {
+                        current = parent.to_path_buf();
+                    }
+                    _ => break,
+                }
+            }
+            Err(error) => return Err(error),
         }
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    home.map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Downloads")
+
+    for directory in missing.into_iter().rev() {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && directory.is_dir() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+static PRIVATE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn random_temp_nonce() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    hasher.write_u128(nanos);
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(PRIVATE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed));
+    hasher.finish()
+}
+
+/// Atomically create one new directory with private permissions. Fails if the
+/// path already exists (including a dangling or live symlink).
+fn create_private_dir_exclusive(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        let _ = std::fs::remove_dir(path);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "private temp path is not a real directory",
+        ));
+    }
+    Ok(())
+}
+
+/// Create a uniquely named private (`0700`) directory below `base`. Refuses to
+/// reuse pre-existing or symlinked paths; each retry gets a fresh random name.
+pub fn create_private_temp_dir_in(base: &Path, prefix: &str) -> io::Result<PathBuf> {
+    for _ in 0..64 {
+        let nonce = random_temp_nonce();
+        let candidate = base.join(format!("{prefix}-{}-{nonce:016x}", std::process::id()));
+        match create_private_dir_exclusive(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique private temporary directory",
+    ))
+}
+
+/// Create a unique private temporary directory below the platform temp dir.
+pub fn create_private_temp_dir(prefix: &str) -> io::Result<PathBuf> {
+    create_private_temp_dir_in(&std::env::temp_dir(), prefix)
+}
+
+fn valid_absolute_directory(value: Option<&str>) -> Option<PathBuf> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.contains('\0')
+        || !Path::new(trimmed).is_absolute()
+    {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+/// Resolve the user-configured download location from environment values
+/// without touching the filesystem. Relative or missing values are ignored.
+pub fn resolve_preferred_download_directory(
+    xdg_download_dir: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(downloads) = valid_absolute_directory(xdg_download_dir) {
+        return Some(downloads);
+    }
+    valid_absolute_directory(home).map(|home| home.join("Downloads"))
+}
+
+/// Build a unique fallback download path without touching the filesystem.
+/// Returns an empty path when the temp root is missing, relative, or malformed
+/// so callers can fail closed instead of writing relative to the CWD.
+fn fallback_download_directory_path(temp_root: &Path, nonce: u64) -> PathBuf {
+    if temp_root.as_os_str().is_empty()
+        || !temp_root.is_absolute()
+        || temp_root.to_string_lossy().contains('\0')
+    {
+        return PathBuf::new();
+    }
+    temp_root.join(format!(
+        "KasumiBrowser-Downloads-{}-{nonce:016x}",
+        std::process::id()
+    ))
+}
+
+pub(crate) fn resolve_default_download_directory(
+    xdg_download_dir: Option<&str>,
+    home: Option<&str>,
+    temp_root: &Path,
+    fallback_nonce: u64,
+) -> PathBuf {
+    if let Some(directory) = resolve_preferred_download_directory(xdg_download_dir, home) {
+        return directory;
+    }
+    fallback_download_directory_path(temp_root, fallback_nonce)
+}
+
+fn cached_fallback_download_directory(
+    cell: &OnceLock<PathBuf>,
+    init: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    cell.get_or_init(init).clone()
+}
+
+static FALLBACK_DOWNLOAD_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+
+/// Pure platform default download folder, used when no custom directory is
+/// set. Honors an absolute `XDG_DOWNLOAD_DIR` and an absolute
+/// `$HOME`/`USERPROFILE`, then returns a single process-cached unique fallback
+/// path without performing any filesystem I/O. Writer/export worker paths
+/// create the directory when they actually write a file.
+pub fn default_download_directory() -> PathBuf {
+    let xdg = std::env::var("XDG_DOWNLOAD_DIR").ok();
+    let home = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok());
+    if let Some(directory) = resolve_preferred_download_directory(xdg.as_deref(), home.as_deref()) {
+        return directory;
+    }
+    cached_fallback_download_directory(&FALLBACK_DOWNLOAD_DIRECTORY, || {
+        fallback_download_directory_path(&std::env::temp_dir(), random_temp_nonce())
+    })
 }
 
 pub fn normalize_idle_timeout_minutes(minutes: u32) -> u32 {
@@ -492,135 +687,5 @@ pub fn rail_width(expanded: bool) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rail_widths_match_spec() {
-        assert_eq!(RAIL_WIDTH_EXPANDED, 208.0);
-        assert_eq!(RAIL_WIDTH_COLLAPSED, 44.0);
-        assert_eq!(rail_width(true), RAIL_WIDTH_EXPANDED);
-        assert_eq!(rail_width(false), RAIL_WIDTH_COLLAPSED);
-        assert!(RAIL_WIDTH_COLLAPSED < RAIL_WIDTH_EXPANDED);
-    }
-
-    #[test]
-    fn hibernation_timeouts_and_thresholds_are_ordered() {
-        assert_eq!(TAB_IDLE_TIMEOUT_NORMAL, Duration::from_secs(600));
-        assert_eq!(TAB_IDLE_TIMEOUT_PRESSURE, Duration::from_secs(30));
-        assert!(TAB_IDLE_TIMEOUT_PRESSURE < TAB_IDLE_TIMEOUT_NORMAL);
-        assert_eq!(RAM_HIGH_PRESSURE_THRESHOLD, 0.80);
-        assert_eq!(RAM_CRITICAL_PRESSURE_THRESHOLD, 0.90);
-        assert!(RAM_HIGH_PRESSURE_THRESHOLD < RAM_CRITICAL_PRESSURE_THRESHOLD);
-        assert_eq!(RAM_CHECK_INTERVAL, Duration::from_secs(5));
-        assert_eq!(TAB_WATCHDOG_TICK_INTERVAL, Duration::from_secs(1));
-    }
-
-    #[test]
-    fn parallel_download_limits_are_sane() {
-        assert_eq!(PARALLEL_DOWNLOAD_SEGMENTS, 8);
-        assert_eq!(PARALLEL_DOWNLOAD_MIN_BYTES, 1024 * 1024);
-    }
-
-    #[test]
-    fn default_search_prefix_matches_home_origin() {
-        assert!(DEFAULT_SEARCH_URL_PREFIX.starts_with(DEFAULT_HOME_URL));
-        assert!(DEFAULT_SEARCH_URL_PREFIX.ends_with("?q="));
-    }
-
-    #[test]
-    fn command_palette_geometry_is_sane() {
-        assert_eq!(COMMAND_PALETTE_WIDTH, 560.0);
-        assert_eq!(COMMAND_PALETTE_TOP_OFFSET, 72.0);
-        assert!(COMMAND_PALETTE_WIDTH < RAIL_WIDTH_EXPANDED * 4.0);
-    }
-
-    #[test]
-    fn default_preferences_match_shipped_behavior() {
-        let prefs = BrowserPreferences::default();
-        assert_eq!(prefs.theme, ThemePreference::System);
-        assert!(prefs.rail_expanded);
-        assert!(prefs.adblock_enabled);
-        assert_eq!(prefs.idle_timeout(), TAB_IDLE_TIMEOUT_NORMAL);
-        assert_eq!(prefs.search_engine, SearchEngine::DuckDuckGo);
-        assert_eq!(prefs.search_url_prefix(), DEFAULT_SEARCH_URL_PREFIX);
-        assert_eq!(
-            prefs.workspace_startup,
-            WorkspaceStartupBehavior::LastActive
-        );
-        assert!(prefs.download_directory.is_empty());
-        assert!(!prefs.ask_where_to_save);
-        assert!(prefs.download_directory().ends_with("Downloads"));
-    }
-
-    #[test]
-    fn preferences_json_round_trip_and_normalize_values() {
-        let prefs = BrowserPreferences {
-            theme: ThemePreference::Light,
-            rail_expanded: false,
-            adblock_enabled: false,
-            idle_timeout_minutes: 500,
-            search_engine: SearchEngine::Bing,
-            workspace_startup: WorkspaceStartupBehavior::DefaultWorkspace,
-            download_directory: "/tmp/kasumi-downloads".to_string(),
-            ask_where_to_save: true,
-        };
-        let json = prefs.to_json().unwrap_or_default();
-        assert!(json.contains("\"workspace_startup\":\"default_workspace\""));
-        let loaded = BrowserPreferences::from_json(&json).unwrap_or_default();
-        assert_eq!(loaded.theme, ThemePreference::Light);
-        assert!(!loaded.rail_expanded);
-        assert!(!loaded.adblock_enabled);
-        assert_eq!(loaded.idle_timeout_minutes, MAX_IDLE_TIMEOUT_MINUTES);
-        assert_eq!(loaded.search_engine, SearchEngine::Bing);
-        assert_eq!(loaded.idle_timeout(), Duration::from_secs(3600));
-        assert_eq!(
-            loaded.workspace_startup,
-            WorkspaceStartupBehavior::DefaultWorkspace
-        );
-        assert_eq!(loaded.download_directory, "/tmp/kasumi-downloads");
-        assert!(loaded.ask_where_to_save);
-        assert_eq!(
-            loaded.download_directory(),
-            std::path::PathBuf::from("/tmp/kasumi-downloads")
-        );
-
-        assert_eq!(normalize_idle_timeout_minutes(0), MIN_IDLE_TIMEOUT_MINUTES);
-        assert_eq!(normalize_idle_timeout_minutes(12), 12);
-        assert_eq!(
-            normalize_idle_timeout_minutes(u32::MAX),
-            MAX_IDLE_TIMEOUT_MINUTES
-        );
-        assert!(BrowserPreferences::from_json("not json").is_err());
-    }
-
-    #[test]
-    fn search_engines_have_distinct_query_prefixes_and_homepages() {
-        let prefixes: Vec<_> = SearchEngine::ALL
-            .iter()
-            .map(|engine| engine.search_url_prefix())
-            .collect();
-        let homepages: Vec<_> = SearchEngine::ALL
-            .iter()
-            .map(|engine| engine.home_url())
-            .collect();
-        assert_eq!(prefixes.len(), 3);
-        assert!(prefixes.iter().all(|prefix| prefix.ends_with("?q=")));
-        for (index, prefix) in prefixes.iter().enumerate() {
-            assert!(!prefixes[index + 1..].contains(prefix));
-        }
-        assert_eq!(homepages.len(), 3);
-        for (index, homepage) in homepages.iter().enumerate() {
-            assert!(!homepages[index + 1..].contains(homepage));
-            assert!(prefixes[index].starts_with(homepage));
-        }
-        assert_eq!(
-            BrowserPreferences {
-                search_engine: SearchEngine::Google,
-                ..BrowserPreferences::default()
-            }
-            .home_url(),
-            "https://www.google.com"
-        );
-    }
-}
+#[path = "config/tests.rs"]
+mod tests;

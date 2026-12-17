@@ -1,0 +1,265 @@
+use super::*;
+
+#[test]
+fn rail_widths_match_spec() {
+    assert_eq!(RAIL_WIDTH_EXPANDED, 208.0);
+    assert_eq!(RAIL_WIDTH_COLLAPSED, 44.0);
+    assert_eq!(rail_width(true), RAIL_WIDTH_EXPANDED);
+    assert_eq!(rail_width(false), RAIL_WIDTH_COLLAPSED);
+    assert!(RAIL_WIDTH_COLLAPSED < RAIL_WIDTH_EXPANDED);
+}
+
+#[test]
+fn hibernation_timeouts_and_thresholds_are_ordered() {
+    assert_eq!(TAB_IDLE_TIMEOUT_NORMAL, Duration::from_secs(600));
+    assert_eq!(TAB_IDLE_TIMEOUT_PRESSURE, Duration::from_secs(30));
+    assert!(TAB_IDLE_TIMEOUT_PRESSURE < TAB_IDLE_TIMEOUT_NORMAL);
+    assert_eq!(RAM_HIGH_PRESSURE_THRESHOLD, 0.80);
+    assert_eq!(RAM_CRITICAL_PRESSURE_THRESHOLD, 0.90);
+    assert!(RAM_HIGH_PRESSURE_THRESHOLD < RAM_CRITICAL_PRESSURE_THRESHOLD);
+    assert_eq!(RAM_CHECK_INTERVAL, Duration::from_secs(5));
+    assert_eq!(TAB_WATCHDOG_TICK_INTERVAL, Duration::from_secs(1));
+}
+
+#[test]
+fn parallel_download_limits_are_sane() {
+    assert_eq!(PARALLEL_DOWNLOAD_SEGMENTS, 8);
+    assert_eq!(PARALLEL_DOWNLOAD_MIN_BYTES, 1024 * 1024);
+}
+
+#[test]
+fn default_search_prefix_matches_home_origin() {
+    assert!(DEFAULT_SEARCH_URL_PREFIX.starts_with(DEFAULT_HOME_URL));
+    assert!(DEFAULT_SEARCH_URL_PREFIX.ends_with("?q="));
+}
+
+#[test]
+fn command_palette_geometry_is_sane() {
+    assert_eq!(COMMAND_PALETTE_WIDTH, 560.0);
+    assert_eq!(COMMAND_PALETTE_TOP_OFFSET, 72.0);
+    assert!(COMMAND_PALETTE_WIDTH < RAIL_WIDTH_EXPANDED * 4.0);
+}
+
+#[test]
+fn default_preferences_match_shipped_behavior() {
+    let prefs = BrowserPreferences::default();
+    assert_eq!(prefs.theme, ThemePreference::System);
+    assert!(prefs.rail_expanded);
+    assert!(prefs.adblock_enabled);
+    assert_eq!(prefs.idle_timeout(), TAB_IDLE_TIMEOUT_NORMAL);
+    assert_eq!(prefs.search_engine, SearchEngine::DuckDuckGo);
+    assert_eq!(prefs.search_url_prefix(), DEFAULT_SEARCH_URL_PREFIX);
+    assert_eq!(
+        prefs.workspace_startup,
+        WorkspaceStartupBehavior::LastActive
+    );
+    assert!(prefs.download_directory.is_empty());
+    assert!(!prefs.ask_where_to_save);
+    assert!(prefs.download_directory().is_absolute());
+}
+
+#[test]
+fn preferences_json_round_trip_and_normalize_values() {
+    let downloads = std::env::temp_dir().join("kasumi-downloads");
+    let downloads_text = downloads.to_string_lossy().into_owned();
+    let prefs = BrowserPreferences {
+        theme: ThemePreference::Light,
+        rail_expanded: false,
+        adblock_enabled: false,
+        idle_timeout_minutes: 500,
+        search_engine: SearchEngine::Bing,
+        workspace_startup: WorkspaceStartupBehavior::DefaultWorkspace,
+        download_directory: downloads_text.clone(),
+        ask_where_to_save: true,
+    };
+    let json = prefs.to_json().unwrap_or_default();
+    assert!(json.contains("\"workspace_startup\":\"default_workspace\""));
+    let loaded = BrowserPreferences::from_json(&json).unwrap_or_default();
+    assert_eq!(loaded.theme, ThemePreference::Light);
+    assert!(!loaded.rail_expanded);
+    assert!(!loaded.adblock_enabled);
+    assert_eq!(loaded.idle_timeout_minutes, MAX_IDLE_TIMEOUT_MINUTES);
+    assert_eq!(loaded.search_engine, SearchEngine::Bing);
+    assert_eq!(loaded.idle_timeout(), Duration::from_secs(3600));
+    assert_eq!(
+        loaded.workspace_startup,
+        WorkspaceStartupBehavior::DefaultWorkspace
+    );
+    assert_eq!(loaded.download_directory, downloads_text);
+    assert!(loaded.ask_where_to_save);
+    assert_eq!(loaded.download_directory(), downloads);
+
+    assert_eq!(normalize_idle_timeout_minutes(0), MIN_IDLE_TIMEOUT_MINUTES);
+    assert_eq!(normalize_idle_timeout_minutes(12), 12);
+    assert_eq!(
+        normalize_idle_timeout_minutes(u32::MAX),
+        MAX_IDLE_TIMEOUT_MINUTES
+    );
+    assert!(BrowserPreferences::from_json("not json").is_err());
+}
+
+#[test]
+fn relative_download_paths_are_rejected_by_normalization() {
+    for invalid in ["relative/downloads", "~/Downloads", "  ", "bad\0path"] {
+        let prefs = BrowserPreferences {
+            download_directory: invalid.to_string(),
+            ..BrowserPreferences::default()
+        }
+        .normalized();
+        assert!(
+            prefs.download_directory.is_empty(),
+            "relative/invalid download directory survived: {invalid:?}"
+        );
+    }
+    let valid = std::env::temp_dir().join("kasumi-valid-downloads");
+    let prefs = BrowserPreferences {
+        download_directory: format!("  {}  ", valid.to_string_lossy()),
+        ..BrowserPreferences::default()
+    }
+    .normalized();
+    assert_eq!(prefs.download_directory, valid.to_string_lossy());
+}
+
+#[test]
+fn preferred_download_directory_requires_absolute_home_and_xdg() {
+    let root = std::env::temp_dir().join("kasumi-home-fixture");
+    let root_text = root.to_string_lossy().into_owned();
+    assert_eq!(
+        resolve_preferred_download_directory(Some(&root_text), Some(&root_text)),
+        Some(root.clone())
+    );
+    assert_eq!(
+        resolve_preferred_download_directory(None, Some(&root_text)),
+        Some(root.join("Downloads"))
+    );
+    assert_eq!(
+        resolve_preferred_download_directory(Some("relative/xdg"), Some("relative/home")),
+        None
+    );
+    assert_eq!(resolve_preferred_download_directory(Some(""), None), None);
+}
+
+#[test]
+fn private_temp_directories_are_unique_and_private() {
+    let base = create_private_temp_dir_in(&std::env::temp_dir(), "kasumi-config-test")
+        .expect("create fixture base");
+    let first = create_private_temp_dir_in(&base, "child").expect("first private dir");
+    let second = create_private_temp_dir_in(&base, "child").expect("second private dir");
+    assert_ne!(first, second);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&first)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    // Pre-created paths must be refused rather than reused.
+    let existing = base.join("pre-existing");
+    std::fs::create_dir(&existing).expect("seed pre-existing directory");
+    assert!(create_private_dir_exclusive(&existing).is_err());
+    #[cfg(unix)]
+    {
+        let target = base.join("symlink-target");
+        std::fs::create_dir(&target).expect("seed symlink target");
+        let link = base.join("symlink-path");
+        std::os::unix::fs::symlink(&target, &link).expect("seed symlink");
+        assert!(create_private_dir_exclusive(&link).is_err());
+        assert!(std::fs::symlink_metadata(&link)
+            .expect("symlink still present")
+            .file_type()
+            .is_symlink());
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn search_engines_have_distinct_query_prefixes_and_homepages() {
+    let prefixes: Vec<_> = SearchEngine::ALL
+        .iter()
+        .map(|engine| engine.search_url_prefix())
+        .collect();
+    let homepages: Vec<_> = SearchEngine::ALL
+        .iter()
+        .map(|engine| engine.home_url())
+        .collect();
+    assert_eq!(prefixes.len(), 3);
+    assert!(prefixes.iter().all(|prefix| prefix.ends_with("?q=")));
+    for (index, prefix) in prefixes.iter().enumerate() {
+        assert!(!prefixes[index + 1..].contains(prefix));
+    }
+    assert_eq!(homepages.len(), 3);
+    for (index, homepage) in homepages.iter().enumerate() {
+        assert!(!homepages[index + 1..].contains(homepage));
+        assert!(prefixes[index].starts_with(homepage));
+    }
+    assert_eq!(
+        BrowserPreferences {
+            search_engine: SearchEngine::Google,
+            ..BrowserPreferences::default()
+        }
+        .home_url(),
+        "https://www.google.com"
+    );
+}
+
+#[test]
+fn default_download_directory_fallback_is_pure_and_fails_closed() {
+    let temp_fixture = std::env::temp_dir().join("kasumi-download-fallback-fixture");
+    let resolved = resolve_default_download_directory(
+        Some("relative/xdg"),
+        Some("relative/home"),
+        &temp_fixture,
+        0x1234,
+    );
+    assert!(resolved.is_absolute());
+    assert!(resolved.starts_with(&temp_fixture));
+    assert!(
+        !resolved.exists(),
+        "resolving the fallback path must not create directories"
+    );
+    assert_eq!(
+        resolve_default_download_directory(None, None, Path::new(""), 1),
+        PathBuf::new()
+    );
+    assert_eq!(
+        resolve_default_download_directory(None, None, Path::new("relative/tmp"), 1),
+        PathBuf::new()
+    );
+    let preferred =
+        resolve_preferred_download_directory(None, Some(&temp_fixture.to_string_lossy()))
+            .expect("absolute home");
+    assert_eq!(
+        resolve_default_download_directory(
+            None,
+            Some(&temp_fixture.to_string_lossy()),
+            Path::new(""),
+            1
+        ),
+        preferred
+    );
+
+    let cell = OnceLock::new();
+    let calls = AtomicU64::new(0);
+    let first = cached_fallback_download_directory(&cell, || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        temp_fixture.join("cached")
+    });
+    let second = cached_fallback_download_directory(&cell, || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        temp_fixture.join("other")
+    });
+    assert_eq!(first, second);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let failure_cell = OnceLock::new();
+    let failed = cached_fallback_download_directory(&failure_cell, PathBuf::new);
+    assert!(failed.as_os_str().is_empty());
+    assert!(cached_fallback_download_directory(&failure_cell, || {
+        temp_fixture.join("should-not-run")
+    })
+    .as_os_str()
+    .is_empty());
+}

@@ -18,8 +18,19 @@ use crate::ui::chrome::DisplayMediaSource;
 /// well after load end.
 pub const RENDERER_SHIM: &str = r#"
 (() => {
-  if (window.__kasumiBrowserShim) return;
-  window.__kasumiBrowserShim = 1;
+  const SHIM_FLAG = '__kasumiBrowserShimInstalled__';
+  // Never consult a page-writable window flag to decide whether to install:
+  // a page could pre-seed a property (even a non-configurable getter that
+  // throws) before load end and preempt the security shim. Installation below
+  // is idempotent and always runs; the flag is informational only.
+  try {
+    Object.defineProperty(window, SHIM_FLAG, {
+      value: true,
+      configurable: false,
+      enumerable: false,
+      writable: false
+    });
+  } catch (_) {}
 
   const pendingDisplays = new Map();
   const mediaDevices = navigator.mediaDevices;
@@ -32,7 +43,7 @@ pub const RENDERER_SHIM: &str = r#"
   // getUserMedia calls, so serialize them: the camera starts first and the
   // microphone joins immediately after.
   let getUserMediaChain = Promise.resolve();
-  const serializedGetUserMedia = typeof originalGetUserMedia === 'function'
+  const callOriginalGetUserMedia = typeof originalGetUserMedia === 'function'
     ? (constraints) => {
         const run = getUserMediaChain.then(() =>
           originalGetUserMedia.call(mediaDevices, constraints)
@@ -41,12 +52,36 @@ pub const RENDERER_SHIM: &str = r#"
         return run;
       }
     : null;
+  // Page scripts must not use the legacy desktop-capture constraints directly:
+  // the native source picker is the only path allowed to supply an id.
+  const hasLegacyDesktopConstraints = (constraints) => {
+    if (!constraints || typeof constraints !== 'object') return false;
+    for (const key of ['video', 'audio']) {
+      const part = constraints[key];
+      if (!part || typeof part !== 'object') continue;
+      if (part.chromeMediaSource || part.chromeMediaSourceId) return true;
+      const mandatory = part.mandatory;
+      if (mandatory && typeof mandatory === 'object' &&
+          (mandatory.chromeMediaSource || mandatory.chromeMediaSourceId)) return true;
+    }
+    return false;
+  };
+  const serializedGetUserMedia = callOriginalGetUserMedia
+    ? (constraints) => {
+        if (hasLegacyDesktopConstraints(constraints)) {
+          return Promise.reject(new DOMException(
+            'Desktop capture requires the native source picker',
+            'NotAllowedError'
+          ));
+        }
+        return callOriginalGetUserMedia(constraints);
+      }
+    : null;
   if (serializedGetUserMedia) {
     if (mediaDevices) mediaDevices.getUserMedia = serializedGetUserMedia;
     if (proto) proto.getUserMedia = serializedGetUserMedia;
   }
   if (typeof originalGetDisplayMedia === 'function') {
-    const callOriginalGetUserMedia = serializedGetUserMedia;
     window.__kasumiResolveDisplayMedia = (token, deviceId) => {
       const key = String(token);
       const entry = pendingDisplays.get(key);
@@ -417,31 +452,5 @@ unsafe fn cf_bool(value: Option<CFTypeRef>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{screen_device_id, window_device_id, RENDERER_SHIM};
-
-    #[test]
-    fn desktop_media_ids_match_chromium_serialization() {
-        assert_eq!(screen_device_id(37), "screen:37:0");
-        assert_eq!(window_device_id(91234), "window:91234:0");
-    }
-
-    #[test]
-    fn renderer_shim_uses_legacy_desktop_capture_constraints() {
-        assert!(RENDERER_SHIM.contains("chromeMediaSource: 'desktop'"));
-        assert!(RENDERER_SHIM.contains("chromeMediaSourceId: String(deviceId)"));
-        assert!(!RENDERER_SHIM.contains("deviceId: { ideal"));
-        assert!(RENDERER_SHIM.contains("__KASUMI_DISPLAY_MEDIA_REQUEST__"));
-    }
-
-    #[test]
-    fn renderer_shim_retries_display_capture_without_system_audio() {
-        assert!(RENDERER_SHIM.contains("capture(true).catch(() => capture(false))"));
-    }
-
-    #[test]
-    fn renderer_shim_serializes_audio_and_video_requests() {
-        assert!(RENDERER_SHIM.contains("getUserMediaChain"));
-        assert!(RENDERER_SHIM.contains("mediaDevices.getUserMedia = serializedGetUserMedia"));
-    }
-}
+#[path = "display_capture/tests.rs"]
+mod tests;
