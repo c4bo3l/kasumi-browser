@@ -490,12 +490,15 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     }
 
     for directory in missing.into_iter().rev() {
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
+            let mut builder = std::fs::DirBuilder::new();
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
-        }
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         match builder.create(&directory) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && directory.is_dir() => {}
@@ -523,12 +526,15 @@ fn random_temp_nonce() -> u64 {
 /// Atomically create one new directory with private permissions. Fails if the
 /// path already exists (including a dangling or live symlink).
 fn create_private_dir_exclusive(path: &Path) -> io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
+        let mut builder = std::fs::DirBuilder::new();
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
-    }
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
     builder.create(path)?;
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {

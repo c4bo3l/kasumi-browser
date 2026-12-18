@@ -675,6 +675,150 @@ fn startup_failure_marks_handler_for_teardown_and_nonzero_exit() {
     assert_eq!(handler.exit_status(), 1);
 }
 
+#[test]
+fn windows_sandbox_info_validation_fails_closed_on_null_for_windows() {
+    let mut marker = 0u8;
+    let non_null = &mut marker as *mut u8;
+
+    assert!(super::validate_windows_sandbox_info_for(true, std::ptr::null_mut()).is_err());
+    assert!(super::validate_windows_sandbox_info_for(true, non_null).is_ok());
+    assert!(super::validate_windows_sandbox_info_for(false, std::ptr::null_mut()).is_ok());
+    assert!(super::validate_windows_sandbox_info_for(false, non_null).is_ok());
+
+    if cfg!(target_os = "windows") {
+        assert!(super::validate_windows_sandbox_info(std::ptr::null_mut()).is_err());
+    } else {
+        assert!(super::validate_windows_sandbox_info(std::ptr::null_mut()).is_ok());
+    }
+    assert!(super::validate_windows_sandbox_info(non_null).is_ok());
+}
+
+#[test]
+fn fatal_startup_log_appends_under_runtime_data_dir() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let fixture = std::env::temp_dir().join(format!(
+        "kasumi-fatal-startup-log-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&fixture).expect("seed fatal log fixture");
+
+    super::append_fatal_startup_log(&fixture, "missing sandbox_info")
+        .expect("write fatal startup log");
+    super::append_fatal_startup_log(&fixture, "CEF initialization failed")
+        .expect("append fatal startup log");
+
+    let log_path = fixture.join(super::FATAL_STARTUP_LOG_FILE);
+    let contents = std::fs::read_to_string(&log_path).expect("read fatal startup log");
+    assert_eq!(
+        contents.lines().collect::<Vec<_>>(),
+        vec!["missing sandbox_info", "CEF initialization failed"]
+    );
+
+    // Persistence is best effort: a missing runtime data directory is an error
+    // and must not be created or recurse into logging.
+    let missing = fixture.join("missing");
+    assert!(super::append_fatal_startup_log(&missing, "x").is_err());
+    assert!(!missing.exists());
+
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[test]
+fn cef_entry_points_receive_windows_sandbox_info_after_validation() {
+    let lib = include_str!("lib.rs");
+    let validate_pos = lib
+        .find("validate_windows_sandbox_info(windows_sandbox_info)")
+        .expect("run validates Windows sandbox info");
+    let execute_pos = lib
+        .find("cef::execute_process(")
+        .expect("execute_process call");
+    let init_pos = lib.find("cef::initialize(").expect("initialize call");
+    assert!(
+        validate_pos < execute_pos,
+        "sandbox_info must be validated before execute_process"
+    );
+    assert!(
+        execute_pos < init_pos,
+        "execute_process must run before initialize"
+    );
+
+    for (name, pos) in [("execute_process", execute_pos), ("initialize", init_pos)] {
+        let tail = &lib[pos..];
+        let call_end = tail
+            .find(");")
+            .map(|offset| offset + 2)
+            .unwrap_or(tail.len());
+        let call = &tail[..call_end];
+        assert!(
+            call.contains("windows_sandbox_info"),
+            "{name} must receive the bootstrap windows_sandbox_info"
+        );
+        assert!(
+            !call.contains("null_mut"),
+            "{name} must not receive a null sandbox pointer"
+        );
+    }
+
+    // The subprocess fork trap stays intact: execute_process runs before winit.
+    let winit_pos = lib
+        .find("EventLoop::<KasumiEvent>::with_user_event()")
+        .expect("winit event loop creation");
+    assert!(execute_pos < winit_pos);
+}
+
+#[test]
+fn windows_entry_exports_run_win_main_and_forwards_sandbox_info() {
+    let entry = include_str!("windows_entry.rs");
+    assert!(entry.contains("#[no_mangle]"));
+    assert!(entry.contains("pub extern \"system\" fn RunWinMain("));
+    assert!(entry.contains("sandbox_info: *mut c_void"));
+    assert!(entry.contains("crate::run(sandbox_info.cast::<u8>())"));
+
+    let lib = include_str!("lib.rs");
+    assert!(lib.contains("#[global_allocator]"));
+    assert!(lib.contains("static GLOBAL: mimalloc::MiMalloc"));
+    assert!(lib.contains("#[cfg(target_os = \"windows\")]"));
+    assert!(lib.contains("pub mod windows_entry;"));
+
+    let main = include_str!("main.rs");
+    assert!(main.contains("kasumi_browser_client::run(std::ptr::null_mut())"));
+
+    let cargo = include_str!("../Cargo.toml");
+    assert!(cargo.contains("[lib]"));
+    assert!(cargo.contains("name = \"kasumi_browser_client\""));
+    assert!(cargo.contains("crate-type = [\"cdylib\", \"rlib\"]"));
+}
+
+#[test]
+fn windows_overlay_activation_and_embedded_icon_cover_windows_focus() {
+    assert!(super::overlay_front_allowed_for(true, false, false, true));
+    assert!(!super::overlay_front_allowed_for(false, true, true, true));
+    assert!(!super::overlay_front_allowed_for(false, false, false, true));
+    assert!(super::overlay_front_allowed_for(false, false, true, false));
+    assert!(super::overlay_front_allowed_for(false, true, false, false));
+    assert!(!super::overlay_front_allowed_for(
+        false, false, false, false
+    ));
+
+    let lib = include_str!("lib.rs");
+    assert!(lib.contains("GetForegroundWindow"));
+    assert!(lib.contains("GetWindowThreadProcessId"));
+    assert!(lib.contains("process_id != 0 && process_id == std::process::id()"));
+    assert!(lib.contains("cfg!(any(target_os = \"macos\", target_os = \"windows\"))"));
+    assert!(lib.contains("apply_windows_window_icons(&window);"));
+    assert!(lib.contains("Icon::from_resource(APP_ICON_RESOURCE_ID"));
+    assert!(lib.contains("with_skip_taskbar(true)"));
+
+    let chrome = include_str!("ui/chrome.rs");
+    assert!(chrome.contains("windows_layered::WindowsLayeredTarget"));
+    assert!(chrome.contains("UpdateLayeredWindow"));
+    assert!(chrome.contains("WS_EX_LAYERED"));
+    assert!(chrome.contains("TransparentTarget"));
+}
+
 #[cfg(target_os = "macos")]
 fn cef_resolver_fixture(name: &str) -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

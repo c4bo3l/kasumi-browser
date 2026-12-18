@@ -9,7 +9,7 @@ ${StrStr}
 ${UnStrStr}
 
 !ifndef APPVERSION
-  !define APPVERSION "0.19.0"
+  !define APPVERSION "0.20.0"
 !endif
 !ifndef STAGING_DIR
   !define STAGING_DIR "target/windows-staging"
@@ -122,8 +122,8 @@ Section "Kasumi Browser" SecApp
 
   ClearErrors
   CreateDirectory "$SMPROGRAMS\Kasumi Browser"
-  CreateShortcut "$SMPROGRAMS\Kasumi Browser\Kasumi Browser.lnk" "$INSTDIR\${APPEXE}" "" "$INSTDIR\${APPEXE}" 0
-  CreateShortcut "$DESKTOP\Kasumi Browser.lnk" "$INSTDIR\${APPEXE}"
+  CreateShortcut "$SMPROGRAMS\Kasumi Browser\Kasumi Browser.lnk" "$INSTDIR\${APPEXE}" "" "$INSTDIR\assets\icons\windows\kasumi-browser.ico" 0
+  CreateShortcut "$DESKTOP\Kasumi Browser.lnk" "$INSTDIR\${APPEXE}" "" "$INSTDIR\assets\icons\windows\kasumi-browser.ico" 0
   IfErrors 0 install_shortcuts_ok
     MessageBox MB_OK|MB_ICONSTOP "Could not create Kasumi Browser shortcuts. Installation aborted." /SD IDOK
     Goto install_abort
@@ -138,7 +138,7 @@ Section "Kasumi Browser" SecApp
   WriteRegStr HKLM "${UNINSTALLKEY}" "DisplayVersion" "${APPVERSION}"
   WriteRegStr HKLM "${UNINSTALLKEY}" "Publisher" "Kasumi"
   WriteRegStr HKLM "${UNINSTALLKEY}" "InstallLocation" '"$INSTDIR"'
-  WriteRegStr HKLM "${UNINSTALLKEY}" "DisplayIcon" '"$INSTDIR\${APPEXE}",0'
+  WriteRegStr HKLM "${UNINSTALLKEY}" "DisplayIcon" '"$INSTDIR\assets\icons\windows\kasumi-browser.ico",0'
   WriteRegStr HKLM "${UNINSTALLKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKLM "${UNINSTALLKEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKLM "${UNINSTALLKEY}" "NoModify" 1

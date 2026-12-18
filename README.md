@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.19.0**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.20.0**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -72,11 +72,11 @@ Current version: **0.19.0**. Version bumps land in release PRs and become offici
 ### Packaging and developer workflow
 
 - **Native app icons** for macOS, Windows, and Linux, with the bundled macOS app resolving the icon in Finder and the Dock.
-- **Sandboxed CEF engine:** CEF's sandbox is enabled on every target (`Settings.no_sandbox = 0`) with no sandbox-disabling switches. On macOS, helper processes initialize `libcef_sandbox.dylib` before loading the CEF framework, and the bundle is signed inside-out with per-role entitlements and strict verification. Windows bootstrap/client DLL staging and the Linux `chrome-sandbox` layout remain follow-ups.
+- **Sandboxed CEF engine:** CEF's sandbox is enabled on every target (`Settings.no_sandbox = 0`) with no sandbox-disabling switches. On macOS, helper processes initialize `libcef_sandbox.dylib` before loading the CEF framework, and the bundle is signed inside-out with per-role entitlements and strict verification. On Windows, the client builds as `kasumi-browser.dll` exporting `RunWinMain`; CEF's `bootstrap.exe` is staged as `kasumi-browser.exe`, forwards the bootstrap `sandbox_info` into both `cef::execute_process` and `cef::initialize`, and leaves `browser_subprocess_path` unset. Missing sandbox artifacts or null sandbox information log an error and exit nonzero before the UI loop with no unsandboxed fallback. The Linux `chrome-sandbox` layout remains a follow-up.
 - **macOS bundle support** with camera, microphone, screen-recording, and system-audio usage descriptions, ad-hoc inside-out signing with per-helper entitlements for local TCC prompts, and Developer ID/notarisation guidance for releases.
 - **Windows cross-build** from macOS via `make build-windows`, plus Authenticode signing instructions.
 - **Local launchers:** `./scripts/dev.sh` / `make dev` and `scripts\dev.bat`, with clean-cache, release, watch, and custom log-level options.
-- **Cross-platform PR CI** checks formatting, binaries, and unit tests on macOS 15 Intel, Windows, and Linux.
+- **Cross-platform PR CI** checks formatting, binaries, libraries, and unit tests on macOS 15 Intel, Windows, and Linux.
 
 ## Shortcuts
 
@@ -140,7 +140,7 @@ cargo build --release
 make clean                    # removes build output, target/cache, and target/cef_cache
 ```
 
-On Windows use `scripts\dev.bat` (`dev.bat --clean` also removes both `target\cache` and `target\cef_cache`).
+On Windows use `scripts\dev.bat` (`dev.bat --clean` also removes both `target\cache` and `target\cef_cache`). `dev.bat` builds the shared library and stages CEF's `bootstrap.exe` as `target\<profile>\kasumi-browser.exe` beside `kasumi-browser.dll`, then launches the bootstrap so development runs sandboxed instead of launching the direct binary with null sandbox information.
 
 On macOS with the sandbox enabled, unbundled development launches (`scripts/dev.sh`, `make dev`, `cargo run`) automatically stage the CEF framework into `target/<profile>/devcef/` (an APFS clone reused until the source framework changes) so sandboxed helpers can load it from the executable directory; bundled builds use the framework inside the `.app`.
 
@@ -152,6 +152,7 @@ On macOS with the sandbox enabled, unbundled development launches (`scripts/dev.
   - macOS: `~/Library/Application Support/KasumiBrowser`
   - Linux: `$XDG_DATA_HOME/KasumiBrowser` or `~/.local/share/KasumiBrowser`
 - The CEF cache lives in `<data dir>/cache`. If the platform environment variables are missing, the app falls back to `KasumiBrowser` inside the system temporary directory.
+- Fatal startup errors are written to stderr/tracing and, best effort, appended to `<data dir>/startup-fatal.log` so installed builds without a console still record fail-closed startup errors.
 
 ### Windows cross-build from macOS
 
@@ -161,7 +162,7 @@ Requires `cargo-xwin` and LLVM tools (`clang-cl`, `lld-link`, `llvm-lib`) on `PA
 make build-windows
 ```
 
-This writes `target/x86_64-pc-windows-msvc/release/kasumi-browser.exe` with the MSVC static C runtime (`+crt-static`), so the installer does not need a separately installed VCRUNTIME. CEF's sandbox is enabled on every target (`Settings.no_sandbox = 0` and no sandbox-disabling switches), so Windows staging still needs the CEF bootstrap executable (`bootstrap.exe` staged as `kasumi-browser.exe`) and a client DLL (`kasumi-browser.dll` exporting `RunWinMain` and forwarding the bootstrap `sandbox_info`, with `browser_subprocess_path` unset). Until that work lands, packaged Windows startup is expected to fail closed at CEF initialization rather than retrying unsandboxed.
+This writes the thin `kasumi-browser.exe` binary and the shared client `kasumi_browser_client.dll` into `target/x86_64-pc-windows-msvc/release`, copies the DLL to `kasumi-browser.dll` (Cargo library names cannot contain hyphens), and builds both with the MSVC static C runtime (`+crt-static`), so the installer does not need a separately installed VCRUNTIME. CEF's sandbox is enabled on every target (`Settings.no_sandbox = 0`, no sandbox-disabling switches, and `browser_subprocess_path` unset on Windows). The packaged layout uses CEF's `bootstrap.exe` staged as `kasumi-browser.exe`: the bootstrap loads the sibling `kasumi-browser.dll`, calls its exported `RunWinMain`, and forwards the bootstrap-created `sandbox_info` into both `cef::execute_process` and `cef::initialize`. CEF's bootstrap has an embedded manifest, so no external `.exe.manifest` is required. Startup fails closed: a null `sandbox_info`, missing DLL/bootstrap artifact, or CEF initialization failure logs an error and exits nonzero before the UI loop with no unsandboxed retry or fallback. Staging is done by `bash scripts/stage-windows.sh <release_dir> <staging_dir>`, which requires the release directory's `bootstrap.exe` (copied there by `cef-dll-sys` alongside the matching CEF runtime) and `kasumi-browser.dll`, copies that bootstrap as `kasumi-browser.exe` with the DLL and CEF runtime/assets, and fails if the release bootstrap or staged DLL is missing. Staging also uses Python 3 and `scripts/embed-windows-icon.py` to replace the bootstrap's embedded CEF icon group (ID 32512) with classic DIB icon images from Kasumi's `.ico` (16–48 px, keeping the rebuilt resource section in place); runtime sets the window and taskbar icons from that resource, and the installer shortcuts use the bundled `.ico`. Windows transparent overlays (command palette, Settings, tooltips, notifications) render to an offscreen wgpu texture and present through a per-pixel-alpha layered Win32 window (`UpdateLayeredWindow`) because wgpu's DX12 window surface only supports opaque composition; the page remains visible behind the scrim instead of turning black.
 
 ### Windows installer (NSIS)
 
@@ -174,7 +175,7 @@ make windows-staging           # cross-build and populate target/windows-staging
 make windows-installer         # compile from the existing staging directory
 ```
 
-`windows-staging` copies the release executable, CEF runtime DLLs/data, locales, icon, and optional `assets/filters` (when present) into `target/windows-staging/`. `windows-installer` passes the version from `Cargo.toml` (`-DAPPVERSION=...`) to `installer/kasumi-browser.nsi` and writes `target/kasumi-browser-<version>-setup.exe`.
+`windows-staging` invokes `scripts/stage-windows.sh` to stage the release directory's CEF-matching `bootstrap.exe` as `kasumi-browser.exe` (with Kasumi's icon embedded), `kasumi-browser.dll`, CEF runtime DLLs/data, locales, icon, and optional `assets/filters` (when present) into `target/windows-staging/`; staging fails closed when the release bootstrap, client DLL, Python 3, or a required CEF artifact is missing. `windows-installer` requires both staged `kasumi-browser.exe` and `kasumi-browser.dll`, passes the version from `Cargo.toml` (`-DAPPVERSION=...`) to `installer/kasumi-browser.nsi`, and writes `target/kasumi-browser-<version>-setup.exe`. The NSIS script recursively copies the staging payload unchanged, so the installer includes the bootstrap executable and client DLL as-is, and its shortcuts and Add/Remove Programs entry use the bundled Kasumi `.ico`.
 
 The NSIS installer is Unicode, uses the 64-bit registry view, creates all-users Start Menu and Desktop shortcuts, registers a 64-bit Add/Remove Programs entry with quoted `InstallLocation`, `UninstallString`, and `QuietUninstallString` values, and includes an uninstaller. Both install and uninstall refuse to proceed while `kasumi-browser.exe` is running. The uninstaller verifies that program files were removed before deleting shortcuts or registry entries, and asks whether to also remove the current user's data directory (`%LOCALAPPDATA%\KasumiBrowser`). If uninstalling as another administrator, the user-data prompt refers to that administrator profile; end users should run the uninstaller from their own account.
 
@@ -251,16 +252,19 @@ xcrun stapler staple "$APP"
 spctl --assess --type execute --verbose=4 "$APP"
 ```
 
-**Remaining sandbox platform work:** Windows needs the CEF 158 bootstrap executable staged as `kasumi-browser.exe` beside a `kasumi-browser.dll` client exporting `RunWinMain` and passing the bootstrap `sandbox_info` into both CEF entry points. Linux needs `chrome-sandbox` beside the binary with owner `root` and mode `4755` (or host support for unprivileged user namespaces). Neither platform adds a sandbox-disabling fallback; missing sandbox artifacts fail closed with a logged error.
+**Remaining sandbox platform work:** Windows sandbox support is implemented with CEF 158's bootstrap executable staged as `kasumi-browser.exe` beside `kasumi-browser.dll`, with startup fail-closed checks; its manual HITL page/WebGL/video and helper-inspection smoke remains to be recorded. Linux needs `chrome-sandbox` beside the binary with owner `root` and mode `4755` (or host support for unprivileged user namespaces). Neither platform adds a sandbox-disabling fallback; missing sandbox artifacts fail closed with a logged error.
 
-**Windows:** sign the staged application executable first, then build the installer so it packages the signed binary, then sign the installer itself with the same Authenticode certificate:
+**Windows:** sign both staged payload binaries with the same Authenticode certificate before building the installer, then sign the installer itself with that same certificate:
 
 ```powershell
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
 make windows-staging
 signtool sign /f $PFX /p $env:PFX_PASSWORD /fd SHA256 `
   /tr http://timestamp.digicert.com /td SHA256 target\windows-staging\kasumi-browser.exe
+signtool sign /f $PFX /p $env:PFX_PASSWORD /fd SHA256 `
+  /tr http://timestamp.digicert.com /td SHA256 target\windows-staging\kasumi-browser.dll
 signtool verify /pa /v target\windows-staging\kasumi-browser.exe
+signtool verify /pa /v target\windows-staging\kasumi-browser.dll
 make windows-installer
 signtool sign /f $PFX /p $env:PFX_PASSWORD /fd SHA256 `
   /tr http://timestamp.digicert.com /td SHA256 "target\kasumi-browser-$version-setup.exe"
@@ -276,19 +280,24 @@ signtool verify /pa /v "target\kasumi-browser-$version-setup.exe"
 ```bash
 cargo fmt --all -- --check
 cargo check --bins
+cargo check --lib
 cargo test --bins
+cargo test --lib
 cargo build --release
 make bundle
 codesign --verify --deep --strict target/bundle/kasumi-browser.app
+# Windows cross-build and staging (from macOS/Linux/Windows):
+make build-windows
+make windows-staging
 ```
 
 For the macOS sandbox HITL smoke, open the signed bundle and verify a page, a WebGL demo, and a video render; inspect helpers with `ps -axo pid,command | grep -E 'Helper|type='` to confirm they run sandboxed without `--no-sandbox`, `--disable-gpu-sandbox`, or `--in-process-gpu`. Removing or corrupting `libcef_sandbox.dylib` in a copied bundle must log an error and exit nonzero before the UI loop.
 
-CI runs the same checks on macOS 15 Intel, Windows, and Linux, plus a Windows installer job that builds with the static CRT, stages the release, compiles the NSIS installer with `makensis`, asserts the setup executable exists, and verifies the executable has no `VCRUNTIME` dependency. A version-consistency step fails CI if `Cargo.toml`, `AGENTS.md`, `README.md`, `RELEASE_NOTES.md`, or the NSIS default version drift.
+For the Windows sandbox HITL smoke, install the packaged build and verify a page, a WebGL demo, and a video render; inspect helper command lines (for example with Task Manager or `wmic process`/PowerShell `Get-CimInstance Win32_Process`) to confirm they contain none of `--no-sandbox`, `--disable-gpu-sandbox`, or `--in-process-gpu`, and confirm `kasumi-browser.exe` is the CEF bootstrap loading `kasumi-browser.dll`. Removing or renaming `kasumi-browser.dll` and launching must log an error and exit nonzero before the UI loop with no unsandboxed retry. Local cross-build export verification: `llvm-readobj --coff-exports target/x86_64-pc-windows-msvc/release/kasumi-browser.dll | grep RunWinMain`.
+
+CI runs the same checks (including `cargo check --lib` and `cargo test --lib`) on macOS 15 Intel, Windows, and Linux, plus a Windows installer job that builds with the static CRT, copies `kasumi_browser_client.dll` to `kasumi-browser.dll`, runs `scripts/stage-windows.sh`, checks the staged bootstrap `kasumi-browser.exe` and `kasumi-browser.dll`, inspects the DLL for the `RunWinMain` export when a COFF export tool is available, verifies the DLL has no `VCRUNTIME` dependency, compiles the NSIS installer with `makensis`, and asserts the setup executable exists. A version-consistency step fails CI if `Cargo.toml`, `AGENTS.md`, `README.md`, `RELEASE_NOTES.md`, or the NSIS default version drift.
 
 ## Known issues
-
-On Windows, the floating command palette (`Cmd/Ctrl+K` or `Cmd/Ctrl+L`) currently does not open; the native transparent-overlay activation path still needs work.
 
 Windows and Linux native child-view, tooltip, download, bookmark, history-manager, media-permission, website-notification, find-in-page, printing, and browser-import flows still need hands-on verification. Linux printing also needs a desktop check with real CUPS destinations; it is implemented with a CEF `PrintHandler`, Kasumi's native print panel, and `lp`/`lpstat` spooling. Browser import needs confirmation against real Chrome, Edge, Firefox, and Safari profiles; Safari history is intentionally unsupported.
 
@@ -298,10 +307,10 @@ Prioritized by dependency and user risk. P0 unblocks the security guarantees, P1
 
 ### P0 — Trust foundation
 
-1. **Finish the CEF sandbox rollout.** macOS is implemented: `Settings.no_sandbox = 0`, no sandbox-disabling switches, helper `libcef_sandbox.dylib` init before framework load, per-role entitlements, inside-out signing, and strict verification. Remaining work is staging the Windows bootstrap/client DLL and the Linux `chrome-sandbox` or user-namespace layout, followed by HITL page/WebGL/video and process-inspection smoke checks per release.
+1. **Finish the CEF sandbox rollout.** macOS is implemented: `Settings.no_sandbox = 0`, no sandbox-disabling switches, helper `libcef_sandbox.dylib` init before framework load, per-role entitlements, inside-out signing, and strict verification. Windows is implemented: `Settings.no_sandbox = 0`, the client builds as `kasumi-browser.dll` exporting `RunWinMain`, CEF's `bootstrap.exe` is staged as `kasumi-browser.exe`, the bootstrap `sandbox_info` reaches both CEF entry points, and `browser_subprocess_path` stays unset. Remaining work is the Linux `chrome-sandbox` or user-namespace layout, followed by HITL page/WebGL/video and process-inspection smoke checks per release (Windows HITL pending).
 2. **Per-workspace profile isolation and a banking workspace.** Give each persistent workspace its own CEF request context (cookies, cache, storage), keep private spaces memory-only, and add a dedicated banking workspace that clears session data on exit and disables autofill, password, and payment saving.
 3. **Connection safety and PQC verification.** Keep Chromium's default hybrid post-quantum TLS key exchange (X25519MLKEM768) enabled, verify negotiation on a supporting endpoint, surface HTTPS/TLS status, and enforce HTTPS-First plus certificate-error cancellation in the banking workspace. Chromium already handles mixed-content blocking and Certificate Transparency; no custom TLS stack is used for page loads.
-4. **Cross-platform verification.** Hands-on verify Windows and Linux chrome, overlays, downloads, permissions, find, printing, and browser import, and fix the Windows command palette issue.
+4. **Cross-platform verification.** Hands-on verify Windows and Linux chrome, overlays, downloads, permissions, find, printing, and browser import.
 
 ### P1 — Protection and requested integrations
 

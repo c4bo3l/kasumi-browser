@@ -4,6 +4,40 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.20.0 — Unreleased
+
+### Security
+
+- Enabled the CEF sandbox on Windows through CEF 158's bootstrap/client DLL layout. The shared browser code now builds as `kasumi-browser.dll` (from the `kasumi_browser_client` crate library) and exports `RunWinMain` in `src/windows_entry.rs`; CEF's `bootstrap.exe` is staged as `kasumi-browser.exe` beside it. The client forwards the bootstrap-provided `sandbox_info` into both `cef::execute_process()` and `cef::initialize()`, keeps `Settings.no_sandbox = 0`, omits `browser_subprocess_path` via `apply_windows_settings`, and preserves the Windows multi-threaded CEF message loop. A null `sandbox_info` (for example from directly launching the thin binary) or CEF initialization failure logs an error and exits nonzero before the UI loop with no unsandboxed retry or fallback; fatal startup errors are also persisted best-effort to `<data dir>/startup-fatal.log` in addition to stderr/tracing so installed `windows_subsystem` launches still record the failure.
+- Added the shared `scripts/stage-windows.sh` staging gate: it requires the release directory's CEF-matching `bootstrap.exe` (copied by `cef-dll-sys` with the runtime files) and the release `kasumi-browser.dll`, copies that bootstrap as `kasumi-browser.exe` with the client DLL, CEF runtime DLLs/data, locales, icon, and optional filters, and fails closed when the release bootstrap, staged client DLL, or required artifacts are missing. `make build-windows`/CI copy `kasumi_browser_client.dll` to `kasumi-browser.dll` before staging, `make windows-installer` requires both staged exe and DLL, and the Windows CI installer job checks the staged bootstrap/DLL, inspects `RunWinMain` when a COFF export tool is available, and verifies the DLL has no `VCRUNTIME` dependency. CEF's bootstrap has an embedded manifest, so no external `.exe.manifest` is staged.
+
+### Fixed
+
+- Windows overlays (command palette, Settings, find bar, menus, and permission prompts) now become active when the Kasumi process owns the foreground window even while the native CEF child view holds keyboard focus, fixing `Ctrl/Cmd+K`, `Ctrl/Cmd+L`, and `Ctrl/Cmd+,` (plus rail/card entries) not opening on Windows.
+- Windows transparent overlays now render into an offscreen wgpu texture and present via a per-pixel-alpha layered window (`UpdateLayeredWindow`) instead of the opaque DX12 swapchain surface, so the page stays visible behind the scrim instead of turning black; tooltip and website-notification overlays share the same target.
+- The staged `kasumi-browser.exe` bootstrap now has its embedded CEF icon group (ID 32512) replaced with classic 32bpp DIB icon images (16–48 px) from Kasumi's `.ico` via `scripts/embed-windows-icon.py` (Python 3, cross-platform, fail-closed), the main window sets both its window and taskbar icons from that embedded resource, and installer shortcuts plus Add/Remove Programs point at the bundled Kasumi `.ico`; the Windows command palette overlay is skipped from the taskbar.
+
+### Changed
+
+- Moved the crate body to `src/lib.rs` with the `mimalloc` global allocator in the library root, added the `[lib]` target (`cdylib`/`rlib`), and kept a thin `src/main.rs` calling `kasumi_browser_client::run(null)`; `scripts/dev.bat` now builds the library and stages the bootstrap/DLL layout in `target\<profile>` so Windows development never launches the null-sandbox binary.
+- Added `apply_windows_settings` and unit tests covering null/non-null Windows `sandbox_info` validation, sandbox-info forwarding in both CEF entry points, `RunWinMain` export source invariants, Windows settings (`no_sandbox = 0`, cleared `browser_subprocess_path`, multi-threaded message loop), Windows staging/Makefile/CI/installer/dev-script packaging invariants, and the absence of an external manifest requirement.
+- Updated `Makefile` and PR CI to run `cargo check --lib` and `cargo test --lib` alongside the binary checks/tests.
+- Bumped the package, bundle, canonical spec, docs, and installer default version from `0.19.0` to `0.20.0`, and documented Windows bootstrap/DLL staging, fail-closed behavior, signing both staged binaries with the same Authenticode certificate, and remaining Linux sandbox work.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo check --bins` and `cargo check --lib`
+- `cargo test --bins` and `cargo test --lib`
+- `make build-windows` and `make windows-staging` (with `llvm-readobj --coff-exports` checking `RunWinMain`)
+- Manual HITL Windows smoke (page, WebGL, video, helper process inspection, and missing-DLL fail-closed launch) remains to be recorded.
+
+### Deferred
+
+- Linux `chrome-sandbox`/user-namespace layout remains a separate follow-up story and fails closed until staged.
+
+---
+
 ## v0.19.0 — Unreleased
 
 ### Security

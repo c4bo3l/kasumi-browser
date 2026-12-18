@@ -7,6 +7,7 @@ fn bundle_version() -> Result<semver::Version, semver::Error> {
 
 /// Copy optional user-downloaded adblock filter lists next to the executable
 /// so release builds can find `assets/filters` relative to the bundle.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn copy_optional_filter_assets(
     manifest_dir: &std::path::Path,
     executable_dir: &std::path::Path,
@@ -376,6 +377,7 @@ fn codesign_verify_args(target: &std::path::Path) -> Vec<std::ffi::OsString> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn run_codesign(args: &[std::ffi::OsString], action: &str) -> Result<(), String> {
     let output = std::process::Command::new("codesign")
         .args(args)

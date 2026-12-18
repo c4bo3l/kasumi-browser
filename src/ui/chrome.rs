@@ -1844,6 +1844,631 @@ fn acquire_surface_frame(
 }
 
 // ---------------------------------------------------------------------------
+// Transparent overlay target
+// ---------------------------------------------------------------------------
+
+/// Renders a transparent overlay either to a swapchain surface (macOS/Linux)
+/// or, on Windows, to an offscreen texture read back into a per-pixel-alpha
+/// layered window. wgpu's DX12 window surface exposes only `Opaque`
+/// composition, which turns transparent overlays black; a layered window keeps
+/// the page visible behind the card and lets the OS blend the scrim.
+struct TransparentTarget {
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    max_texture_dim: u32,
+    backend: TransparentTargetBackend,
+}
+
+enum TransparentTargetBackend {
+    #[cfg(not(windows))]
+    Surface {
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+    },
+    #[cfg(windows)]
+    Layered(windows_layered::WindowsLayeredTarget),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayPaintOutcome {
+    Presented,
+    Retry,
+    Skipped,
+}
+
+impl TransparentTarget {
+    fn new(
+        window: &Arc<winit::window::Window>,
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        label: &str,
+    ) -> Option<Self> {
+        #[cfg(windows)]
+        let _ = instance;
+        let max_texture_dim = adapter.limits().max_texture_dimension_2d;
+        #[cfg(not(windows))]
+        {
+            let surface = match instance.create_surface(Arc::clone(window)) {
+                Ok(surface) => surface,
+                Err(error) => {
+                    tracing::error!("Failed to create {label} surface: {error}");
+                    return None;
+                }
+            };
+            let size = window.inner_size();
+            let caps = surface.get_capabilities(adapter);
+            let Some(format) = preferred_surface_format(&caps.formats) else {
+                tracing::error!("{label} adapter reported no surface formats");
+                return None;
+            };
+            let alpha_mode = caps
+                .alpha_modes
+                .iter()
+                .copied()
+                .find(|mode| {
+                    matches!(
+                        mode,
+                        wgpu::CompositeAlphaMode::PreMultiplied
+                            | wgpu::CompositeAlphaMode::PostMultiplied
+                    )
+                })
+                .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width: size.width.max(1).min(max_texture_dim),
+                height: size.height.max(1).min(max_texture_dim),
+                present_mode: wgpu::PresentMode::AutoVsync,
+                alpha_mode,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+                view_formats: vec![],
+                desired_maximum_frame_latency: 2,
+            };
+            surface.configure(device, &config);
+            return Some(Self {
+                format,
+                width: config.width,
+                height: config.height,
+                max_texture_dim,
+                backend: TransparentTargetBackend::Surface { surface, config },
+            });
+        }
+        #[cfg(windows)]
+        {
+            let size = window.inner_size();
+            let width = size.width.max(1).min(max_texture_dim);
+            let height = size.height.max(1).min(max_texture_dim);
+            let target =
+                windows_layered::WindowsLayeredTarget::new(window, device, width, height, label)?;
+            Some(Self {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                width,
+                height,
+                max_texture_dim,
+                backend: TransparentTargetBackend::Layered(target),
+            })
+        }
+    }
+
+    fn resize(&mut self, device: &wgpu::Device, new_size: winit::dpi::PhysicalSize<u32>) {
+        if new_size.width == 0 || new_size.height == 0 {
+            return;
+        }
+        let width = new_size.width.min(self.max_texture_dim);
+        let height = new_size.height.min(self.max_texture_dim);
+        if width == self.width && height == self.height {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        match &mut self.backend {
+            #[cfg(not(windows))]
+            TransparentTargetBackend::Surface { surface, config } => {
+                config.width = width;
+                config.height = height;
+                surface.configure(device, config);
+            }
+            #[cfg(windows)]
+            TransparentTargetBackend::Layered(target) => target.resize(device, width, height),
+        }
+    }
+
+    fn paint(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &mut egui_wgpu::Renderer,
+        egui_ctx: &egui::Context,
+        shapes: Vec<egui::epaint::ClippedShape>,
+        pixels_per_point: f32,
+        label: &str,
+    ) -> OverlayPaintOutcome {
+        let width = self.width;
+        let height = self.height;
+        #[cfg(windows)]
+        {
+            let target = match &mut self.backend {
+                TransparentTargetBackend::Layered(target) => target,
+            };
+            if target.has_pending() {
+                return if target.poll_pending(device, width, height) {
+                    OverlayPaintOutcome::Presented
+                } else {
+                    OverlayPaintOutcome::Retry
+                };
+            }
+        }
+        let screen_descriptor = ScreenDescriptor {
+            size_in_pixels: [width, height],
+            pixels_per_point,
+        };
+        let tris = egui_ctx.tessellate(shapes, pixels_per_point);
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        renderer.update_buffers(device, queue, &mut encoder, &tris, &screen_descriptor);
+        match &mut self.backend {
+            #[cfg(not(windows))]
+            TransparentTargetBackend::Surface { surface, config } => {
+                let Some(output_frame) = acquire_surface_frame(surface, device, config, label)
+                else {
+                    return OverlayPaintOutcome::Skipped;
+                };
+                let view = output_frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                {
+                    let mut rpass = encoder
+                        .begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some(label),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                                        r: 0.0,
+                                        g: 0.0,
+                                        b: 0.0,
+                                        a: 0.0,
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                            multiview_mask: None,
+                        })
+                        .forget_lifetime();
+                    renderer.render(&mut rpass, &tris, &screen_descriptor);
+                }
+                queue.submit(std::iter::once(encoder.finish()));
+                queue.present(output_frame);
+                OverlayPaintOutcome::Presented
+            }
+            #[cfg(windows)]
+            TransparentTargetBackend::Layered(target) => {
+                {
+                    let mut rpass = encoder
+                        .begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some(label),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &target.view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                                        r: 0.0,
+                                        g: 0.0,
+                                        b: 0.0,
+                                        a: 0.0,
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                            multiview_mask: None,
+                        })
+                        .forget_lifetime();
+                    renderer.render(&mut rpass, &tris, &screen_descriptor);
+                }
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &target.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &target.readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(target.padded_bytes_per_row),
+                            rows_per_image: Some(height),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit(std::iter::once(encoder.finish()));
+                target.begin_readback(device);
+                if target.poll_pending(device, width, height) {
+                    OverlayPaintOutcome::Presented
+                } else {
+                    OverlayPaintOutcome::Retry
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows_layered {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::{GetLastError, HWND, POINT, RECT, SIZE};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RGBQUAD,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, GetWindowRect, SetWindowLongW, SetWindowPos, UpdateLayeredWindow,
+        GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        ULW_ALPHA, WS_EX_LAYERED,
+    };
+
+    struct GdiBitmap {
+        memory_dc: HDC,
+        bitmap: HBITMAP,
+        old_bitmap: HGDIOBJ,
+        bits: *mut u8,
+    }
+
+    impl GdiBitmap {
+        fn new(width: u32, height: u32) -> Option<Self> {
+            let screen_dc = unsafe { GetDC(std::ptr::null_mut()) };
+            if screen_dc.is_null() {
+                tracing::warn!("Layered overlay: GetDC failed");
+                return None;
+            }
+            let memory_dc = unsafe { CreateCompatibleDC(screen_dc) };
+            unsafe { ReleaseDC(std::ptr::null_mut(), screen_dc) };
+            if memory_dc.is_null() {
+                tracing::warn!("Layered overlay: CreateCompatibleDC failed");
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: width.saturating_mul(height).saturating_mul(4),
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [RGBQUAD::default()],
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bitmap = unsafe {
+                CreateDIBSection(
+                    memory_dc,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if bitmap.is_null() || bits.is_null() {
+                if !bitmap.is_null() {
+                    unsafe { DeleteObject(bitmap) };
+                }
+                unsafe { DeleteDC(memory_dc) };
+                tracing::warn!("Layered overlay: CreateDIBSection failed");
+                return None;
+            }
+            let old_bitmap = unsafe { SelectObject(memory_dc, bitmap) };
+            if old_bitmap.is_null() {
+                unsafe {
+                    DeleteObject(bitmap);
+                    DeleteDC(memory_dc);
+                }
+                tracing::warn!("Layered overlay: SelectObject failed");
+                return None;
+            }
+            Some(Self {
+                memory_dc,
+                bitmap,
+                old_bitmap,
+                bits: bits.cast(),
+            })
+        }
+    }
+
+    impl Drop for GdiBitmap {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.old_bitmap.is_null() {
+                    SelectObject(self.memory_dc, self.old_bitmap);
+                }
+                if !self.bitmap.is_null() {
+                    DeleteObject(self.bitmap);
+                }
+                if !self.memory_dc.is_null() {
+                    DeleteDC(self.memory_dc);
+                }
+            }
+        }
+    }
+
+    type MapReceiver = std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>;
+
+    pub struct WindowsLayeredTarget {
+        hwnd: HWND,
+        pub(super) padded_bytes_per_row: u32,
+        pub(super) texture: wgpu::Texture,
+        pub(super) view: wgpu::TextureView,
+        pub(super) readback: wgpu::Buffer,
+        pending: Option<MapReceiver>,
+        gdi: Option<GdiBitmap>,
+    }
+
+    fn window_hwnd(window: &winit::window::Window) -> Option<HWND> {
+        let handle = window.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as HWND),
+            _ => None,
+        }
+    }
+
+    fn create_gpu_resources(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        label: &str,
+    ) -> Option<(wgpu::Texture, wgpu::TextureView, wgpu::Buffer, u32)> {
+        let padded_bytes_per_row = width.saturating_mul(4).div_ceil(256).saturating_mul(256);
+        let buffer_size = u64::from(padded_bytes_per_row).checked_mul(u64::from(height))?;
+        if buffer_size == 0 {
+            return None;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Some((texture, view, readback, padded_bytes_per_row))
+    }
+
+    fn ensure_layered_style(hwnd: HWND) {
+        let current = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if current & WS_EX_LAYERED == 0 {
+            unsafe {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, (current | WS_EX_LAYERED) as i32);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    impl WindowsLayeredTarget {
+        pub fn new(
+            window: &winit::window::Window,
+            device: &wgpu::Device,
+            width: u32,
+            height: u32,
+            label: &str,
+        ) -> Option<Self> {
+            let hwnd = window_hwnd(window)?;
+            let (texture, view, readback, padded_bytes_per_row) =
+                create_gpu_resources(device, width, height, label)?;
+            let gdi = GdiBitmap::new(width, height)?;
+            ensure_layered_style(hwnd);
+            Some(Self {
+                hwnd,
+                padded_bytes_per_row,
+                texture,
+                view,
+                readback,
+                pending: None,
+                gdi: Some(gdi),
+            })
+        }
+
+        pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+            let Some((texture, view, readback, padded_bytes_per_row)) =
+                create_gpu_resources(device, width, height, "layered overlay")
+            else {
+                tracing::warn!("Layered overlay resize failed");
+                return;
+            };
+            self.pending = None;
+            self.texture = texture;
+            self.view = view;
+            self.readback = readback;
+            self.padded_bytes_per_row = padded_bytes_per_row;
+            self.gdi = GdiBitmap::new(width, height);
+        }
+
+        pub fn has_pending(&self) -> bool {
+            self.pending.is_some()
+        }
+
+        pub fn begin_readback(&mut self, device: &wgpu::Device) {
+            let slice = self.readback.slice(..);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            self.pending = Some(receiver);
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
+
+        pub fn poll_pending(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
+            let Some(receiver) = self.pending.as_ref() else {
+                return false;
+            };
+            enum PendingState {
+                Ready,
+                Failed(wgpu::BufferAsyncError),
+                NotReady,
+                Disconnected,
+            }
+            let state = match receiver.try_recv() {
+                Ok(Ok(())) => PendingState::Ready,
+                Ok(Err(error)) => PendingState::Failed(error),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    match receiver.try_recv() {
+                        Ok(Ok(())) => PendingState::Ready,
+                        Ok(Err(error)) => PendingState::Failed(error),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => PendingState::NotReady,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            PendingState::Disconnected
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => PendingState::Disconnected,
+            };
+            match state {
+                PendingState::Ready => {
+                    self.pending = None;
+                    self.present_mapped(width, height)
+                }
+                PendingState::Failed(error) => {
+                    self.pending = None;
+                    tracing::warn!("Layered overlay readback map failed: {error}");
+                    false
+                }
+                PendingState::NotReady => false,
+                PendingState::Disconnected => {
+                    self.pending = None;
+                    tracing::warn!("Layered overlay readback channel disconnected");
+                    false
+                }
+            }
+        }
+
+        fn present_mapped(&mut self, width: u32, height: u32) -> bool {
+            ensure_layered_style(self.hwnd);
+            let Some(gdi) = self.gdi.as_mut() else {
+                return false;
+            };
+            let slice = self.readback.slice(..);
+            let mapped = match slice.get_mapped_range() {
+                Ok(mapped) => mapped,
+                Err(error) => {
+                    tracing::warn!("Layered overlay mapped range failed: {error}");
+                    return false;
+                }
+            };
+            let row_bytes = width as usize * 4;
+            let stride = self.padded_bytes_per_row as usize;
+            let total = row_bytes.saturating_mul(height as usize);
+            if stride.saturating_mul(height as usize) > mapped.len()
+                || gdi.bits.is_null()
+                || total == 0
+            {
+                drop(mapped);
+                self.readback.unmap();
+                return false;
+            }
+            let dst = unsafe { std::slice::from_raw_parts_mut(gdi.bits, total) };
+            for y in 0..height as usize {
+                let src_row = &mapped[y * stride..y * stride + row_bytes];
+                let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = src[3];
+                }
+            }
+            drop(mapped);
+            self.readback.unmap();
+
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
+                tracing::warn!("Layered overlay GetWindowRect failed");
+                return false;
+            }
+            let dst_point = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            let src_point = POINT { x: 0, y: 0 };
+            let size = SIZE {
+                cx: width as i32,
+                cy: height as i32,
+            };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let ok = unsafe {
+                UpdateLayeredWindow(
+                    self.hwnd,
+                    std::ptr::null_mut(),
+                    &dst_point,
+                    &size,
+                    gdi.memory_dc,
+                    &src_point,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                )
+            };
+            if ok == 0 {
+                let error = unsafe { GetLastError() };
+                tracing::warn!("UpdateLayeredWindow failed (Windows error {error})");
+                false
+            } else {
+                true
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ChromeRenderer
 // ---------------------------------------------------------------------------
 
@@ -6739,14 +7364,12 @@ impl ChromeRenderer {
 /// an in-window egui overlay would be covered by the page. A separate native
 /// window lets the page stay visible behind a real overlay on every platform.
 pub struct ChromeOverlayRenderer {
-    surface: wgpu::Surface<'static>,
+    target: TransparentTarget,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    surface_config: wgpu::SurfaceConfiguration,
     renderer: egui_wgpu::Renderer,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
-    max_texture_dim: u32,
     /// Find-bar result rows need the same cached site icons as the rail.
     favicon_textures: HashMap<String, egui::TextureHandle>,
 }
@@ -6759,47 +7382,10 @@ impl ChromeOverlayRenderer {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
     ) -> Option<Self> {
-        let surface = match instance.create_surface(Arc::clone(&window)) {
-            Ok(surface) => surface,
-            Err(e) => {
-                tracing::error!("Failed to create palette overlay surface: {e}");
-                return None;
-            }
-        };
-
-        let size = window.inner_size();
-        let caps = surface.get_capabilities(adapter);
-        let Some(format) = preferred_surface_format(&caps.formats) else {
-            tracing::error!("Palette overlay adapter reported no surface formats");
-            return None;
-        };
-        let alpha_mode = caps
-            .alpha_modes
-            .iter()
-            .copied()
-            .find(|m| {
-                matches!(
-                    m,
-                    wgpu::CompositeAlphaMode::PreMultiplied
-                        | wgpu::CompositeAlphaMode::PostMultiplied
-                )
-            })
-            .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
-
-        let max_tex = adapter.limits().max_texture_dimension_2d;
-        let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1).min(max_tex),
-            height: size.height.max(1).min(max_tex),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &surface_config);
-
+        let target =
+            TransparentTarget::new(&window, instance, adapter, &device, "palette overlay")?;
+        let format = target.format;
+        let max_tex = target.max_texture_dim;
         let renderer =
             egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
         let egui_ctx = egui::Context::default();
@@ -6815,14 +7401,12 @@ impl ChromeOverlayRenderer {
         );
 
         Some(Self {
-            surface,
+            target,
             device,
             queue,
-            surface_config,
             renderer,
             egui_ctx,
             egui_state,
-            max_texture_dim: max_tex,
             favicon_textures: HashMap::new(),
         })
     }
@@ -6836,12 +7420,7 @@ impl ChromeOverlayRenderer {
     }
 
     pub fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
-        if new_size.width == 0 || new_size.height == 0 {
-            return;
-        }
-        self.surface_config.width = new_size.width.min(self.max_texture_dim);
-        self.surface_config.height = new_size.height.min(self.max_texture_dim);
-        self.surface.configure(&self.device, &self.surface_config);
+        self.target.resize(&self.device, new_size);
     }
 
     /// Keep the find-bar result list's favicons in sync with tab metadata.
@@ -7011,68 +7590,21 @@ impl ChromeOverlayRenderer {
         for id in full_output.textures_delta.free.drain() {
             self.renderer.free_texture(&id);
         }
-        let Some(output_frame) = acquire_surface_frame(
-            &self.surface,
-            &self.device,
-            &self.surface_config,
-            "palette overlay",
-        ) else {
-            return actions;
-        };
-        let view = output_frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let screen_descriptor = ScreenDescriptor {
-            size_in_pixels: [self.surface_config.width, self.surface_config.height],
-            pixels_per_point: window.scale_factor() as f32,
-        };
-        let tris = self
-            .egui_ctx
-            .tessellate(full_output.shapes, screen_descriptor.pixels_per_point);
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("palette_overlay"),
-            });
-        self.renderer.update_buffers(
+        let outcome = self.target.paint(
             &self.device,
             &self.queue,
-            &mut encoder,
-            &tris,
-            &screen_descriptor,
+            &mut self.renderer,
+            &self.egui_ctx,
+            full_output.shapes,
+            window.scale_factor() as f32,
+            "palette overlay",
         );
-
-        {
-            let mut rpass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("palette_overlay_rpass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.0,
-                                g: 0.0,
-                                b: 0.0,
-                                a: 0.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime();
-            self.renderer.render(&mut rpass, &tris, &screen_descriptor);
+        #[cfg(windows)]
+        if outcome == OverlayPaintOutcome::Retry {
+            window.request_redraw();
         }
-
-        self.queue.submit(std::iter::once(encoder.finish()));
-        self.queue.present(output_frame);
-
+        #[cfg(not(windows))]
+        let _ = outcome;
         actions
     }
 }
@@ -7084,14 +7616,12 @@ impl ChromeOverlayRenderer {
 /// Transparent, click-through window used to paint rail tooltips over the
 /// native CEF page view.
 pub struct TooltipRenderer {
-    surface: wgpu::Surface<'static>,
+    target: TransparentTarget,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    surface_config: wgpu::SurfaceConfiguration,
     renderer: egui_wgpu::Renderer,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
-    max_texture_dim: u32,
 }
 
 impl TooltipRenderer {
@@ -7102,47 +7632,10 @@ impl TooltipRenderer {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
     ) -> Option<Self> {
-        let surface = match instance.create_surface(Arc::clone(&window)) {
-            Ok(surface) => surface,
-            Err(e) => {
-                tracing::error!("Failed to create tooltip overlay surface: {e}");
-                return None;
-            }
-        };
-
-        let size = window.inner_size();
-        let caps = surface.get_capabilities(adapter);
-        let Some(format) = preferred_surface_format(&caps.formats) else {
-            tracing::error!("Tooltip overlay adapter reported no surface formats");
-            return None;
-        };
-        let alpha_mode = caps
-            .alpha_modes
-            .iter()
-            .copied()
-            .find(|m| {
-                matches!(
-                    m,
-                    wgpu::CompositeAlphaMode::PreMultiplied
-                        | wgpu::CompositeAlphaMode::PostMultiplied
-                )
-            })
-            .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
-
-        let max_tex = adapter.limits().max_texture_dimension_2d;
-        let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1).min(max_tex),
-            height: size.height.max(1).min(max_tex),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &surface_config);
-
+        let target =
+            TransparentTarget::new(&window, instance, adapter, &device, "tooltip overlay")?;
+        let format = target.format;
+        let max_tex = target.max_texture_dim;
         let renderer =
             egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
         let egui_ctx = egui::Context::default();
@@ -7156,14 +7649,12 @@ impl TooltipRenderer {
         );
 
         Some(Self {
-            surface,
+            target,
             device,
             queue,
-            surface_config,
             renderer,
             egui_ctx,
             egui_state,
-            max_texture_dim: max_tex,
         })
     }
 
@@ -7176,16 +7667,7 @@ impl TooltipRenderer {
     }
 
     pub fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
-        if new_size.width == 0
-            || new_size.height == 0
-            || (new_size.width == self.surface_config.width
-                && new_size.height == self.surface_config.height)
-        {
-            return;
-        }
-        self.surface_config.width = new_size.width.min(self.max_texture_dim);
-        self.surface_config.height = new_size.height.min(self.max_texture_dim);
-        self.surface.configure(&self.device, &self.surface_config);
+        self.target.resize(&self.device, new_size);
     }
 
     /// Paint the tooltip card into the transparent overlay window.
@@ -7249,67 +7731,21 @@ impl TooltipRenderer {
         for id in full_output.textures_delta.free.drain() {
             self.renderer.free_texture(&id);
         }
-        let Some(output_frame) = acquire_surface_frame(
-            &self.surface,
-            &self.device,
-            &self.surface_config,
-            "tooltip overlay",
-        ) else {
-            return;
-        };
-        let view = output_frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let screen_descriptor = ScreenDescriptor {
-            size_in_pixels: [self.surface_config.width, self.surface_config.height],
-            pixels_per_point: window.scale_factor() as f32,
-        };
-        let tris = self
-            .egui_ctx
-            .tessellate(full_output.shapes, screen_descriptor.pixels_per_point);
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("tooltip_overlay"),
-            });
-        self.renderer.update_buffers(
+        let outcome = self.target.paint(
             &self.device,
             &self.queue,
-            &mut encoder,
-            &tris,
-            &screen_descriptor,
+            &mut self.renderer,
+            &self.egui_ctx,
+            full_output.shapes,
+            window.scale_factor() as f32,
+            "tooltip overlay",
         );
-
-        {
-            let mut rpass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("tooltip_overlay_rpass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.0,
-                                g: 0.0,
-                                b: 0.0,
-                                a: 0.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime();
-            self.renderer.render(&mut rpass, &tris, &screen_descriptor);
+        #[cfg(windows)]
+        if outcome == OverlayPaintOutcome::Retry {
+            window.request_redraw();
         }
-
-        self.queue.submit(std::iter::once(encoder.finish()));
-        self.queue.present(output_frame);
+        #[cfg(not(windows))]
+        let _ = outcome;
     }
 }
 
@@ -7327,14 +7763,12 @@ pub const WEB_NOTIFICATION_HEIGHT: f32 = 122.0;
 /// Unlike the download toast, this surface is intentionally hit-testable so a
 /// click can activate the source tab and fire the page's `click` handler.
 pub struct WebNotificationRenderer {
-    surface: wgpu::Surface<'static>,
+    target: TransparentTarget,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    surface_config: wgpu::SurfaceConfiguration,
     renderer: egui_wgpu::Renderer,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
-    max_texture_dim: u32,
 }
 
 impl WebNotificationRenderer {
@@ -7345,47 +7779,10 @@ impl WebNotificationRenderer {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
     ) -> Option<Self> {
-        let surface = match instance.create_surface(Arc::clone(&window)) {
-            Ok(surface) => surface,
-            Err(e) => {
-                tracing::error!("Failed to create web notification surface: {e}");
-                return None;
-            }
-        };
-
-        let size = window.inner_size();
-        let caps = surface.get_capabilities(adapter);
-        let Some(format) = preferred_surface_format(&caps.formats) else {
-            tracing::error!("Web notification adapter reported no surface formats");
-            return None;
-        };
-        let alpha_mode = caps
-            .alpha_modes
-            .iter()
-            .copied()
-            .find(|m| {
-                matches!(
-                    m,
-                    wgpu::CompositeAlphaMode::PreMultiplied
-                        | wgpu::CompositeAlphaMode::PostMultiplied
-                )
-            })
-            .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
-
-        let max_tex = adapter.limits().max_texture_dimension_2d;
-        let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1).min(max_tex),
-            height: size.height.max(1).min(max_tex),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &surface_config);
-
+        let target =
+            TransparentTarget::new(&window, instance, adapter, &device, "web notification")?;
+        let format = target.format;
+        let max_tex = target.max_texture_dim;
         let renderer =
             egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
         let egui_ctx = egui::Context::default();
@@ -7402,14 +7799,12 @@ impl WebNotificationRenderer {
         );
 
         Some(Self {
-            surface,
+            target,
             device,
             queue,
-            surface_config,
             renderer,
             egui_ctx,
             egui_state,
-            max_texture_dim: max_tex,
         })
     }
 
@@ -7422,16 +7817,7 @@ impl WebNotificationRenderer {
     }
 
     pub fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
-        if new_size.width == 0
-            || new_size.height == 0
-            || (new_size.width == self.surface_config.width
-                && new_size.height == self.surface_config.height)
-        {
-            return;
-        }
-        self.surface_config.width = new_size.width.min(self.max_texture_dim);
-        self.surface_config.height = new_size.height.min(self.max_texture_dim);
-        self.surface.configure(&self.device, &self.surface_config);
+        self.target.resize(&self.device, new_size);
     }
 
     /// Paint the notification card and return a click/close action when the
@@ -7546,67 +7932,21 @@ impl WebNotificationRenderer {
         for id in full_output.textures_delta.free.drain() {
             self.renderer.free_texture(&id);
         }
-        let Some(output_frame) = acquire_surface_frame(
-            &self.surface,
-            &self.device,
-            &self.surface_config,
-            "web notification",
-        ) else {
-            return actions;
-        };
-        let view = output_frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let screen_descriptor = ScreenDescriptor {
-            size_in_pixels: [self.surface_config.width, self.surface_config.height],
-            pixels_per_point: window.scale_factor() as f32,
-        };
-        let tris = self
-            .egui_ctx
-            .tessellate(full_output.shapes, screen_descriptor.pixels_per_point);
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("web_notification"),
-            });
-        self.renderer.update_buffers(
+        let outcome = self.target.paint(
             &self.device,
             &self.queue,
-            &mut encoder,
-            &tris,
-            &screen_descriptor,
+            &mut self.renderer,
+            &self.egui_ctx,
+            full_output.shapes,
+            window.scale_factor() as f32,
+            "web notification",
         );
-
-        {
-            let mut rpass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("web_notification_rpass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.0,
-                                g: 0.0,
-                                b: 0.0,
-                                a: 0.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime();
-            self.renderer.render(&mut rpass, &tris, &screen_descriptor);
+        #[cfg(windows)]
+        if outcome == OverlayPaintOutcome::Retry {
+            window.request_redraw();
         }
-
-        self.queue.submit(std::iter::once(encoder.finish()));
-        self.queue.present(output_frame);
+        #[cfg(not(windows))]
+        let _ = outcome;
         actions
     }
 }

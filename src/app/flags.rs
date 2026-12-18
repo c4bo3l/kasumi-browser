@@ -44,6 +44,7 @@ pub fn is_main_browser_process(process_type: Option<&str>) -> bool {
 /// subprocess: a `--type=<value>` switch with a non-empty value. The macOS
 /// entry point uses this before loading CEF so helpers can initialize
 /// `libcef_sandbox.dylib` first while the main process stays framework-first.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn is_helper_process_args<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
@@ -60,6 +61,21 @@ where
 /// tests can assert the sandbox field without initializing CEF.
 pub fn apply_sandbox_settings(settings: &mut Settings) {
     settings.no_sandbox = 0;
+}
+
+/// Apply Windows-specific CEF settings.
+///
+/// Windows keeps CEF's multi-threaded message loop because pumping from winit
+/// re-enters Win32 dispatch and stalls browser creation. The sandboxed
+/// bootstrap launches helpers through `kasumi-browser.exe` (the CEF bootstrap
+/// loading `kasumi-browser.dll`), so `browser_subprocess_path` must stay unset.
+/// Kept as a helper so unit tests can assert these settings without
+/// initializing CEF.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn apply_windows_settings(settings: &mut Settings) {
+    settings.external_message_pump = 0;
+    settings.multi_threaded_message_loop = 1;
+    settings.browser_subprocess_path = CefString::default();
 }
 
 /// Injects memory-saving, process-consolidation, and telemetry-removal switches

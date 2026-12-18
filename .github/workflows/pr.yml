@@ -66,8 +66,14 @@ jobs:
       - name: Check binaries
         run: cargo check --bins
 
-      - name: Run unit tests
+      - name: Check library
+        run: cargo check --lib
+
+      - name: Run binary unit tests
         run: cargo test --bins
+
+      - name: Run library unit tests
+        run: cargo test --lib
 
   windows-installer:
     name: Windows installer
@@ -108,21 +114,30 @@ jobs:
           cargo build --release --target x86_64-pc-windows-msvc
           release_dir="target/x86_64-pc-windows-msvc/release"
           staging_dir="target/windows-staging"
-          rm -rf "$staging_dir"
-          mkdir -p "$staging_dir/assets/icons/windows"
-          cp "$release_dir/kasumi-browser.exe" "$staging_dir/"
-          cp "$release_dir/libcef.dll" "$staging_dir/"
-          cp "$release_dir/chrome_elf.dll" "$staging_dir/"
-          cp "$release_dir/"*.pak "$staging_dir/"
-          cp "$release_dir/icudtl.dat" "$staging_dir/"
-          cp "$release_dir/v8_context_snapshot.bin" "$staging_dir/"
-          cp "$release_dir/d3dcompiler_47.dll" "$staging_dir/"
-          cp "$release_dir/vulkan-1.dll" "$staging_dir/"
-          cp "$release_dir/vk_swiftshader.dll" "$staging_dir/"
-          cp "$release_dir/vk_swiftshader_icd.json" "$staging_dir/"
-          cp "$release_dir/dxcompiler.dll" "$staging_dir/"
-          cp -r "$release_dir/locales" "$staging_dir/"
-          cp "assets/icons/windows/kasumi-browser.ico" "$staging_dir/assets/icons/windows/"
+          cp "$release_dir/kasumi_browser_client.dll" "$release_dir/kasumi-browser.dll"
+          bash scripts/stage-windows.sh "$release_dir" "$staging_dir"
+
+          test -s "$staging_dir/kasumi-browser.exe"
+          test -s "$staging_dir/kasumi-browser.dll"
+          test -s "$staging_dir/libcef.dll"
+          test -s "$staging_dir/chrome_elf.dll"
+
+          export_check="$(mktemp)"
+          if command -v llvm-readobj >/dev/null 2>&1 \
+            && llvm-readobj --coff-exports "$staging_dir/kasumi-browser.dll" >"$export_check" 2>/dev/null; then
+            grep -q "RunWinMain" "$export_check" || { echo "kasumi-browser.dll does not export RunWinMain" >&2; exit 1; }
+          elif command -v objdump >/dev/null 2>&1 \
+            && objdump -p "$staging_dir/kasumi-browser.dll" >"$export_check" 2>/dev/null; then
+            grep -q "RunWinMain" "$export_check" || { echo "kasumi-browser.dll does not export RunWinMain" >&2; exit 1; }
+          else
+            echo "No COFF export inspection tool found; skipping RunWinMain export check"
+          fi
+          rm -f "$export_check"
+
+          if grep -a -q "VCRUNTIME" "$staging_dir/kasumi-browser.dll"; then
+            echo "kasumi-browser.dll still depends on VCRUNTIME" >&2
+            exit 1
+          fi
 
           makensis_bin="$(command -v makensis || true)"
           if [ -z "$makensis_bin" ]; then
@@ -134,7 +149,3 @@ jobs:
 
           setup="target/kasumi-browser-$version-setup.exe"
           test -s "$setup"
-          if grep -a -q "VCRUNTIME" "$release_dir/kasumi-browser.exe"; then
-            echo "kasumi-browser.exe still depends on VCRUNTIME" >&2
-            exit 1
-          fi

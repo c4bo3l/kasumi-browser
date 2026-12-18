@@ -116,6 +116,100 @@ fn documented_and_installer_versions_match_cargo_toml() {
     );
 }
 
+#[test]
+fn windows_staging_script_stages_bootstrap_beside_client_dll_and_fails_closed() {
+    let script = repo_file("scripts/stage-windows.sh");
+    assert!(script.contains("bootstrap.exe"));
+    assert!(script.contains("kasumi-browser.exe"));
+    assert!(script.contains("kasumi-browser.dll"));
+    assert!(script.contains("libcef.dll"));
+    assert!(script.contains("chrome_elf.dll"));
+    assert!(script.contains("locales"));
+    assert!(script.contains("assets/icons/windows/kasumi-browser.ico"));
+    assert!(script.contains("assets/filters"));
+    assert!(script.contains("embed-windows-icon.py"));
+    assert!(script.contains("--target \"$STAGING_DIR/kasumi-browser.exe\" --icon \"$ICON\""));
+    assert!(script.contains("Python 3 is required to embed the Windows application icon"));
+
+    // The build-matching release bootstrap is copied as kasumi-browser.exe,
+    // never selected from a separate CEF version directory, and the client DLL
+    // must exist in both the release input and the staged result.
+    assert!(script.contains("BOOTSTRAP=\"$RELEASE_DIR/bootstrap.exe\""));
+    assert!(script.contains("missing CEF bootstrap executable"));
+    assert!(!script.contains("resolve_cef_dir"));
+    assert!(!script.contains("CEF_DIR"));
+    assert!(!script.contains("CEF_PATH"));
+    assert!(script.contains("cp \"$BOOTSTRAP\" \"$STAGING_DIR/kasumi-browser.exe\""));
+    assert!(script.contains("cp \"$CLIENT_DLL\" \"$STAGING_DIR/kasumi-browser.dll\""));
+    assert!(script.contains("CLIENT_DLL=\"$RELEASE_DIR/kasumi-browser.dll\""));
+    assert!(script.contains("missing Windows client DLL"));
+    assert!(script.contains("staging is missing $required in $STAGING_DIR"));
+    assert!(script.contains(
+        "for required in kasumi-browser.exe kasumi-browser.dll libcef.dll chrome_elf.dll; do"
+    ));
+
+    // CEF's bootstrap carries an embedded manifest; no external manifest is
+    // copied or required.
+    assert!(!script.contains(".exe.manifest"));
+
+    let patcher = repo_file("scripts/embed-windows-icon.py");
+    assert!(patcher.contains("BOOTSTRAP_ICON_GROUP_ID = 32512"));
+    assert!(patcher.contains("RT_ICON = 3"));
+    assert!(patcher.contains("RT_GROUP_ICON = 14"));
+    assert!(patcher.contains("DEFAULT_MAX_ICON_SIZE = 48"));
+    assert!(patcher.contains("def decode_png_rgba"));
+    assert!(patcher.contains("def rgba_to_icon_dib"));
+    assert!(patcher.contains("def replace_bootstrap_icon"));
+}
+
+#[test]
+fn windows_build_and_ci_wire_lib_tests_and_sandbox_staging() {
+    let makefile = repo_file("Makefile");
+    assert!(makefile.contains("cargo check --lib"));
+    assert!(makefile.contains("cargo test --lib"));
+    assert!(makefile.contains("cp \"$(WINDOWS_RELEASE_DIR)/kasumi_browser_client.dll\" \"$(WINDOWS_RELEASE_DIR)/kasumi-browser.dll\""));
+    assert!(makefile.contains("bash scripts/stage-windows.sh"));
+    assert!(makefile.contains("$(WINDOWS_STAGING_DIR)/kasumi-browser.exe"));
+    assert!(makefile.contains("$(WINDOWS_STAGING_DIR)/kasumi-browser.dll"));
+
+    let ci = repo_file(".github/workflows/pr.yml");
+    assert!(ci.contains("cargo check --lib"));
+    assert!(ci.contains("cargo test --lib"));
+    assert!(ci.contains(
+        "cp \"$release_dir/kasumi_browser_client.dll\" \"$release_dir/kasumi-browser.dll\""
+    ));
+    assert!(ci.contains("bash scripts/stage-windows.sh"));
+    assert!(ci.contains("\"$staging_dir/kasumi-browser.exe\""));
+    assert!(ci.contains("\"$staging_dir/kasumi-browser.dll\""));
+    assert!(ci.contains("RunWinMain"));
+    assert!(ci.contains("\"$staging_dir/kasumi-browser.dll\"") && ci.contains("VCRUNTIME"));
+    assert!(!ci.contains("VCRUNTIME\" \"$release_dir/kasumi-browser.exe\""));
+}
+
+#[test]
+fn installer_payload_recursively_includes_staged_bootstrap_and_dll() {
+    let installer = repo_file("installer/kasumi-browser.nsi");
+    assert!(installer.contains("File /r \"${STAGING_DIR}\\*.*\""));
+    assert!(installer.contains("!define APPEXE \"kasumi-browser.exe\""));
+    assert!(installer.contains("assets\\icons\\windows\\kasumi-browser.ico"));
+    assert!(!installer.contains("CreateShortcut \"$SMPROGRAMS\\Kasumi Browser\\Kasumi Browser.lnk\" \"$INSTDIR\\${APPEXE}\" \"\" \"$INSTDIR\\${APPEXE}\""));
+    // The installer copies the staging directory unchanged; it does not
+    // rebuild or omit the sandbox client DLL and does not require an external
+    // bootstrap manifest.
+    assert!(!installer.contains("kasumi-browser.dll"));
+    assert!(!installer.contains(".exe.manifest"));
+
+    let dev_bat = repo_file("scripts/dev.bat");
+    assert!(dev_bat.contains("cargo build %CARGO_PROFILE% --lib"));
+    assert!(dev_bat.contains("bootstrap.exe"));
+    assert!(dev_bat.contains("kasumi_browser_client.dll"));
+    assert!(dev_bat.contains("kasumi-browser.dll"));
+    assert!(dev_bat.contains("embed-windows-icon.py"));
+    assert!(dev_bat.contains("\"%TARGET_DIR%\\kasumi-browser.exe\""));
+    assert!(!dev_bat.contains("cargo run --bin kasumi-browser"));
+    assert!(!dev_bat.contains("cargo run --release --bin kasumi-browser"));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn adds_screen_and_audio_capture_keys_for_helpers() {

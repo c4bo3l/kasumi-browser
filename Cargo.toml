@@ -1,7 +1,11 @@
 [package]
 name = "kasumi-browser"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2021"
+
+[lib]
+name = "kasumi_browser_client"
+crate-type = ["cdylib", "rlib"]
 
 [package.metadata.cef.bundle]
 helper_name = "kasumi-browser"
@@ -50,7 +54,7 @@ pollster = "1"
 
 # Platform-specific child window positioning (HWND / NSView / X11)
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
