@@ -51,6 +51,18 @@ Every single commit must honor three non-negotiable engineering goals:
 - Documentation changes that are part of the same PR are included in the same version bump.
 - Every PR MUST pass `.github/workflows/pr.yml` before merge, including the unit tests.
 
+### 2.4 Epic Completion Gate (MANDATORY)
+- When an epic finishes, run both the `bmad-review` and `security-audit` skills against the whole code base before marking the epic done.
+- Review the entire code base, not only the epic diff.
+- Resolve every blocking or high-severity finding, or record an explicit accepted decision in the epic's Notes or retrospective.
+- Do not mark an epic done in the tracker or roadmap until both reviews run and their outcomes are recorded.
+
+### 2.5 Ticket Branch and Commit Gate (MANDATORY)
+- Work on each ticket on a new branch created from the current integration branch; keep one ticket per branch.
+- Ticket work includes fixing all findings reported by the `bmad-review` and `security-audit` skills for that ticket.
+- After implementation and/or fixing review findings, do not commit or push anything until the user tests the result and explicitly tells you to commit.
+- Once the user approves the tested result, commit the ticket work on its branch and follow the versioning and PR rules in sections 2.3 and 2.4.
+
 ---
 
 ## 3. Canonical `Cargo.toml`

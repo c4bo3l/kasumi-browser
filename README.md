@@ -2,7 +2,7 @@
 
 A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`tauri-apps/cef-rs`). All browser chrome is native (`winit` + `wgpu` + `egui`); pages render in native child views with no WebUI, OSR, or second renderer.
 
-Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
+Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Roadmap](ROADMAP.md) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
 Current version: **0.21.0**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
@@ -301,43 +301,22 @@ CI runs the same checks (including `cargo check --lib` and `cargo test --lib`) o
 
 Windows and Linux native child-view, tooltip, download, bookmark, history-manager, media-permission, website-notification, find-in-page, printing, and browser-import flows still need hands-on verification. Linux printing also needs a desktop check with real CUPS destinations; it is implemented with a CEF `PrintHandler`, Kasumi's native print panel, and `lp`/`lpstat` spooling. Browser import needs confirmation against real Chrome, Edge, Firefox, and Safari profiles; Safari history is intentionally unsupported.
 
-## Roadmap
-
-Prioritized by dependency and user risk. P0 unblocks the security guarantees, P1 completes the daily-driver protections and requested integrations, and P2/P3 are follow-ups. See [RELEASE_NOTES.md](RELEASE_NOTES.md) for completed work and [Future development](RELEASE_NOTES.md#future-development) for deferred items.
-
-### P0 — Trust foundation
-
-1. **Finish the CEF sandbox rollout.** macOS is implemented: `Settings.no_sandbox = 0`, no sandbox-disabling switches, helper `libcef_sandbox.dylib` init before framework load, per-role entitlements, inside-out signing, and strict verification. Windows is implemented: `Settings.no_sandbox = 0`, the client builds as `kasumi-browser.dll` exporting `RunWinMain`, CEF's `bootstrap.exe` is staged as `kasumi-browser.exe`, the bootstrap `sandbox_info` reaches both CEF entry points, and `browser_subprocess_path` stays unset. Remaining work is the Linux `chrome-sandbox` or user-namespace layout, followed by HITL page/WebGL/video and process-inspection smoke checks per release (Windows HITL pending).
-2. **Per-workspace profile isolation and a banking workspace.** Give each persistent workspace its own CEF request context (cookies, cache, storage), keep private spaces memory-only, and add a dedicated banking workspace that clears session data on exit and disables autofill, password, and payment saving.
-3. **Connection safety and PQC verification.** Keep Chromium's default hybrid post-quantum TLS key exchange (X25519MLKEM768) enabled, verify negotiation on a supporting endpoint, surface HTTPS/TLS status, and enforce HTTPS-First plus certificate-error cancellation in the banking workspace. Chromium already handles mixed-content blocking and Certificate Transparency; no custom TLS stack is used for page loads.
-4. **Cross-platform verification.** Hands-on verify Windows and Linux chrome, overlays, downloads, permissions, find, printing, and browser import.
-
-### P1 — Protection and requested integrations
-
-5. **Download quarantine and scanning.** Hold completed downloads in quarantine until an async worker returns a verdict, with scanning and blocked states in the downloads UI. Use macOS `com.apple.quarantine`, Windows Mark-of-the-Web or Defender, and optional local `clamd` on Linux.
-6. **URL reputation and malicious-domain blocking.** Gate main-frame navigations with locally cached threat feeds (for example URLhaus, PhishTank, and malware host lists) as the default. Optional Google Safe Browsing or Web Risk hashed-prefix lookups use a user-supplied key or proxy, never an embedded shared key. Show an interstitial on a match instead of cancelling to `about:blank`.
-7. **Chrome settings access.** Open Chromium `chrome://` settings and diagnostics pages inside Kasumi from the omnibox and command palette. Unsupported internal pages show a native explanation instead of a blank view.
-8. **External app handoff.** When a page requests an external protocol such as `whatsapp:` or `msteams:`, show a native confirmation naming the target before launching the OS handler on every request. Never remember an allow, and block unsafe schemes.
-9. **Clear-data controls and malware-filtering DNS.** Add per-workspace clear-data and clear-on-exit controls, plus an optional filtered DNS-over-HTTPS resolver setting where Chromium supports it (otherwise documented as OS or router configuration).
-10. **Signed auto-update.** Update metadata and artifacts verified before install.
-
-### P2 — Daily-driver polish
-
-11. **Picture-in-picture** for video sites.
-12. **Lock-down verification and security docs.** Confirm disabled Chromium autofill, password, and extension surfaces, and document the threat model, limitations, and manual checks.
-
-### P3 — Larger bets
-
-13. **Local AI** and **extension support** as separate efforts; extensions stay disabled in the banking workspace.
-
 ## Adblock filter lists
 
-Built-in fallback rules work out of the box. For full coverage:
+Last updated: **2026-12-18**
 
-```bash
-mkdir -p assets/filters
-curl -Lo assets/filters/easylist.txt https://easylist.to/easylist/easylist.txt
-curl -Lo assets/filters/easyprivacy.txt https://easylist.to/easylist/easyprivacy.txt
-```
+EasyList and EasyPrivacy are vendored under `assets/filters/` (`easylist.txt` and `easyprivacy.txt`) so builds include current rules out of the box. The built-in fallback rules also remain active when no filter files are present.
 
 Filters are compiled on startup. Development builds (`cargo run`/`make dev`) read the repository's `assets/filters/` directory (with a debug-only manifest fallback), while release builds load `assets/filters/` relative to the executable only: `assets/filters` beside `kasumi-browser.exe` on Windows, and `Contents/MacOS/assets/filters` inside `KasumiBrowser.app` on macOS. `make windows-staging` and `make bundle` copy `assets/filters/*.txt` into those locations when the directory exists; copy filter files there manually for other packaging layouts. If no filter files are present, the built-in starter rules remain active.
+
+A monthly GitHub Actions workflow (`.github/workflows/filter-lists.yml`, also runnable via `workflow_dispatch`) checks the `Last updated` date above. When the lists are 30 or more days old, `scripts/update-filter-lists.py` downloads and validates both HTTPS filter lists, refreshes the date, bumps the patch version as required by [AGENTS.md](AGENTS.md), and opens or updates a pull request from `chore/update-adblock-filter-lists` against `main`. Any failed download or validation leaves every file unchanged. Configure a repository secret named `FILTER_UPDATE_TOKEN` with a personal access token so PRs opened by the workflow trigger `pr.yml` checks automatically; falling back to `GITHUB_TOKEN` opens the PR but GitHub suppresses `pull_request` workflow runs for it.
+
+Run the updater locally with:
+
+```bash
+python3 scripts/update-filter-lists.py --force --skip-version-bump  # refresh lists/date only
+python3 scripts/update-filter-lists.py --check                     # exit 0 when fresh
+python3 -m unittest discover -s scripts -p 'test_update_filter_lists.py'
+```
+
+Runtime in-app filter-list auto-update is future work and is not implemented yet; until then, refresh the vendored lists through the monthly PR flow or the local script above.

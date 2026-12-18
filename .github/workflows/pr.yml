@@ -60,6 +60,21 @@ jobs:
           grep -Fq "## v$version" RELEASE_NOTES.md
           grep -Fq "!define APPVERSION \"$version\"" installer/kasumi-browser.nsi
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Run filter-list updater tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            python3 -m unittest discover -s scripts -p 'test_update_filter_lists.py' -v
+          else
+            python -m unittest discover -s scripts -p 'test_update_filter_lists.py' -v
+          fi
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

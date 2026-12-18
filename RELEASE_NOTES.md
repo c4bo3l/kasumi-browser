@@ -934,12 +934,4 @@ Initial public source release: [github.com/c4bo3l/kasumi-browser](https://github
 
 ## Future development
 
-- Browser import
-- Full Windows and Linux validation
-- Automated cross-platform integration tests
-- Release CI and signed artifact publishing
-- Auto-update
-- Picture-in-picture
-- Local AI
-- Extension support
-- Internationalization (i18n) and localization support
+Roadmap priorities, status, and tracking now live in [ROADMAP.md](ROADMAP.md). Items previously listed here are shipped (browser import) or folded into the roadmap and GitHub tracker: cross-platform validation, automated cross-platform integration tests, release CI and signed artifact publishing, signed auto-update, picture-in-picture, local AI, extension support, and internationalization/localization.
