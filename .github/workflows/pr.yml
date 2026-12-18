@@ -22,10 +22,13 @@ jobs:
           # macos-13 was retired by GitHub on 2025-12-04 and leaves jobs queued forever.
           - name: macOS 15 Intel
             runner: macos-15-intel
+            installer: false
           - name: Windows
             runner: windows-latest
+            installer: true
           - name: Linux
             runner: ubuntu-latest
+            installer: false
     runs-on: ${{ matrix.runner }}
 
     steps:
@@ -78,45 +81,25 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Check binaries
-        run: cargo check --bins
-
-      - name: Check library
-        run: cargo check --lib
-
-      - name: Run binary unit tests
-        run: cargo test --bins
-
-      - name: Run library unit tests
-        run: cargo test --lib
-
-  windows-installer:
-    name: Windows installer
-    runs-on: windows-latest
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Cache CEF binaries
-        uses: actions/cache@v4
-        with:
-          path: .cef
-          key: windows-installer-cef-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            windows-installer-cef-
-
       - name: Install NSIS
+        if: ${{ matrix.installer }}
         shell: pwsh
         run: choco install nsis --no-progress -y
 
-      - name: Build, stage, and compile installer
+      - name: Run tests
+        if: ${{ !matrix.installer }}
+        run: cargo test --all-targets
+
+      - name: Run tests (Windows release, static CRT)
+        if: ${{ matrix.installer }}
+        shell: bash
+        env:
+          CEF_PATH: ${{ github.workspace }}/.cef/cef_windows_x86_64
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo test --release --all-targets --target x86_64-pc-windows-msvc
+
+      - name: Build Windows release and compile installer
+        if: ${{ matrix.installer }}
         shell: bash
         env:
           CEF_PATH: ${{ github.workspace }}/.cef/cef_windows_x86_64
