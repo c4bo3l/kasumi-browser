@@ -4,6 +4,33 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.21.0 — Unreleased
+
+### Added
+
+- **Default search:** fresh profiles and new tabs now default to Google (`https://www.google.com` / `https://www.google.com/search?q=`); DuckDuckGo and Bing remain selectable.
+- **Edge-style top HUD:** native strip right of the rail and above the page (`TOP_HUD_HEIGHT = 44`) with a workspace dropdown and inline workspace creation overlay, back/forward/reload controls, a framed URL field with bookmark/copy actions, a blocked-ads shield icon (no numeric badge; tooltip always `"{n} ads blocked"`), a RAM status icon with usage shown only in its tooltip, and Hibernate/Downloads/Settings buttons. The sidebar is now tabs-only.
+- **Workspace pickers and theme:** workspace creation/editing shows each Material workspace icon beside its label, paints colour swatches natively with a selection check, and tints the entire chrome palette with the active workspace colour. Live OS theme tracking is removed; OS light/dark is read once at startup only to select the default palette polarity. The downloads bubble no longer shows an overall progress bar.
+- **Top rail sidebar toggle and tab ordering:** the sidebar toggle lives in the rail header aligned with the top HUD in both rail modes, New tab appears after the last tab in both expanded and collapsed modes (first when a workspace is empty), and Incognito is offered from the workspace dropdown.
+- **Docked DevTools bottom HUD:** `F12`, the rail, tab menu, and command palette open Chromium DevTools in a bottom panel with a resize handle, close button, and pop-out button (`960x720` separate window). On macOS CEF's Chrome-style DevTools NSWindow is docked as a child window beneath the header while the page shrinks above it (other platforms open DevTools in its own window). Page and DevTools rects are recomputed from one layout helper across tab switches, resizes, DPI changes, and rail toggles.
+- **Settings dialog:** Settings renders as a centered modal card in the shared transparent overlay window with General, Workspaces, and Import / Export tabs, dismissed by Done, Escape, or outside click. Workspace name/icon/accent edits autosave without a Save button, and closing flushes any pending name once.
+
+### Changed
+
+- Retired the bottom page HUD (`PageHudRenderer`, `PAGE_HUD_*`) in favor of the top HUD and the DevTools-only bottom HUD; `ContentRect::from_window` now accepts saturating left/top/bottom insets.
+- Settings no longer claims the shared transparent overlay window; the workspace dropdown joins the shared overlay so it can render above the page.
+- Release profile stays on the canonical `lto = "thin"`, `codegen-units = 1`, `strip = true` settings from `AGENTS.md`.
+- Bumped the package, bundle, canonical spec, docs, and installer default version from `0.20.0` to `0.21.0`.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo check --bins` and `cargo check --lib`
+- `cargo test --bins` and `cargo test --lib`
+- Manual `make dev` verification of top HUD controls, workspace dropdown/inline create, ads badge, RAM readout, sidebar toggle, New tab ordering, docked DevTools open/close/pop-out/resize, and full-page autosaving Settings remains for the user.
+
+---
+
 ## v0.20.0 — Unreleased
 
 ### Security

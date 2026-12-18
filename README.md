@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.20.0**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.21.0**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -25,12 +25,12 @@ Current version: **0.20.0**. Version bumps land in release PRs and become offici
 - **Native tabs:** create, switch, close, duplicate, reopen, and undo close; middle-click closes a tab, middle-clicking a link opens a live background tab, and Ctrl/Cmd+click opens a foreground tab. Tabs show favicons, animated loading spinners, active indicators, and hover close buttons.
 - **Pinned tabs:** pin/unpin from the tab context menu, command palette, or rail badge. Pinned tabs stay at the top of each workspace and survive session restore and undo-close.
 - **Tab context menu:** new tab, duplicate, copy URL, reload, close, close other tabs, close tabs below, reopen closed tab, move to workspace, and DevTools, with keyboard navigation and click-outside dismissal.
-- **Navigation:** back/forward, reload/stop, an omnibox that follows the committed URL, URL or search resolution through DuckDuckGo/Google/Bing, `view-source:` tab reuse, and copy URL with a native confirmation.
-- **Collapsible vertical workspace rail:** tab list, pinned section, Command button, New tab, Hibernate All, shield badge, RAM readout, address field, and workspace switcher in both expanded and icon-only modes.
-- **Native overlays:** the command palette, Settings, bookmark and history managers, tab menus, tooltips, find bar, and notification cards render above the CEF child view in transparent native windows. Toast notifications are click-through and do not steal page input.
-- **Theme-aware UI:** native chrome follows the OS light/dark appearance live, with explicit Light/Dark overrides. Accent colour is applied only to browser chrome, never to page content.
-- **Bottom page HUDs:** Command/DevTools controls and live blocked-request/RAM status stay visible while browsing.
-- **Native DevTools window:** `F12`, the rail, the tab menu, and the command palette open or bring forward Chromium DevTools.
+- **Navigation:** back/forward, reload/stop, an omnibox that follows the committed URL, URL or search resolution through Google (default), DuckDuckGo, or Bing, `view-source:` tab reuse, and copy URL with a native confirmation.
+- **Collapsible vertical workspace rail:** full-height rail with the sidebar toggle in its top header, pinned section, vertically scrollable tabs, and New tab after the last tab in both expanded and icon-only modes; other controls live in the top HUD.
+- **Top HUD:** native strip above the page with a workspace dropdown and inline workspace creation (with visual icon and colour pickers), back/forward/reload controls, a framed URL field with bookmark and copy actions, a blocked-ads shield icon (count in tooltip), a RAM status icon whose tooltip shows live usage, and Hibernate/Downloads/Settings buttons.
+- **Native overlays:** the command palette, workspace dropdown, bookmark and history managers, tab menus, tooltips, find bar, and notification cards render above the CEF child view in transparent native windows. Toast notifications are click-through and do not steal page input.
+- **Workspace-coloured UI:** the active workspace colour tints the whole native chrome palette and never touches page content. OS light/dark is only used once at startup to pick the default palette polarity (no live OS theme tracking).
+- **Bottom DevTools HUD:** `F12`, the rail, the tab menu, and the command palette open Chromium DevTools in a closable, detachable, resizable bottom panel; on macOS CEF's Chrome-style DevTools window is docked as a child window beneath the HUD while the page shrinks above it, and popping out reopens it in a 960x720 window (other platforms open DevTools in its own window).
 - **Native printing:** `Cmd/Ctrl+P` and the command palette print the active tab. macOS and Windows use CEF's platform dialog; Linux uses Kasumi's native print panel and spools CEF's PDF through CUPS.
 
 ### Find in page
@@ -44,9 +44,9 @@ Current version: **0.20.0**. Version bumps land in release PRs and become offici
 
 ### Workspaces, commands, and settings
 
-- **Workspaces:** each workspace owns its pinned and regular tabs, selected tab, and default flag. Switch from the rail, choose a default startup space, and create, rename, or delete spaces. Deleting a workspace moves its tabs and archives its bookmark folder.
+- **Workspaces:** each workspace owns its pinned and regular tabs, selected tab, and default flag. Switch workspaces from the top HUD dropdown with inline creation, choose a default startup space, and create, rename, or delete spaces. Deleting a workspace moves its tabs and archives its bookmark folder.
 - **Command palette:** `Cmd/Ctrl+K` searches tabs, bookmarks, and native actions, including portable exports, and resolves addresses or searches; `Cmd/Ctrl+L` opens it seeded with the active URL. It offers explicit open/search in this tab or a new tab, workspace labels, Material Symbols icons, keyboard selection, immediate focus, and click-outside dismissal.
-- **Native Settings:** General, Workspaces, Import / Export, and Bookmarks pages with persisted preferences for theme, rail state, search provider, ad-block state, hibernation timeout, startup space, and download folder.
+- **Native Settings dialog:** a centered modal Settings card in the shared transparent overlay with General, Workspaces, and Import / Export tabs. Preferences and workspace appearance/name edits autosave without a Save button; Done, Escape, or clicking outside dismisses the dialog.
 - **macOS app menu:** New Tab, New Incognito Window, Close Tab, Downloads, Bookmarks, History, Print, Settings, and Quit. Bookmarks and History mirror their native keyboard shortcuts.
 
 ### Privacy, performance, and web platform
@@ -136,7 +136,7 @@ Requires stable Rust. `cef-rs` fetches matching CEF binaries automatically unles
 ./scripts/dev.sh --release    # optimized run
 ./scripts/dev.sh --watch      # restart on source changes
 cargo run --bin kasumi-browser
-cargo build --release
+cargo build --release         # maximum-speed release profile (fat LTO, 1 codegen unit, panic=abort, symbols stripped)
 make clean                    # removes build output, target/cache, and target/cef_cache
 ```
 

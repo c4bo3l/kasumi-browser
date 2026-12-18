@@ -4,28 +4,28 @@ use std::path::PathBuf;
 
 use super::{
     active_bookmark_key, advance_command_selection, apply_command_item, bookmark_star_points,
-    bottom_hud_tooltip_anchor, clamp_command_selection, command_palette_click_outside,
-    command_palette_items, download_engine_label, download_eta_label, download_rail_badge,
-    download_row_uses_progress_bar, download_state_label, downloads_bubble_anchor,
-    downloads_bubble_size, effective_theme, filter_bookmarks, filter_history,
-    filter_history_indices, find_bar_geometry, focus_request_after_render, format_download_bytes,
-    format_history_time, loading_spinner_angle, loading_spinner_point, normalize_bookmark_url,
-    page_tooltip_anchor, palette_row_fill, permission_prompt_action, preferred_surface_format,
-    rail_menu_anchor, rail_menu_click_outside, rail_menu_items, rail_menu_metrics,
-    rail_menu_ui_action, rail_status_icon_size, rail_tooltip_enabled, rail_tooltip_metrics,
-    register_material_icon_font, repaint_deadline, resolve_omnibox, resolve_omnibox_with_search,
-    sanitize_chrome_text, tab_close_center, tab_status_center, take_due_repaint,
-    tooltip_size_for_text, truncate_title, workspace_form_actions, BookmarkInfo, ChromePalette,
-    ChromeRenderer, ChromeState, ChromeTheme, CommandAction, DownloadBadge, DownloadSummary,
-    PermissionPrompt, PermissionPromptKind, PrintDialogState, RailMenuAction, SettingsTab,
-    TabDisplayState, TabInfo, ToastKind, WorkspaceInfo, RAIL_STATUS_HEIGHT,
+    clamp_command_selection, command_palette_click_outside, command_palette_items,
+    download_engine_label, download_eta_label, download_rail_badge, download_row_uses_progress_bar,
+    download_state_label, downloads_bubble_anchor, downloads_bubble_size, filter_bookmarks,
+    filter_history, filter_history_indices, find_bar_geometry, focus_request_after_render,
+    format_download_bytes, format_history_time, loading_spinner_angle, loading_spinner_point,
+    normalize_bookmark_url, page_tooltip_anchor, palette_row_fill, permission_prompt_action,
+    preferred_surface_format, rail_menu_anchor, rail_menu_click_outside, rail_menu_items,
+    rail_menu_metrics, rail_menu_ui_action, rail_status_icon_size, rail_tooltip_enabled,
+    rail_tooltip_metrics, register_material_icon_font, repaint_deadline, resolve_omnibox,
+    resolve_omnibox_with_search, sanitize_chrome_text, tab_close_center, tab_status_center,
+    take_due_repaint, tooltip_size_for_text, top_hud_tooltip_anchor, truncate_title,
+    workspace_form_actions, workspace_rail_entries, BookmarkInfo, ChromePalette, ChromeRenderer,
+    ChromeState, ChromeTheme, CommandAction, DevToolsHudAction, DownloadBadge, DownloadSummary,
+    PermissionPrompt, PermissionPromptKind, PrintDialogState, RailEntry, RailMenuAction,
+    SettingsTab, TabDisplayState, TabInfo, ToastKind, TopHudNav, WorkspaceInfo, RAIL_STATUS_HEIGHT,
     RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED, TOOLTIP_HEIGHT_COLLAPSED,
     TOOLTIP_HEIGHT_EXPANDED, TOOLTIP_MAX_WIDTH,
 };
 use crate::config::{
-    BrowserPreferences, SearchEngine, ThemePreference, Workspace, WorkspaceColor, WorkspaceIcon,
-    DEFAULT_HOME_URL, DEFAULT_SEARCH_URL_PREFIX, HISTORY_VISIBLE_PAGE_SIZE, RAIL_WIDTH_COLLAPSED,
-    RAIL_WIDTH_EXPANDED,
+    BrowserPreferences, SearchEngine, Workspace, WorkspaceColor, WorkspaceIcon, DEFAULT_HOME_URL,
+    DEFAULT_SEARCH_URL_PREFIX, DEVTOOLS_HEADER_HEIGHT, HISTORY_VISIBLE_PAGE_SIZE,
+    RAIL_WIDTH_COLLAPSED, RAIL_WIDTH_EXPANDED, TOP_HUD_HEIGHT,
 };
 use crate::events::{
     DownloadEngine, DownloadInfo, DownloadNotification, DownloadNotificationKind, DownloadState,
@@ -284,7 +284,7 @@ fn resolve_omnibox_searches_non_url_text() {
     // `Url::parse` accepts `localhost:3000` as a custom scheme, so the
     // documented parse-first rule passes it through unchanged.
     assert_eq!(resolve_omnibox("localhost:3000"), "localhost:3000");
-    assert!(resolve_omnibox("example.com path").contains("duckduckgo.com"));
+    assert!(resolve_omnibox("example.com path").contains("google.com"));
 }
 
 #[test]
@@ -442,12 +442,12 @@ fn copy_url_shortcut_without_a_page_does_nothing() {
 #[test]
 fn toasts_queue_while_a_modal_owns_the_overlay() {
     let mut state = ChromeState::default();
-    state.open_settings();
+    state.open_command_palette();
     state.show_toast(ToastKind::Success, "Copied", "Link copied to clipboard");
     assert!(state.toast.is_none());
     assert_eq!(state.pending_toasts.len(), 1);
 
-    state.close_settings();
+    state.close_command_palette();
     state.promote_pending_toast();
     let toast = state.toast.expect("promoted toast");
     assert_eq!(toast.title, "Copied");
@@ -469,12 +469,12 @@ fn web_notification(id: &str, tab_id: u64, require_interaction: bool) -> WebNoti
 #[test]
 fn web_notifications_queue_behind_modals_and_promote_after_dismissal() {
     let mut state = ChromeState::default();
-    state.open_settings();
+    state.open_command_palette();
     state.show_web_notification(web_notification("kn-1", 7, false));
     assert!(state.web_notification.is_none());
     assert_eq!(state.pending_web_notifications.len(), 1);
 
-    state.close_settings();
+    state.close_command_palette();
     state.promote_pending_web_notification();
     let toast = state.web_notification.expect("promoted notification");
     assert_eq!(toast.notification.id, "kn-1");
@@ -623,55 +623,23 @@ fn tab_status_shifts_left_when_close_is_visible() {
 }
 
 #[test]
-fn rail_address_field_stays_inside_expanded_rail() {
-    let ctx = egui::Context::default();
-    let palette = ChromePalette::DARK;
-    let mut state = ChromeState::default();
-    state.omnibox_text =
-        "https://example.com/a/very/long/path/that/must/not/push/the/frame/outside".to_string();
-    let mut actions = Vec::new();
-    let mut field_rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(0.0, 0.0));
-    let mut rail_rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(0.0, 0.0));
+fn top_hud_and_devtools_geometry_stays_inside_content_area() {
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+    let hud = ChromeRenderer::top_hud_rect(screen, true);
+    assert_eq!(hud.min.x, RAIL_WIDTH_EXPANDED);
+    assert_eq!(hud.min.y, 0.0);
+    assert_eq!(hud.height(), TOP_HUD_HEIGHT);
+    assert_eq!(hud.max.x, 1280.0);
 
-    clear_textures(
-        &ctx,
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                pos2(0.0, 0.0),
-                vec2(1280.0, 800.0),
-            )),
-            ..Default::default()
-        },
-        |ui| {
-            egui::Panel::left("rail_address_field_test")
-                .exact_size(RAIL_WIDTH_EXPANDED)
-                .resizable(false)
-                .frame(egui::Frame::NONE)
-                .show(ui, |ui| {
-                    let ctx = ui.ctx().clone();
-                    let response = ChromeRenderer::build_rail_address_field(
-                        ui,
-                        &ctx,
-                        &mut state,
-                        &mut actions,
-                        &palette,
-                    );
-                    field_rect = response.rect;
-                    rail_rect = ui.clip_rect();
-                });
-        },
-    );
+    let collapsed = ChromeRenderer::top_hud_rect(screen, false);
+    assert_eq!(collapsed.min.x, RAIL_WIDTH_COLLAPSED);
+    assert!(collapsed.width() > hud.width());
 
-    assert!(
-        field_rect.max.x <= rail_rect.max.x + 0.5,
-        "URL frame overflows the rail: {field_rect:?} vs {rail_rect:?}"
-    );
-    assert!(
-        field_rect.width() <= RAIL_WIDTH_EXPANDED + 0.5,
-        "URL frame is wider than the rail: {:?}",
-        field_rect.width()
-    );
-    assert!(actions.is_empty());
+    let devtools = ChromeRenderer::devtools_header_rect(screen, true, 320.0);
+    assert_eq!(devtools.min.x, RAIL_WIDTH_EXPANDED);
+    assert_eq!(devtools.min.y, 800.0 - 320.0);
+    assert_eq!(devtools.height(), DEVTOOLS_HEADER_HEIGHT);
+    assert_eq!(devtools.max.y, 800.0 - 320.0 + DEVTOOLS_HEADER_HEIGHT);
 }
 
 #[test]
@@ -684,9 +652,9 @@ fn collapsed_status_icons_scale_up_for_the_narrow_rail() {
 
 #[test]
 fn collapsed_status_actions_fit_inside_the_reserved_block() {
-    // Shield and RAM moved to the page HUD; the rail now holds only
-    // expand, hibernate, Settings, and Downloads.
-    let used_height = 5.0 + 30.0 + 4.0 + 30.0 + 4.0 + 30.0 + 4.0 + 30.0;
+    // The sidebar toggle moved to the top header; the bottom status block
+    // holds Hibernate, Settings, and Downloads.
+    let used_height = 5.0 + 30.0 + 4.0 + 30.0 + 4.0 + 30.0;
     assert!(used_height <= RAIL_STATUS_HEIGHT);
 }
 
@@ -725,60 +693,75 @@ fn clear_textures(ctx: &egui::Context, raw: egui::RawInput, run: impl FnMut(&mut
 }
 
 #[test]
-fn bottom_hud_tooltip_anchor_sits_above_the_button_and_inside_the_window() {
+fn top_hud_tooltip_anchor_sits_below_the_button_and_inside_the_window() {
     let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
-    let button = egui::Rect::from_min_size(pos2(230.0, 760.0), vec2(30.0, 30.0));
-    let anchor =
-        bottom_hud_tooltip_anchor(button, screen, TOOLTIP_MAX_WIDTH, TOOLTIP_HEIGHT_COLLAPSED);
+    let button = egui::Rect::from_min_size(pos2(230.0, 8.0), vec2(28.0, 28.0));
+    let anchor = top_hud_tooltip_anchor(button, screen, TOOLTIP_MAX_WIDTH, TOOLTIP_HEIGHT_EXPANDED);
     assert_eq!(anchor.x, button.center().x - TOOLTIP_MAX_WIDTH * 0.5);
-    assert_eq!(anchor.y, button.top() - TOOLTIP_HEIGHT_COLLAPSED - 6.0);
-    assert!(anchor.y + TOOLTIP_HEIGHT_COLLAPSED <= button.top());
+    assert_eq!(anchor.y, button.bottom() + 6.0);
+    assert!(anchor.y >= button.bottom());
 }
 
 #[test]
-fn bottom_hud_tooltip_anchor_clamps_to_the_left_window_edge() {
+fn top_hud_tooltip_anchor_clamps_to_the_left_window_edge() {
     let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
-    let button = egui::Rect::from_min_size(pos2(2.0, 760.0), vec2(30.0, 30.0));
-    let anchor =
-        bottom_hud_tooltip_anchor(button, screen, TOOLTIP_MAX_WIDTH, TOOLTIP_HEIGHT_COLLAPSED);
+    let button = egui::Rect::from_min_size(pos2(2.0, 8.0), vec2(28.0, 28.0));
+    let anchor = top_hud_tooltip_anchor(button, screen, TOOLTIP_MAX_WIDTH, TOOLTIP_HEIGHT_EXPANDED);
     assert_eq!(anchor.x, 6.0);
 }
 
 #[test]
-fn bottom_hud_hover_sets_the_native_tooltip() {
+fn blocked_shield_tooltips_the_count_without_a_numeric_badge() {
+    assert_eq!(ChromeRenderer::blocked_tooltip(0), "0 ads blocked");
+    assert_eq!(ChromeRenderer::blocked_tooltip(7), "7 ads blocked");
+}
+
+#[test]
+fn workspace_menu_anchor_follows_rail_and_stays_inside_the_window() {
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+    let anchor = ChromeRenderer::workspace_menu_anchor(screen, true, 280.0, 240.0);
+    assert_eq!(anchor.x, RAIL_WIDTH_EXPANDED + 8.0);
+    assert_eq!(anchor.y, TOP_HUD_HEIGHT + 4.0);
+
+    let collapsed = ChromeRenderer::workspace_menu_anchor(screen, false, 280.0, 240.0);
+    assert_eq!(collapsed.x, RAIL_WIDTH_COLLAPSED + 8.0);
+
+    let narrow = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(220.0, 180.0));
+    let clamped = ChromeRenderer::workspace_menu_anchor(narrow, true, 280.0, 240.0);
+    assert!(clamped.x >= narrow.left() + 6.0);
+    assert!(clamped.y >= narrow.top() + 6.0);
+}
+
+#[test]
+fn top_hud_hover_sets_the_native_tooltip() {
     let mut state = ChromeState::default();
     let ctx = egui::Context::default();
     let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
-    let rail = crate::config::rail_width(state.rail_expanded);
-    // Center of the first icon button in the bottom HUD strip.
-    let hud_x = rail + crate::config::PAGE_HUD_MARGIN + 8.0 + super::PAGE_HUD_BUTTON_SIZE / 2.0;
-    let hud_y = 800.0 - crate::config::PAGE_HUD_HEIGHT - crate::config::PAGE_HUD_MARGIN
-        + super::PAGE_HUD_VERTICAL_MARGIN as f32
-        + super::PAGE_HUD_BUTTON_SIZE / 2.0;
-    let pointer = pos2(hud_x, hud_y);
-    let mut raw = egui::RawInput::default();
-    raw.screen_rect = Some(screen);
-    raw.events.push(egui::Event::PointerMoved(pointer));
+    // Center of the Back button in the top HUD (workspace + spacing + button).
+    let pointer = pos2(RAIL_WIDTH_EXPANDED + 8.0 + 148.0 + 4.0 + 14.0, 22.0);
     let mut actions = Vec::new();
+    let mut raw = egui::RawInput::default();
+    raw.screen_rect = Some(screen);
+    raw.events.push(egui::Event::PointerMoved(pointer));
     clear_textures(&ctx, raw, |ui| {
-        ChromeRenderer::build_page_hud(ui.ctx(), &mut state, &mut actions);
+        ChromeRenderer::build_top_hud(ui.ctx(), &mut state, &mut actions);
     });
     let mut raw = egui::RawInput::default();
     raw.screen_rect = Some(screen);
     raw.events.push(egui::Event::PointerMoved(pointer));
     clear_textures(&ctx, raw, |ui| {
-        ChromeRenderer::build_page_hud(ui.ctx(), &mut state, &mut actions);
+        ChromeRenderer::build_top_hud(ui.ctx(), &mut state, &mut actions);
     });
     let mut raw = egui::RawInput::default();
     raw.screen_rect = Some(screen);
     raw.events.push(egui::Event::PointerMoved(pointer));
     clear_textures(&ctx, raw, |ui| {
-        ChromeRenderer::build_page_hud(ui.ctx(), &mut state, &mut actions);
+        ChromeRenderer::build_top_hud(ui.ctx(), &mut state, &mut actions);
     });
-    assert!(state.tooltip.is_some());
+    assert!(state.tooltip.is_some(), "tooltip was {:?}", state.tooltip);
     assert_eq!(
         state.tooltip.as_ref().map(|tooltip| tooltip.text.as_str()),
-        Some("Command palette (Cmd/Ctrl+K)")
+        Some("Back")
     );
 }
 
@@ -894,26 +877,6 @@ fn light_palette_keeps_contrast_and_differs_from_dark() {
     // Selected rows need a visible fill in both themes.
     assert_ne!(light.palette_row_selected, Color32::TRANSPARENT);
     assert_ne!(light.palette_row_hover, Color32::TRANSPARENT);
-}
-
-#[test]
-fn workspace_color_tints_native_chrome_accents() {
-    let mut state = ChromeState::default();
-    let before = state.palette().rail_accent;
-    state.workspaces = vec![WorkspaceInfo {
-        id: 7,
-        name: "Studio".to_string(),
-        icon: WorkspaceIcon::Palette,
-        color: WorkspaceColor::Green,
-        is_default: true,
-        is_active: true,
-    }];
-    state.active_workspace_id = 7;
-
-    let tinted = state.palette();
-    assert_ne!(tinted.rail_accent, before);
-    assert_ne!(tinted.rail_row_active, ChromePalette::DARK.rail_row_active);
-    assert_eq!(tinted.rail_bg, ChromePalette::DARK.rail_bg);
 }
 
 #[test]
@@ -1436,37 +1399,59 @@ fn palette_text_selection_is_deferred_until_input_has_focus() {
 }
 
 #[test]
-fn theme_preference_overrides_live_system_theme() {
-    assert_eq!(
-        effective_theme(ThemePreference::System, ChromeTheme::Light),
-        ChromeTheme::Light
-    );
-    assert_eq!(
-        effective_theme(ThemePreference::Dark, ChromeTheme::Light),
-        ChromeTheme::Dark
-    );
-    assert_eq!(
-        effective_theme(ThemePreference::Light, ChromeTheme::Dark),
-        ChromeTheme::Light
-    );
-
+fn initial_theme_is_selected_once_and_preferences_do_not_track_os_theme() {
     let mut state = ChromeState::default();
-    state.set_system_theme(ChromeTheme::Light);
+    state.set_initial_theme(ChromeTheme::Light);
     assert_eq!(state.theme, ChromeTheme::Light);
 
-    state.set_preferences(BrowserPreferences {
-        theme: ThemePreference::Dark,
-        ..BrowserPreferences::default()
-    });
-    assert_eq!(state.theme, ChromeTheme::Dark);
-    state.set_system_theme(ChromeTheme::Light);
+    // Preferences no longer carry a theme override and cannot switch the
+    // palette polarity; active workspace colour themes the app instead.
+    state.set_preferences(BrowserPreferences::default());
+    assert_eq!(state.theme, ChromeTheme::Light);
+    state.set_initial_theme(ChromeTheme::Dark);
     assert_eq!(state.theme, ChromeTheme::Dark);
 
-    state.set_preferences(BrowserPreferences {
-        theme: ThemePreference::System,
-        ..BrowserPreferences::default()
-    });
-    assert_eq!(state.theme, ChromeTheme::Light);
+    let mut make_workspace = |color: WorkspaceColor| {
+        state.workspaces = vec![WorkspaceInfo {
+            id: 7,
+            name: "Studio".to_string(),
+            icon: WorkspaceIcon::Palette,
+            color,
+            is_default: true,
+            is_active: true,
+        }];
+        state.active_workspace_id = 7;
+        state.palette()
+    };
+    let green_palette = make_workspace(WorkspaceColor::Green);
+    let red_palette = make_workspace(WorkspaceColor::Red);
+    assert_ne!(green_palette.rail_bg, ChromePalette::DARK.rail_bg);
+    assert_ne!(green_palette.menu_bg, ChromePalette::DARK.menu_bg);
+    assert_ne!(green_palette.palette_bg, ChromePalette::DARK.palette_bg);
+    assert_ne!(green_palette.rail_bg, red_palette.rail_bg);
+    assert_ne!(green_palette.menu_bg, red_palette.menu_bg);
+}
+
+#[test]
+fn workspace_color_tints_whole_native_chrome_palette() {
+    let mut state = ChromeState::default();
+    let before = state.palette();
+    state.workspaces = vec![WorkspaceInfo {
+        id: 7,
+        name: "Studio".to_string(),
+        icon: WorkspaceIcon::Palette,
+        color: WorkspaceColor::Green,
+        is_default: true,
+        is_active: true,
+    }];
+    state.active_workspace_id = 7;
+
+    let tinted = state.palette();
+    assert_ne!(tinted.rail_accent, before.rail_accent);
+    assert_ne!(tinted.rail_bg, ChromePalette::DARK.rail_bg);
+    assert_ne!(tinted.menu_bg, ChromePalette::DARK.menu_bg);
+    assert_ne!(tinted.palette_bg, ChromePalette::DARK.palette_bg);
+    assert_ne!(tinted.rail_row_active, ChromePalette::DARK.rail_row_active);
 }
 
 #[test]
@@ -1505,6 +1490,7 @@ fn settings_overlay_is_exclusive_and_dismissable() {
     state.open_settings();
 
     assert!(state.settings_open);
+    assert!(state.has_modal_overlay());
     assert!(state.has_overlay());
     assert!(!state.command_palette_open);
     assert!(state.menu.is_none());
@@ -1730,27 +1716,37 @@ fn downloads_bubble_state_is_exclusive_and_dismissable() {
 }
 
 #[test]
-fn downloads_bubble_anchor_stays_beside_rail_and_inside_the_window() {
+fn downloads_bubble_anchor_opens_under_top_hud_button_and_inside_window() {
     let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
     let size = downloads_bubble_size(screen);
     assert!(size.x.is_finite() && size.y.is_finite());
 
-    let expanded = downloads_bubble_anchor(screen, RAIL_WIDTH_EXPANDED);
-    assert!(expanded.x >= RAIL_WIDTH_EXPANDED);
-    assert!(expanded.y >= screen.top());
-    assert!(expanded.y + size.y <= screen.bottom());
+    let button = egui::Rect::from_min_size(pos2(1164.0, 8.0), vec2(28.0, 28.0));
+    let anchor = downloads_bubble_anchor(screen, Some(button));
+    assert_eq!(anchor.x, button.right() - size.x);
+    assert_eq!(anchor.y, button.bottom() + 6.0);
+    assert!(anchor.x >= screen.left() + 4.0);
+    assert!(anchor.x + size.x <= screen.right() - 4.0 + 0.01);
+    assert!(anchor.y >= screen.top());
+    assert!(anchor.y + size.y <= screen.bottom());
 
-    let collapsed = downloads_bubble_anchor(screen, 44.0);
-    assert!(collapsed.x < expanded.x);
-    assert!(collapsed.x >= 44.0);
+    // Near the right edge the bubble stays clamped inside the window.
+    let edge_button = egui::Rect::from_min_size(pos2(1250.0, 8.0), vec2(28.0, 28.0));
+    let clamped = downloads_bubble_anchor(screen, Some(edge_button));
+    assert!(clamped.x + size.x <= screen.right() - 4.0 + 0.01);
+
+    // Before the first HUD frame, the fallback is in the top-right corner.
+    let fallback = downloads_bubble_anchor(screen, None);
+    assert!(fallback.x > screen.center().x);
+    assert!(fallback.y < screen.center().y);
 
     let small = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(220.0, 180.0));
     let small_size = downloads_bubble_size(small);
-    let anchor = downloads_bubble_anchor(small, RAIL_WIDTH_EXPANDED);
-    assert!(anchor.x >= small.left());
-    assert!(anchor.y >= small.top());
-    assert!(anchor.x + small_size.x <= small.right());
-    assert!(anchor.y + small_size.y <= small.bottom());
+    let small_anchor = downloads_bubble_anchor(small, Some(button));
+    assert!(small_anchor.x >= small.left());
+    assert!(small_anchor.y >= small.top());
+    assert!(small_anchor.x + small_size.x <= small.right() + 0.01);
+    assert!(small_anchor.y + small_size.y <= small.bottom() + 0.01);
 }
 
 #[test]
@@ -1765,9 +1761,10 @@ fn workspace_forms_are_separate_when_creating() {
     };
     let actions = workspace_form_actions(
         Some(&workspace),
-        "asd",
-        WorkspaceIcon::Palette,
-        WorkspaceColor::Green,
+        "Personal",
+        WorkspaceIcon::Work,
+        WorkspaceColor::Blue,
+        false,
         false,
         "Studio",
         WorkspaceIcon::School,
@@ -1787,7 +1784,7 @@ fn workspace_forms_are_separate_when_creating() {
 }
 
 #[test]
-fn workspace_edit_requires_an_explicit_save() {
+fn workspace_edit_autosaves_committed_name_and_appearance_only_when_changed() {
     let workspace = WorkspaceInfo {
         id: 1,
         name: "Personal".to_string(),
@@ -1796,11 +1793,13 @@ fn workspace_edit_requires_an_explicit_save() {
         is_default: true,
         is_active: true,
     };
+    // While typing, nothing is emitted before blur/Enter.
     assert!(workspace_form_actions(
         Some(&workspace),
         "asd",
-        WorkspaceIcon::Palette,
-        WorkspaceColor::Green,
+        WorkspaceIcon::Work,
+        WorkspaceColor::Blue,
+        false,
         false,
         "New workspace",
         WorkspaceIcon::Work,
@@ -1810,12 +1809,14 @@ fn workspace_edit_requires_an_explicit_save() {
     )
     .is_empty());
 
+    // Enter/blur commits the normalized name.
     let actions = workspace_form_actions(
         Some(&workspace),
-        "asd",
-        WorkspaceIcon::Palette,
-        WorkspaceColor::Green,
+        "  asd  ",
+        WorkspaceIcon::Work,
+        WorkspaceColor::Blue,
         true,
+        false,
         "New workspace",
         WorkspaceIcon::Work,
         WorkspaceColor::Blue,
@@ -1827,6 +1828,46 @@ fn workspace_edit_requires_an_explicit_save() {
         vec![UiAction::UpdateWorkspace {
             workspace_id: 1,
             name: "asd".to_string(),
+            icon: WorkspaceIcon::Work,
+            color: WorkspaceColor::Blue,
+        }]
+    );
+
+    // Unchanged commit or blank name normalizing to the same value emits nothing.
+    assert!(workspace_form_actions(
+        Some(&workspace),
+        "Personal",
+        WorkspaceIcon::Work,
+        WorkspaceColor::Blue,
+        true,
+        false,
+        "New workspace",
+        WorkspaceIcon::Work,
+        WorkspaceColor::Blue,
+        false,
+        false,
+    )
+    .is_empty());
+
+    // Icon/accent clicks save immediately but keep the uncommitted name draft out.
+    let actions = workspace_form_actions(
+        Some(&workspace),
+        "typing",
+        WorkspaceIcon::Palette,
+        WorkspaceColor::Green,
+        false,
+        true,
+        "New workspace",
+        WorkspaceIcon::Work,
+        WorkspaceColor::Blue,
+        false,
+        false,
+    );
+    assert_eq!(
+        actions,
+        vec![UiAction::UpdateWorkspace {
+            workspace_id: 1,
+            name: "Personal".to_string(),
             icon: WorkspaceIcon::Palette,
             color: WorkspaceColor::Green,
         }]
@@ -2365,4 +2406,292 @@ fn notification_icon_context_registers_material_symbol_font() {
             '\u{e5cd}',
         )
     }));
+}
+
+#[test]
+fn top_hud_devtools_hud_and_settings_render_at_small_sizes() {
+    let ctx = egui::Context::default();
+    let tiny = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 200.0));
+    let mut state = ChromeState::default();
+    state.omnibox_text =
+        "https://example.com/a/very/long/path/that/must/not/overflow/the/top/hud".to_string();
+    state.tabs = vec![tab(1, "Example", "https://example.com")];
+    state.active_tab_id = Some(1);
+    state.devtools_open = true;
+    state.devtools_height = 180.0;
+    state.workspace_menu_open = true;
+    state.settings_open = true;
+    let mut actions = Vec::new();
+    for _ in 0..3 {
+        clear_textures(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(tiny),
+                ..Default::default()
+            },
+            |ui| {
+                ChromeRenderer::build_top_hud(ui.ctx(), &mut state, &mut actions);
+                ChromeRenderer::build_devtools_hud(ui.ctx(), &mut state, &mut actions);
+                ChromeRenderer::build_workspace_menu(ui.ctx(), &mut state, &mut actions);
+                ChromeRenderer::build_settings(ui.ctx(), &mut state, &mut actions);
+            },
+        );
+    }
+    assert!(actions.is_empty());
+    assert!(state.settings_open);
+}
+
+#[test]
+fn workspace_menu_enter_create_normalizes_blank_names() {
+    let mut state = ChromeState::default();
+    state.workspaces = vec![WorkspaceInfo {
+        id: 1,
+        name: "Personal".to_string(),
+        icon: WorkspaceIcon::Work,
+        color: WorkspaceColor::Blue,
+        is_default: true,
+        is_active: true,
+    }];
+    state.open_workspace_menu();
+    assert!(state.workspace_menu_open);
+    assert!(!state.workspace_menu_creating);
+    state.begin_workspace_menu_create();
+    assert!(state.workspace_menu_creating);
+    state.workspace_new_name_draft = "   ".to_string();
+    let action = UiAction::CreateWorkspace {
+        name: Workspace::normalize_name(&state.workspace_new_name_draft),
+        icon: state.workspace_new_icon_draft,
+        color: state.workspace_new_color_draft,
+    };
+    assert_eq!(
+        action,
+        UiAction::CreateWorkspace {
+            name: Workspace::normalize_name("   "),
+            icon: WorkspaceIcon::default(),
+            color: WorkspaceColor::default(),
+        }
+    );
+    assert_eq!(Workspace::normalize_name("   "), "Personal");
+    state.close_workspace_menu();
+    assert!(!state.workspace_menu_open);
+    assert!(!state.workspace_menu_creating);
+}
+
+#[test]
+fn top_hud_nav_actions_respect_history_and_active_tab_availability() {
+    assert_eq!(
+        ChromeRenderer::top_hud_nav_action(TopHudNav::Back, true, Some(7)),
+        Some(UiAction::GoBack { tab_id: 7 })
+    );
+    assert_eq!(
+        ChromeRenderer::top_hud_nav_action(TopHudNav::Forward, true, Some(7)),
+        Some(UiAction::GoForward { tab_id: 7 })
+    );
+    assert_eq!(
+        ChromeRenderer::top_hud_nav_action(TopHudNav::Reload, true, Some(7)),
+        Some(UiAction::Reload {
+            tab_id: 7,
+            ignore_cache: false,
+        })
+    );
+    assert_eq!(
+        ChromeRenderer::top_hud_nav_action(TopHudNav::Back, false, Some(7)),
+        None
+    );
+    assert_eq!(
+        ChromeRenderer::top_hud_nav_action(TopHudNav::Forward, false, Some(7)),
+        None
+    );
+    assert_eq!(
+        ChromeRenderer::top_hud_nav_action(TopHudNav::Reload, true, None),
+        None
+    );
+    assert_eq!(
+        ChromeRenderer::top_hud_nav_action(TopHudNav::Back, true, None),
+        None
+    );
+}
+
+#[test]
+fn devtools_hud_actions_target_the_active_tab_or_do_nothing() {
+    assert_eq!(
+        ChromeRenderer::devtools_hud_action(DevToolsHudAction::Close, Some(4)),
+        Some(UiAction::CloseDevTools { tab_id: 4 })
+    );
+    assert_eq!(
+        ChromeRenderer::devtools_hud_action(DevToolsHudAction::Detach, Some(4)),
+        Some(UiAction::DetachDevTools { tab_id: 4 })
+    );
+    assert_eq!(
+        ChromeRenderer::devtools_hud_action(DevToolsHudAction::Close, None),
+        None
+    );
+    assert_eq!(
+        ChromeRenderer::devtools_hud_action(DevToolsHudAction::Detach, None),
+        None
+    );
+}
+
+#[test]
+fn workspace_menu_actions_normalize_creation_and_switch_by_id() {
+    assert_eq!(
+        ChromeRenderer::workspace_switch_ui_action(9),
+        UiAction::SwitchWorkspace { workspace_id: 9 }
+    );
+    assert_eq!(
+        ChromeRenderer::workspace_create_ui_action(
+            "   ",
+            WorkspaceIcon::Work,
+            WorkspaceColor::Blue,
+        ),
+        UiAction::CreateWorkspace {
+            name: Workspace::normalize_name("   "),
+            icon: WorkspaceIcon::Work,
+            color: WorkspaceColor::Blue,
+        }
+    );
+    assert_eq!(
+        ChromeRenderer::workspace_create_ui_action(
+            "  Studio  ",
+            WorkspaceIcon::Palette,
+            WorkspaceColor::Purple,
+        ),
+        UiAction::CreateWorkspace {
+            name: "Studio".to_string(),
+            icon: WorkspaceIcon::Palette,
+            color: WorkspaceColor::Purple,
+        }
+    );
+}
+
+#[test]
+fn workspace_menu_escape_and_outside_click_close_it() {
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+    let mut state = ChromeState::default();
+    state.workspace_menu_open = true;
+    let ctx = egui::Context::default();
+    let mut actions = Vec::new();
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    clear_textures(&ctx, raw, |ui| {
+        ChromeRenderer::build_workspace_menu(ui.ctx(), &mut state, &mut actions);
+    });
+    assert!(!state.workspace_menu_open);
+    assert!(actions.is_empty());
+
+    // A click far outside the dropdown card dismisses it without an action.
+    let ctx = egui::Context::default();
+    state.workspace_menu_open = true;
+    for pressed in [true, false] {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos2(10.0, 790.0)),
+                egui::Event::PointerButton {
+                    pos: pos2(10.0, 790.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        clear_textures(&ctx, raw, |ui| {
+            ChromeRenderer::build_workspace_menu(ui.ctx(), &mut state, &mut actions);
+        });
+    }
+    assert!(!state.workspace_menu_open);
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn rail_entries_place_new_tab_and_incognito_after_the_last_tab() {
+    let mut state = ChromeState::default();
+    state.active_workspace_id = 1;
+    assert_eq!(workspace_rail_entries(&state), vec![RailEntry::NewTab]);
+
+    let mut regular = tab(2, "Regular", "https://example.com");
+    regular.is_pinned = false;
+    let mut pinned = tab(1, "Pinned", "https://example.org");
+    pinned.is_pinned = true;
+    let mut other_workspace = tab(3, "Other", "https://other.example");
+    other_workspace.workspace_id = 2;
+    state.tabs = vec![regular, pinned, other_workspace];
+
+    assert_eq!(
+        workspace_rail_entries(&state),
+        vec![
+            RailEntry::Tab(1),
+            RailEntry::PinnedDivider,
+            RailEntry::Tab(2),
+            RailEntry::NewTab,
+        ]
+    );
+
+    // Only unpinned tabs: no divider, and New tab still follows the last tab.
+    state.tabs.retain(|tab| tab.id != 1);
+    assert_eq!(
+        workspace_rail_entries(&state),
+        vec![RailEntry::Tab(2), RailEntry::NewTab]
+    );
+}
+
+#[test]
+fn workspace_icon_and_color_pickers_render_in_menu_and_settings() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 760.0));
+    let mut state = ChromeState::default();
+    state.workspaces = vec![WorkspaceInfo {
+        id: 1,
+        name: "Personal".to_string(),
+        icon: WorkspaceIcon::Work,
+        color: WorkspaceColor::Blue,
+        is_default: true,
+        is_active: true,
+    }];
+    state.active_workspace_id = 1;
+    state.workspace_menu_open = true;
+    state.workspace_menu_creating = true;
+    state.settings_open = true;
+    state.settings_tab = SettingsTab::Workspaces;
+    state.workspace_create_mode = true;
+    let mut actions = Vec::new();
+    for _ in 0..3 {
+        clear_textures(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ChromeRenderer::build_workspace_menu(ui.ctx(), &mut state, &mut actions);
+                ChromeRenderer::build_settings(ui.ctx(), &mut state, &mut actions);
+            },
+        );
+    }
+    // Manage mode renders the existing workspace icon/accent editor.
+    state.workspace_create_mode = false;
+    state.selected_workspace_id = Some(1);
+    for _ in 0..3 {
+        clear_textures(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ChromeRenderer::build_settings(ui.ctx(), &mut state, &mut actions);
+            },
+        );
+    }
+    assert!(actions.is_empty());
 }

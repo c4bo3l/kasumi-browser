@@ -611,6 +611,16 @@ pub enum BrowserEvent {
         tab_id: u64,
         browser: cef::Browser,
     },
+    /// A dedicated docked or windowed DevTools browser was created for a tab.
+    DevToolsCreated {
+        tab_id: u64,
+        browser: cef::Browser,
+    },
+    /// A DevTools browser finished closing (dock close, pop-out, or window X).
+    DevToolsClosed {
+        tab_id: u64,
+        browser_id: Option<i32>,
+    },
     /// A CEF download was accepted and is about to start.
     DownloadStarted(DownloadInfo),
     /// A download item changed state, bytes, speed, or destination. The CEF
@@ -892,6 +902,15 @@ impl std::fmt::Debug for BrowserEvent {
                 .debug_struct("BrowserCreated")
                 .field("tab_id", tab_id)
                 .finish(),
+            Self::DevToolsCreated { tab_id, .. } => f
+                .debug_struct("DevToolsCreated")
+                .field("tab_id", tab_id)
+                .finish(),
+            Self::DevToolsClosed { tab_id, browser_id } => f
+                .debug_struct("DevToolsClosed")
+                .field("tab_id", tab_id)
+                .field("browser_id", browser_id)
+                .finish(),
             Self::DownloadStarted(info) => f
                 .debug_struct("DownloadStarted")
                 .field("id", &info.id)
@@ -1125,6 +1144,14 @@ pub enum UiAction {
     },
     HibernateAllBackground,
     OpenDevTools {
+        tab_id: u64,
+    },
+    /// Close the docked or external DevTools owned by the active tab.
+    CloseDevTools {
+        tab_id: u64,
+    },
+    /// Close the docked DevTools panel and reopen it in its own 960x720 window.
+    DetachDevTools {
         tab_id: u64,
     },
     /// Open the platform print dialog for one tab's live CEF view.

@@ -34,6 +34,22 @@ fn default_search_prefix_matches_home_origin() {
 }
 
 #[test]
+fn hud_and_devtools_geometry_is_sane() {
+    assert_eq!(TOP_HUD_HEIGHT, 44.0);
+    assert_eq!(DEVTOOLS_HEADER_HEIGHT, 32.0);
+    assert!(DEVTOOLS_DEFAULT_HEIGHT > DEVTOOLS_MIN_HEIGHT);
+    assert!(DEVTOOLS_MIN_HEIGHT > DEVTOOLS_HEADER_HEIGHT);
+    assert_eq!(clamp_devtools_height(500.0, 800.0), 500.0);
+    assert_eq!(clamp_devtools_height(10.0, 800.0), DEVTOOLS_MIN_HEIGHT);
+    assert_eq!(
+        clamp_devtools_height(f32::NAN, 800.0),
+        DEVTOOLS_DEFAULT_HEIGHT
+    );
+    assert_eq!(clamp_devtools_height(500.0, 200.0), 156.0);
+    assert_eq!(clamp_devtools_height(500.0, 20.0), 0.0);
+}
+
+#[test]
 fn command_palette_geometry_is_sane() {
     assert_eq!(COMMAND_PALETTE_WIDTH, 560.0);
     assert_eq!(COMMAND_PALETTE_TOP_OFFSET, 72.0);
@@ -43,11 +59,10 @@ fn command_palette_geometry_is_sane() {
 #[test]
 fn default_preferences_match_shipped_behavior() {
     let prefs = BrowserPreferences::default();
-    assert_eq!(prefs.theme, ThemePreference::System);
     assert!(prefs.rail_expanded);
     assert!(prefs.adblock_enabled);
     assert_eq!(prefs.idle_timeout(), TAB_IDLE_TIMEOUT_NORMAL);
-    assert_eq!(prefs.search_engine, SearchEngine::DuckDuckGo);
+    assert_eq!(prefs.search_engine, SearchEngine::Google);
     assert_eq!(prefs.search_url_prefix(), DEFAULT_SEARCH_URL_PREFIX);
     assert_eq!(
         prefs.workspace_startup,
@@ -63,7 +78,6 @@ fn preferences_json_round_trip_and_normalize_values() {
     let downloads = std::env::temp_dir().join("kasumi-downloads");
     let downloads_text = downloads.to_string_lossy().into_owned();
     let prefs = BrowserPreferences {
-        theme: ThemePreference::Light,
         rail_expanded: false,
         adblock_enabled: false,
         idle_timeout_minutes: 500,
@@ -75,7 +89,6 @@ fn preferences_json_round_trip_and_normalize_values() {
     let json = prefs.to_json().unwrap_or_default();
     assert!(json.contains("\"workspace_startup\":\"default_workspace\""));
     let loaded = BrowserPreferences::from_json(&json).unwrap_or_default();
-    assert_eq!(loaded.theme, ThemePreference::Light);
     assert!(!loaded.rail_expanded);
     assert!(!loaded.adblock_enabled);
     assert_eq!(loaded.idle_timeout_minutes, MAX_IDLE_TIMEOUT_MINUTES);

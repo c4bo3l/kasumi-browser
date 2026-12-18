@@ -9,10 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 /// Default landing page URL
-pub const DEFAULT_HOME_URL: &str = "https://duckduckgo.com";
+pub const DEFAULT_HOME_URL: &str = "https://www.google.com";
 
 /// Default omnibox search query prefix
-pub const DEFAULT_SEARCH_URL_PREFIX: &str = "https://duckduckgo.com/?q=";
+pub const DEFAULT_SEARCH_URL_PREFIX: &str = "https://www.google.com/search?q=";
 
 /// Expanded width of the collapsible vertical workspace rail, in logical points.
 pub const RAIL_WIDTH_EXPANDED: f32 = 208.0;
@@ -36,15 +36,17 @@ pub const HISTORY_LOAD_LIMIT: usize = 2000;
 /// from doing thousands of widget allocations on every animation frame.
 pub const HISTORY_VISIBLE_PAGE_SIZE: usize = 100;
 
-/// Height of the transparent native HUD strips painted above the CEF page.
-pub const PAGE_HUD_HEIGHT: f32 = 24.0;
+/// Height of the native top HUD above the CEF page, in logical points.
+pub const TOP_HUD_HEIGHT: f32 = 44.0;
 
-/// Gap between the CEF content edge and a bottom page HUD strip.
-pub const PAGE_HUD_MARGIN: f32 = 10.0;
+/// Height of the docked DevTools header strip inside the bottom panel.
+pub const DEVTOOLS_HEADER_HEIGHT: f32 = 32.0;
 
-/// Widths of the bottom-left and bottom-right page HUD strips.
-pub const PAGE_HUD_LEFT_WIDTH: f32 = 220.0;
-pub const PAGE_HUD_RIGHT_WIDTH: f32 = 188.0;
+/// Default total height of the docked DevTools panel, including its header.
+pub const DEVTOOLS_DEFAULT_HEIGHT: f32 = 320.0;
+
+/// Minimum total height of the docked DevTools panel, including its header.
+pub const DEVTOOLS_MIN_HEIGHT: f32 = 140.0;
 
 /// SQLite key under which the full preferences JSON document is stored.
 pub const PREFERENCES_DB_KEY: &str = "browser_preferences";
@@ -52,21 +54,6 @@ pub const PREFERENCES_DB_KEY: &str = "browser_preferences";
 /// Range accepted by the hibernation timeout setting.
 pub const MIN_IDLE_TIMEOUT_MINUTES: u32 = 1;
 pub const MAX_IDLE_TIMEOUT_MINUTES: u32 = 60;
-
-/// Whether the browser follows the OS appearance or forces one appearance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThemePreference {
-    System,
-    Light,
-    Dark,
-}
-
-impl Default for ThemePreference {
-    fn default() -> Self {
-        Self::System
-    }
-}
 
 /// Search provider used for omnibox text that is not a URL or domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,8 +77,8 @@ impl SearchEngine {
 
     pub fn search_url_prefix(self) -> &'static str {
         match self {
-            Self::DuckDuckGo => DEFAULT_SEARCH_URL_PREFIX,
-            Self::Google => "https://www.google.com/search?q=",
+            Self::DuckDuckGo => "https://duckduckgo.com/?q=",
+            Self::Google => DEFAULT_SEARCH_URL_PREFIX,
             Self::Bing => "https://www.bing.com/search?q=",
         }
     }
@@ -100,8 +87,8 @@ impl SearchEngine {
     /// changing the default search engine changes both search and new tabs.
     pub fn home_url(self) -> &'static str {
         match self {
-            Self::DuckDuckGo => DEFAULT_HOME_URL,
-            Self::Google => "https://www.google.com",
+            Self::DuckDuckGo => "https://duckduckgo.com",
+            Self::Google => DEFAULT_HOME_URL,
             Self::Bing => "https://www.bing.com",
         }
     }
@@ -109,7 +96,7 @@ impl SearchEngine {
 
 impl Default for SearchEngine {
     fn default() -> Self {
-        Self::DuckDuckGo
+        Self::Google
     }
 }
 
@@ -370,7 +357,6 @@ impl WorkspaceStartupBehavior {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowserPreferences {
-    pub theme: ThemePreference,
     pub rail_expanded: bool,
     pub adblock_enabled: bool,
     pub idle_timeout_minutes: u32,
@@ -386,7 +372,6 @@ pub struct BrowserPreferences {
 impl Default for BrowserPreferences {
     fn default() -> Self {
         Self {
-            theme: ThemePreference::default(),
             rail_expanded: true,
             adblock_enabled: true,
             idle_timeout_minutes: 10,
@@ -690,6 +675,24 @@ pub fn rail_width(expanded: bool) -> f32 {
     } else {
         RAIL_WIDTH_COLLAPSED
     }
+}
+
+/// Clamp the docked DevTools panel height so it always fits below the top HUD
+/// while keeping the minimum usable view height whenever the window allows it.
+pub fn clamp_devtools_height(requested: f32, logical_height: f32) -> f32 {
+    let height = if logical_height.is_finite() {
+        logical_height.max(0.0)
+    } else {
+        0.0
+    };
+    let available = (height - TOP_HUD_HEIGHT).max(0.0);
+    let requested = if requested.is_finite() {
+        requested
+    } else {
+        DEVTOOLS_DEFAULT_HEIGHT
+    };
+    let min = DEVTOOLS_MIN_HEIGHT.min(available);
+    requested.clamp(min, available)
 }
 
 #[cfg(test)]

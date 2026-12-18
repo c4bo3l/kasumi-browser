@@ -222,6 +222,73 @@ wrap_life_span_handler! {
     }
 }
 
+// Lifecycle bridge for the dedicated DevTools browser created by
+// `show_dev_tools`. It reports creation/close over the lock-free channel
+// and detaches the docked native view during `do_close`, matching the tab
+// browser teardown contract.
+wrap_life_span_handler! {
+    pub struct DevToolsLifeSpanHandler {
+        tab_id: u64,
+        event_sender: BrowserEventSender,
+    }
+
+    impl LifeSpanHandler {
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                let _ = self.event_sender.send(BrowserEvent::DevToolsCreated {
+                    tab_id: self.tab_id,
+                    browser: browser.clone(),
+                });
+            }
+        }
+
+        fn do_close(&self, _browser: Option<&mut Browser>) -> i32 {
+            // CEF creates Chrome-style DevTools windows itself (Alloy style
+            // is not supported for DevTools). Let CEF run its normal window
+            // close path so the NSWindow/HWND and browser are destroyed
+            // together, including when a docked child window is closed.
+            tracing::info!("CEF do_close for DevTools of tab {}", self.tab_id);
+            0
+        }
+
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            let browser_id = browser.as_ref().map(|browser| browser.identifier());
+            tracing::info!(
+                "CEF on_before_close for DevTools of tab {} (browser id {:?})",
+                self.tab_id,
+                browser_id
+            );
+            let _ = self.event_sender.send(BrowserEvent::DevToolsClosed {
+                tab_id: self.tab_id,
+                browser_id,
+            });
+        }
+    }
+}
+
+// Minimal client passed to `BrowserHost::show_dev_tools`. Only lifecycle
+// events are needed so Kasumi can host the docked native view and track
+// pop-out/closures without touching page request handlers.
+wrap_client! {
+    pub struct DevToolsClient {
+        life_span_handler: LifeSpanHandler,
+    }
+
+    impl Client {
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(self.life_span_handler.clone())
+        }
+    }
+}
+
+/// Build the dedicated client for a tab's docked or popped-out DevTools
+/// browser. Events carry the owning tab id and the same lock-free sender used
+/// by normal tab browsers.
+pub fn create_dev_tools_client(tab_id: u64, event_sender: BrowserEventSender) -> Client {
+    let life_span_handler = DevToolsLifeSpanHandler::new(tab_id, event_sender);
+    DevToolsClient::new(life_span_handler.into())
+}
+
 /// Monotonic ids for media-access prompts. CEF handlers are per browser, so a
 /// process-wide counter is the simplest way to keep concurrent prompts distinct
 /// without sharing any mutable state across Chromium threads.
