@@ -188,6 +188,26 @@ fn private_temp_directories_are_unique_and_private() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[cfg(unix)]
+#[test]
+fn create_private_dir_all_rejects_symlinked_leaf_directory() {
+    let base = create_private_temp_dir_in(&std::env::temp_dir(), "kasumi-private-dir-test")
+        .expect("create fixture base");
+    let target = base.join("target");
+    std::fs::create_dir(&target).expect("create target");
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+    assert!(
+        create_private_dir_all(&link).is_err(),
+        "symlinked private directory must be rejected"
+    );
+    assert!(std::fs::symlink_metadata(&link)
+        .expect("symlink remains")
+        .file_type()
+        .is_symlink());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn search_engines_have_distinct_query_prefixes_and_homepages() {
     let prefixes: Vec<_> = SearchEngine::ALL

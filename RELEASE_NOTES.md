@@ -4,6 +4,32 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.22.1 — Unreleased
+
+### Security
+
+- Fail closed whenever an incognito CEF request context is unavailable instead of passing `None` to CEF's persistent global context; keep the private context alive until queued private download events drain.
+- Hardened storage and import boundaries: private `0600` SQLite database/sidecar permissions, exclusive `0600` export file creation that refuses symlink overwrites and existing files, bounded untrusted profile file copies/reads, absolute `/usr/bin/plutil --` invocation, validated absolute profile environment paths, and symlink rejection when creating private directories.
+- Moved the adblocker's top-level document URL read off CEF UI objects on the IO-thread `ResourceRequestHandler` via a UI-maintained per-tab URL snapshot.
+- Rejected `javascript:`/`vbscript:` omnibox and bookmark URLs, sanitized/bounded rich-find and toast text, validated overlay favicon dimensions/byte lengths, and made the notification shim marker non-preemptible.
+- Fixed native menu Objective-C method signatures/type encodings, macOS background pointer polling focus theft, forced CEF teardown/exit status on event-loop errors, and symlink-safe Linux helper ownership setup.
+
+### Fixed
+
+- Fixed Settings workspace editor corruption after create/delete, display picker double-click selection and origin display, HUD copy-URL source, private bookmark folder filtering, active download "Remove info" availability, command-palette/workspace-menu scrolling, expanded-rail tooltips, and stale favicon texture refresh.
+- Fixed tab lifecycle and ordering issues: second-workspace pinning, active browserless navigation/queued spawn replacement, background/blank-frame navigation retries, stale browser-close handling, print callback cancel/drain on shutdown, reopen-closed fallback workspace, and empty display-picker rejection.
+- Fixed download finalization path reservation, failed HEAD probe total handling, pre-validation download event emission, and coalesced document-title history updates without incrementing visit counts.
+- Propagated SQLite session/workspace save errors with rollback, removed runtime SQLite worker `.expect()` panics, refreshed bundle target paths and plist key validation, and corrected Windows resource compiler invocation from `OUT_DIR`.
+- Bumped the package, bundle, canonical spec, docs, and installer default version from `0.22.0` to `0.22.1`.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo check --lib --bins --tests --offline`
+- `cargo test --all-targets --offline` (435 lib tests, 21 bundle tests); Linux support is not available yet and the deferred Linux launch gate, `chrome-sandbox` `root:root` mode `4755` preflight, X11/XWayland groundwork, and staging documentation invariants remain passing.
+
+---
+
 ## v0.22.0 — Unreleased
 
 ### Security

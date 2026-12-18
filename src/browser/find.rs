@@ -16,7 +16,7 @@ use serde_json::json;
 pub const FIND_RESULT_CONSOLE_PREFIX: &str = "__KASUMI_FIND_RESULT__:";
 /// Upper bound for a console control payload before serde is allowed to build
 /// strings from it. The shim itself emits at most 80 snippets.
-const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 
 /// JSON payload emitted by the renderer shim.
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -128,8 +128,14 @@ pub fn parse_close_message(message: &str) -> Option<NotificationClosePayload> {
 /// event handlers, and `close()` semantics pages rely on.
 pub const RENDERER_SHIM: &str = r#"
 (() => {
-  if (window.__kasumiNotificationShim) return;
-  window.__kasumiNotificationShim = 1;
+  try {
+    Object.defineProperty(window, '__kasumiNotificationShim', {
+      value: true,
+      configurable: false,
+      enumerable: false,
+      writable: false
+    });
+  } catch (_) {}
 
   const PERMISSION_PREFIX = '__KASUMI_NOTIFICATION_PERMISSION__:';
   const SHOW_PREFIX = '__KASUMI_NOTIFICATION_SHOW__:';

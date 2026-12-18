@@ -454,6 +454,100 @@ fn visits_increment_count_and_preserve_title_when_blank() {
 }
 
 #[test]
+fn update_history_title_does_not_increment_visits() {
+    let (path, mut conn) = fresh_db("update-title");
+    apply_command(
+        &mut conn,
+        DbCommand::RecordVisit {
+            url: "https://example.com/page".to_string(),
+            title: "Loading".to_string(),
+        },
+    );
+    apply_command(
+        &mut conn,
+        DbCommand::UpdateHistoryTitle {
+            url: "https://example.com/page".to_string(),
+            title: "Final title".to_string(),
+        },
+    );
+    let (title, count): (String, i64) = conn
+        .query_row(
+            "SELECT title, visit_count FROM history WHERE url = ?1",
+            params!["https://example.com/page"],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("history row");
+    assert_eq!(title, "Final title");
+    assert_eq!(count, 1);
+    drop(conn);
+    remove_test_db(&path);
+}
+
+#[test]
+fn save_workspaces_rolls_back_when_a_row_fails() {
+    let (path, mut conn) = fresh_db("workspace-rollback");
+    apply_command(
+        &mut conn,
+        DbCommand::SaveWorkspaces {
+            workspaces: vec![
+                Workspace {
+                    id: 2,
+                    name: "Duplicate".to_string(),
+                    icon: WorkspaceIcon::Work,
+                    color: WorkspaceColor::Blue,
+                    is_default: false,
+                    is_active: true,
+                },
+                Workspace {
+                    id: 3,
+                    name: "Duplicate".to_string(),
+                    icon: WorkspaceIcon::Code,
+                    color: WorkspaceColor::Purple,
+                    is_default: true,
+                    is_active: false,
+                },
+            ],
+        },
+    );
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM workspaces", [], |row| row.get(0))
+        .expect("workspace count");
+    assert_eq!(count, 1, "failed save must roll back without deleting rows");
+    let name: String = conn
+        .query_row("SELECT name FROM workspaces WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("default workspace intact");
+    assert_eq!(name, "Personal");
+    drop(conn);
+    remove_test_db(&path);
+}
+
+#[cfg(unix)]
+#[test]
+fn init_db_restricts_database_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let (path, conn) = fresh_db("private-mode");
+    for suffix in ["", "-wal", "-shm"] {
+        let mut candidate = path.as_os_str().to_os_string();
+        candidate.push(suffix);
+        let candidate = PathBuf::from(candidate);
+        if let Ok(metadata) = std::fs::metadata(&candidate) {
+            let mode = metadata.permissions().mode() & 0o077;
+            assert_eq!(
+                mode,
+                0,
+                "{} must not be group/world accessible",
+                candidate.display()
+            );
+        }
+    }
+    drop(conn);
+    remove_test_db(&path);
+}
+
+#[cfg(unix)]
+#[test]
 fn init_db_never_chmods_an_existing_parent_directory() {
     #[cfg(unix)]
     {
@@ -498,7 +592,9 @@ fn init_db_never_chmods_an_existing_parent_directory() {
 #[test]
 fn worker_flush_wal_acknowledges_checkpoint_result() {
     let path = test_db_path("worker-flush");
-    let handle = StorageManager::new(path.clone()).start_worker();
+    let handle = StorageManager::new(path.clone())
+        .start_worker()
+        .expect("worker should start");
     handle.record_visit("https://flush.example/".to_string(), "Flush".to_string());
     let result = handle.flush_wal_blocking(std::time::Duration::from_secs(5));
     assert!(

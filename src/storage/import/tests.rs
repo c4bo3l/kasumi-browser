@@ -6,7 +6,7 @@ use super::{
 };
 use rusqlite::Connection;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -118,7 +118,7 @@ fn canceled_report_is_not_a_success() {
 #[test]
 fn imported_data_reports_emptiness() {
     assert!(ImportedBrowserData::default().is_empty());
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     let mut data = ImportedBrowserData::default();
     push_visit(
         &mut data.history,
@@ -271,7 +271,7 @@ fn chromium_profile_dirs_lists_default_and_profile_entries_only() {
 #[test]
 fn push_visit_deduplicates_accumulates_and_bounds_history() {
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     push_visit(
         &mut out,
         &mut seen,

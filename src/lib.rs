@@ -589,39 +589,43 @@ fn setup_mac_application() {
         }
     }
 
-    extern "C" fn menu_new_tab(_this: *mut c_void, _cmd: *mut c_void) {
+    extern "C" fn menu_new_tab(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_void) {
         send_menu_shortcut(BrowserShortcut::NewTab);
     }
 
-    extern "C" fn menu_new_incognito_window(_this: *mut c_void, _cmd: *mut c_void) {
+    extern "C" fn menu_new_incognito_window(
+        _this: *mut c_void,
+        _cmd: *mut c_void,
+        _sender: *mut c_void,
+    ) {
         send_menu_shortcut(BrowserShortcut::NewPrivateWindow);
     }
 
-    extern "C" fn menu_close_tab(_this: *mut c_void, _cmd: *mut c_void) {
+    extern "C" fn menu_close_tab(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_void) {
         send_menu_shortcut(BrowserShortcut::CloseTab);
     }
 
-    extern "C" fn menu_open_settings(_this: *mut c_void, _cmd: *mut c_void) {
+    extern "C" fn menu_open_settings(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_void) {
         send_menu_shortcut(BrowserShortcut::OpenSettings);
     }
 
-    extern "C" fn menu_open_downloads(_this: *mut c_void, _cmd: *mut c_void) {
+    extern "C" fn menu_open_downloads(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_void) {
         send_menu_shortcut(BrowserShortcut::OpenDownloads);
     }
 
-    extern "C" fn menu_open_bookmarks(_this: *mut c_void, _cmd: *mut c_void) {
+    extern "C" fn menu_open_bookmarks(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_void) {
         send_menu_shortcut(BrowserShortcut::OpenBookmarkManager);
     }
 
-    extern "C" fn menu_open_history(_this: *mut c_void, _cmd: *mut c_void) {
+    extern "C" fn menu_open_history(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_void) {
         send_menu_shortcut(BrowserShortcut::OpenHistory);
     }
 
-    extern "C" fn menu_print(_this: *mut c_void, _cmd: *mut c_void) {
+    extern "C" fn menu_print(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_void) {
         send_menu_shortcut(BrowserShortcut::Print);
     }
 
-    extern "C" fn menu_quit(_this: *mut c_void, _cmd: *mut c_void) {
+    extern "C" fn menu_quit(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_void) {
         send_menu_shortcut(BrowserShortcut::Quit);
     }
 
@@ -648,14 +652,15 @@ fn setup_mac_application() {
 
             // Target/action selectors for the native macOS File menu. The menu
             // is installed later, once the winit event loop proxy is ready.
-            let register_action = |name: &str, imp: extern "C" fn(*mut c_void, *mut c_void)| {
-                let sel = objc2::runtime::Sel::register(
-                    CString::new(name).unwrap_or_default().as_c_str(),
-                );
-                let types = CString::new("v@:").unwrap_or_default();
-                let imp: unsafe extern "C-unwind" fn() = std::mem::transmute(imp as *const ());
-                objc2::ffi::class_addMethod(cls_mut, sel, imp, types.as_ptr());
-            };
+            let register_action =
+                |name: &str, imp: extern "C" fn(*mut c_void, *mut c_void, *mut c_void)| {
+                    let sel = objc2::runtime::Sel::register(
+                        CString::new(name).unwrap_or_default().as_c_str(),
+                    );
+                    let types = CString::new("v@:@").unwrap_or_default();
+                    let imp: unsafe extern "C-unwind" fn() = std::mem::transmute(imp as *const ());
+                    objc2::ffi::class_addMethod(cls_mut, sel, imp, types.as_ptr());
+                };
             register_action("kasumiNewTab:", menu_new_tab);
             register_action("kasumiNewIncognitoWindow:", menu_new_incognito_window);
             register_action("kasumiCloseTab:", menu_close_tab);
@@ -1346,6 +1351,9 @@ impl KasumiBrowserHandler {
         let Some(window) = self.window.clone() else {
             return;
         };
+        if self.shutdown_requested || !app_is_active() || window.is_visible() == Some(false) {
+            return;
+        }
         let position = native_pointer_position(&window);
         if position == self.last_native_pointer {
             return;
@@ -1492,7 +1500,9 @@ impl KasumiBrowserHandler {
             // `winit::Window::set_visible(true)` maps to
             // `makeKeyAndOrderFront:` on macOS. Re-focus the browser so the
             // page keeps keyboard input while the tooltip floats above it.
-            main.focus_window();
+            if app_is_active() {
+                main.focus_window();
+            }
             self.tooltip_visible = true;
             tracing::debug!(
                 "Showing tooltip overlay at ({:.0}, {:.0}) size {:?}",
@@ -2245,7 +2255,18 @@ fn open_download_path(path: &str, reveal: bool) {
         system_root.as_deref(),
     );
     match Command::new(&launch.program).args(&launch.args).spawn() {
-        Ok(_) => {}
+        Ok(mut child) => {
+            // Reap the launcher off the UI thread so repeated Open/Reveal
+            // actions do not accumulate zombie processes.
+            if let Err(error) = std::thread::Builder::new()
+                .name("kasumi-download-opener".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                })
+            {
+                tracing::warn!("Could not start download opener reaper: {error}");
+            }
+        }
         Err(error) => tracing::warn!(
             "Could not open download {path} with {}: {error}",
             launch.program
@@ -2394,7 +2415,13 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         tracing::info!("CEF content rect (logical): {:?}", rect);
 
         let storage_mgr = StorageManager::new(db_path.clone());
-        let storage_handle = storage_mgr.start_worker();
+        let storage_handle = match storage_mgr.start_worker() {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.fail_startup(&format!("Failed to start SQLite worker: {error}"));
+                return;
+            }
+        };
         let restored_tabs = StorageManager::load_session(&db_path).unwrap_or_default();
         let restored_workspaces = StorageManager::load_workspaces(&db_path).unwrap_or_default();
         let restored_bookmarks = StorageManager::load_bookmarks(&db_path).unwrap_or_default();
@@ -2474,6 +2501,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                     let mut actions = Vec::new();
                     self.chrome_state.dismiss_permission_prompt(&mut actions);
                     self.chrome_state.dismiss_print_dialog(&mut actions);
+                    self.chrome_state.dismiss_display_media_picker(&mut actions);
                     if actions.is_empty() {
                         self.chrome_state.close_active_overlay();
                     } else {
@@ -3240,12 +3268,13 @@ fn prepare_runtime_data_dir(
 ) -> Result<PathBuf, String> {
     match resolved {
         Some(directory) => {
-            create_private_dir_all(&directory).map_err(|error| {
-                format!(
-                    "cannot create application data directory {}: {error}",
+            if let Err(error) = create_private_dir_all(&directory) {
+                tracing::warn!(
+                    "Cannot create application data directory {}: {error}; using private fallback",
                     directory.display()
-                )
-            })?;
+                );
+                return fallback();
+            }
             Ok(directory)
         }
         None => fallback(),
@@ -4185,11 +4214,6 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
     }
     tracing::info!("CEF initialized successfully");
 
-    // macOS: pump CEF from a main-thread run-loop timer, outside winit's
-    // single-entry event handler. This timer is invalidated before shutdown.
-    #[cfg(target_os = "macos")]
-    let cef_pump_timer = CefPumpTimer::start();
-
     // ── 6. Run winit event loop (wgpu initializes once the window surface exists)
     #[cfg(target_os = "linux")]
     let event_loop_result = {
@@ -4210,10 +4234,21 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
         Err(e) => {
             tracing::error!("Failed to create event loop: {}", e);
             persist_fatal_startup_error(&format!("Failed to create event loop: {e}"));
+            #[cfg(target_os = "macos")]
+            {
+                CEF_PUMP_ENABLED.store(false, Ordering::Release);
+                neutralize_mac_occlusion_updates();
+            }
             cef::shutdown();
             std::process::exit(1);
         }
     };
+
+    // macOS: pump CEF from a main-thread run-loop timer, outside winit's
+    // single-entry event handler. Install it only after the event loop exists
+    // so a failed build cannot leave a reentrant pump during shutdown.
+    #[cfg(target_os = "macos")]
+    let cef_pump_timer = CefPumpTimer::start();
 
     #[cfg(target_os = "macos")]
     if SHUTDOWN_PROXY.set(event_loop.create_proxy()).is_err() {
@@ -4228,9 +4263,13 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
     let mut handler = KasumiBrowserHandler::new();
     handler.wake_proxy = Some(WakeProxy(event_loop.create_proxy()));
 
-    if let Err(e) = event_loop.run_app(&mut handler) {
-        tracing::error!("Event loop error: {}", e);
-    }
+    let run_error = match event_loop.run_app(&mut handler) {
+        Ok(()) => None,
+        Err(error) => {
+            tracing::error!("Event loop error: {}", error);
+            Some(error)
+        }
+    };
 
     // macOS CEF shutdown already ran in about_to_wait while winit's run-loop
     // observers were still alive. Leak the timer so its destructor cannot touch
@@ -4244,7 +4283,24 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
         cef::shutdown();
     }
 
-    let exit_status = handler.exit_status();
+    // If the event loop returned early (error before the deferred shutdown
+    // path), flush persistence and finish CEF teardown rather than exiting with
+    // a live CEF instance and a success status.
+    #[cfg(target_os = "macos")]
+    if !CEF_SHUTDOWN_DONE.load(Ordering::Acquire) {
+        if let Some(storage) = handler.storage_handle.as_ref() {
+            let _ = storage.flush_wal_blocking(std::time::Duration::from_secs(5));
+        }
+        CEF_PUMP_ENABLED.store(false, Ordering::Release);
+        neutralize_mac_occlusion_updates();
+        cef::shutdown();
+        CEF_SHUTDOWN_DONE.store(true, Ordering::Release);
+    }
+
+    let mut exit_status = handler.exit_status();
+    if run_error.is_some() {
+        exit_status = 1;
+    }
     if exit_status != 0 {
         tracing::error!("Kasumi Browser exiting with status {exit_status} after startup failure");
     } else {

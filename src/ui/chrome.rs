@@ -987,6 +987,7 @@ pub struct DisplayMediaSource {
 pub struct DisplayMediaPicker {
     pub tab_id: u64,
     pub token: String,
+    pub origin: String,
     pub sources: Vec<DisplayMediaSource>,
 }
 
@@ -1375,7 +1376,10 @@ impl ChromeState {
         let name = if notification.file_name.trim().is_empty() {
             "download".to_string()
         } else {
-            notification.file_name
+            sanitize_chrome_text(notification.file_name.trim())
+                .chars()
+                .take(80)
+                .collect()
         };
         match notification.kind {
             DownloadNotificationKind::Completed => self.show_toast(
@@ -1627,6 +1631,7 @@ impl ChromeState {
         self.command_palette_select_all_requested = false;
         self.close_tab_menu();
         self.tooltip = None;
+        self.settings_open = false;
         self.bookmark_manager_open = false;
         self.history_open = false;
         self.downloads_open = false;
@@ -2266,17 +2271,16 @@ impl TransparentTarget {
     ) -> OverlayPaintOutcome {
         let width = self.width;
         let height = self.height;
+        // Before reading the viewport, flush any pending readback. If it is
+        // still in flight, retry; if it completed, continue and render the
+        // current frame's shapes rather than silently dropping them.
         #[cfg(windows)]
         {
             let target = match &mut self.backend {
                 TransparentTargetBackend::Layered(target) => target,
             };
-            if target.has_pending() {
-                return if target.poll_pending(device, width, height) {
-                    OverlayPaintOutcome::Presented
-                } else {
-                    OverlayPaintOutcome::Retry
-                };
+            if target.has_pending() && !target.poll_pending(device, width, height) {
+                return OverlayPaintOutcome::Retry;
             }
         }
         let screen_descriptor = ScreenDescriptor {
@@ -2751,7 +2755,28 @@ mod windows_layered {
 // ChromeRenderer
 // ---------------------------------------------------------------------------
 
-/// Owns the wgpu surface + egui renderer for the native browser chrome.
+/// Cached egui texture for one favicon URL plus a content fingerprint so a
+/// reload that reuses the same URL with different pixels refreshes the image.
+struct CachedFavicon {
+    texture: egui::TextureHandle,
+    fingerprint: u64,
+}
+
+fn favicon_fingerprint(favicon: &Favicon) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in (favicon.width)
+        .to_le_bytes()
+        .into_iter()
+        .chain(favicon.height.to_le_bytes())
+        .chain(favicon.rgba.iter().copied())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Cached egui textures keyed by favicon URL.
 pub struct ChromeRenderer {
     surface: wgpu::Surface<'static>,
     device: Arc<wgpu::Device>,
@@ -2762,7 +2787,7 @@ pub struct ChromeRenderer {
     /// Tracks raw input state across frames.
     egui_state: egui_winit::State,
     /// Cached egui textures keyed by favicon URL.
-    favicon_textures: HashMap<String, egui::TextureHandle>,
+    favicon_textures: HashMap<String, CachedFavicon>,
     /// Max texture dimension for this adapter; used to clamp surface size.
     max_texture_dim: u32,
     /// Next instant at which egui requested a repaint (e.g. loading spinner).
@@ -3023,6 +3048,29 @@ impl ChromeRenderer {
         actions
     }
 
+    /// Validate a downloaded favicon before handing it to egui, whose
+    /// `ColorImage::from_rgba_unmultiplied` asserts a matching byte length.
+    fn validated_favicon_image(favicon: &Favicon) -> Option<egui::ColorImage> {
+        if favicon.width == 0
+            || favicon.height == 0
+            || favicon.rgba.is_empty()
+            || favicon.width > 512
+            || favicon.height > 512
+        {
+            return None;
+        }
+        let expected_len = (favicon.width as usize)
+            .checked_mul(favicon.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))?;
+        if expected_len != favicon.rgba.len() {
+            return None;
+        }
+        Some(egui::ColorImage::from_rgba_unmultiplied(
+            [favicon.width as usize, favicon.height as usize],
+            &favicon.rgba[..],
+        ))
+    }
+
     /// Install any newly downloaded favicon bitmaps into the egui texture cache.
     fn sync_favicon_textures(&mut self, state: &ChromeState) {
         let mut live_urls = HashSet::new();
@@ -3031,34 +3079,30 @@ impl ChromeRenderer {
             let Some(favicon) = &tab.favicon else {
                 continue;
             };
-            if favicon.width == 0
-                || favicon.height == 0
-                || favicon.rgba.is_empty()
-                || favicon.width > 512
-                || favicon.height > 512
+            let Some(image) = Self::validated_favicon_image(favicon) else {
+                continue;
+            };
+
+            live_urls.insert(favicon.url.clone());
+            let fingerprint = favicon_fingerprint(favicon);
+            if self
+                .favicon_textures
+                .get(&favicon.url)
+                .is_some_and(|cached| cached.fingerprint == fingerprint)
             {
                 continue;
             }
-            let expected_len = (favicon.width as usize)
-                .checked_mul(favicon.height as usize)
-                .and_then(|pixels| pixels.checked_mul(4));
-            if expected_len != Some(favicon.rgba.len()) {
-                continue;
-            }
 
-            live_urls.insert(favicon.url.clone());
-            if self.favicon_textures.contains_key(&favicon.url) {
-                continue;
-            }
-
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [favicon.width as usize, favicon.height as usize],
-                &favicon.rgba[..],
-            );
             let texture =
                 self.egui_ctx
                     .load_texture(favicon.url.clone(), image, TextureOptions::LINEAR);
-            self.favicon_textures.insert(favicon.url.clone(), texture);
+            self.favicon_textures.insert(
+                favicon.url.clone(),
+                CachedFavicon {
+                    texture,
+                    fingerprint,
+                },
+            );
         }
 
         self.favicon_textures
@@ -3625,12 +3669,14 @@ impl ChromeRenderer {
                                 palette.text,
                             );
                             if copy_response.clicked() {
-                                ctx.copy_text(state.omnibox_text.clone());
-                                state.show_toast(
-                                    ToastKind::Success,
-                                    "Copied",
-                                    "Link copied to clipboard",
-                                );
+                                if let Some(url) = state.active_url() {
+                                    ctx.copy_text(url);
+                                    state.show_toast(
+                                        ToastKind::Success,
+                                        "Copied",
+                                        "Link copied to clipboard",
+                                    );
+                                }
                             }
                             Self::set_hud_tooltip(
                                 ctx,
@@ -4230,11 +4276,21 @@ impl ChromeRenderer {
                                 .color(palette.text_strong),
                         );
                         ui.label(
-                            RichText::new(
-                                "Kasumi sends the selected display or window to the site.",
-                            )
-                            .size(10.0)
-                            .color(palette.palette_subtext),
+                            RichText::new("Choose what to share for the requesting site.")
+                                .size(10.0)
+                                .color(palette.palette_subtext),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Requested by {}",
+                                if picker.origin.is_empty() {
+                                    "an unknown page"
+                                } else {
+                                    picker.origin.as_str()
+                                }
+                            ))
+                            .size(10.5)
+                            .color(palette.text_strong),
                         );
                         ui.add_space(10.0);
                         ui.separator();
@@ -4304,9 +4360,15 @@ impl ChromeRenderer {
                 device_id: None,
             });
         } else if share_clicked || ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let chosen = state
+                .display_media_selection
+                .min(picker.sources.len().saturating_sub(1));
             actions.push(UiAction::ResolveDisplayMediaPicker {
                 token,
-                device_id: Some(picker.sources[selected].device_id.clone()),
+                device_id: picker
+                    .sources
+                    .get(chosen)
+                    .map(|source| source.device_id.clone()),
             });
         } else if ctx.input(|i| {
             command_palette_click_outside(
@@ -4595,47 +4657,72 @@ impl ChromeRenderer {
                                     .size(12.0),
                             );
                         } else {
-                            for (index, item) in items.iter().enumerate() {
-                                let selected = index == state.command_selection;
-                                let (row_rect, row_resp) = ui.allocate_exact_size(
-                                    vec2(palette_width - 28.0, 34.0),
-                                    egui::Sense::click(),
-                                );
-                                let fill = palette_row_fill(palette, selected, row_resp.hovered());
-                                ui.painter()
-                                    .rect_filled(row_rect, CornerRadius::same(6), fill);
+                            let max_height = (screen.height() - palette_y - 140.0).max(120.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("kasumi_command_palette_items")
+                                .max_height(max_height)
+                                .show(ui, |ui| {
+                                    for (index, item) in items.iter().enumerate() {
+                                        let selected = index == state.command_selection;
+                                        let (row_rect, row_resp) = ui.allocate_exact_size(
+                                            vec2(palette_width - 28.0, 34.0),
+                                            egui::Sense::click(),
+                                        );
+                                        if selected {
+                                            ui.scroll_to_rect(row_rect, Some(Align::Center));
+                                        }
+                                        let fill =
+                                            palette_row_fill(palette, selected, row_resp.hovered());
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            CornerRadius::same(6),
+                                            fill,
+                                        );
 
-                                // Lay the labels out *inside* the allocated row.
-                                // Adding them after `allocate_exact_size` would
-                                // place them below the highlight rect.
-                                ui.scope_builder(UiBuilder::new().max_rect(row_rect), |ui| {
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            RichText::new(item.icon)
-                                                .font(FontId::new(16.0, FontFamily::Proportional))
-                                                .color(palette.text_strong),
+                                        // Lay the labels out *inside* the allocated row.
+                                        // Adding them after `allocate_exact_size` would
+                                        // place them below the highlight rect.
+                                        ui.scope_builder(
+                                            UiBuilder::new().max_rect(row_rect),
+                                            |ui| {
+                                                ui.with_layout(
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.add_space(8.0);
+                                                        ui.label(
+                                                            RichText::new(item.icon)
+                                                                .font(FontId::new(
+                                                                    16.0,
+                                                                    FontFamily::Proportional,
+                                                                ))
+                                                                .color(palette.text_strong),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            RichText::new(&item.label)
+                                                                .size(12.0)
+                                                                .color(palette.text_strong),
+                                                        );
+                                                        ui.add_space(8.0);
+                                                        ui.label(
+                                                            RichText::new(truncate_title(
+                                                                &item.subtitle,
+                                                                38,
+                                                            ))
+                                                            .size(10.0)
+                                                            .color(palette.palette_subtext),
+                                                        );
+                                                    },
+                                                );
+                                            },
                                         );
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(&item.label)
-                                                .size(12.0)
-                                                .color(palette.text_strong),
-                                        );
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            RichText::new(truncate_title(&item.subtitle, 38))
-                                                .size(10.0)
-                                                .color(palette.palette_subtext),
-                                        );
-                                    });
+
+                                        if row_resp.clicked() {
+                                            apply_command_item(&item.action, state, actions);
+                                            executed = true;
+                                        }
+                                    }
                                 });
-
-                                if row_resp.clicked() {
-                                    apply_command_item(&item.action, state, actions);
-                                    executed = true;
-                                }
-                            }
                         }
 
                         ui.add_space(6.0);
@@ -4682,7 +4769,7 @@ impl ChromeRenderer {
         state: &mut ChromeState,
         actions: &mut Vec<UiAction>,
         focus_input: bool,
-        favicon_textures: &HashMap<String, egui::TextureHandle>,
+        favicon_textures: &HashMap<String, CachedFavicon>,
     ) {
         let palette = state.palette();
         let screen = ctx.viewport_rect();
@@ -4919,7 +5006,7 @@ impl ChromeRenderer {
                                     };
                                     flat_find_tooltip(
                                         ui.button(RichText::new(label).size(11.0)),
-                                        &tab.url,
+                                        truncate_title(&tab.url, 200),
                                         &palette,
                                     )
                                 });
@@ -5567,25 +5654,28 @@ impl ChromeRenderer {
                                         );
                                         // "Remove info" only forgets the SQLite
                                         // row and UI state; the file on disk is
-                                        // never deleted by this action.
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if compact_icon_button(
-                                                    ui,
-                                                    RailIcon::Delete,
-                                                    "Remove info",
-                                                    palette,
-                                                    false,
-                                                )
-                                                .clicked()
-                                                {
-                                                    actions.push(UiAction::RemoveDownload {
-                                                        download_id: download.id,
-                                                    });
-                                                }
-                                            },
-                                        );
+                                        // never deleted by this action. Active
+                                        // transfers must be paused/canceled first.
+                                        if download.is_finished() {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if compact_icon_button(
+                                                        ui,
+                                                        RailIcon::Delete,
+                                                        "Remove info",
+                                                        palette,
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        actions.push(UiAction::RemoveDownload {
+                                                            download_id: download.id,
+                                                        });
+                                                    }
+                                                },
+                                            );
+                                        }
                                     });
                                     if !download.full_path.is_empty() {
                                         ui.label(
@@ -5657,15 +5747,17 @@ impl ChromeRenderer {
                                 accent,
                             );
                             ui.add_space(6.0);
+                            let title = truncate_title(&toast.title, 60);
+                            let message = truncate_title(&toast.message, 110);
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(&toast.title)
+                                    RichText::new(title)
                                         .size(12.0)
                                         .strong()
                                         .color(palette.text_strong),
                                 );
                                 ui.label(
-                                    RichText::new(&toast.message)
+                                    RichText::new(message)
                                         .size(10.0)
                                         .color(palette.palette_subtext),
                                 );
@@ -5683,6 +5775,7 @@ impl ChromeRenderer {
         bookmarks: &[BookmarkInfo],
         workspaces: &[WorkspaceInfo],
         active_tab_id: Option<u64>,
+        can_add_bookmarks: bool,
         bookmark_search: &mut String,
         selected_bookmark_key: &mut Option<(u64, String)>,
         bookmark_title: &mut String,
@@ -5708,11 +5801,11 @@ impl ChromeRenderer {
             "Bookmark current tab",
             MaterialButtonStyle::Tonal,
             palette,
-            active_tab_id.is_some(),
+            can_add_bookmarks,
         )
         .clicked()
         {
-            if let Some(tab_id) = active_tab_id {
+            if let Some(tab_id) = active_tab_id.filter(|_| can_add_bookmarks) {
                 actions.push(UiAction::AddBookmark { tab_id });
             }
         }
@@ -6290,144 +6383,157 @@ impl ChromeRenderer {
                     .inner_margin(egui::Margin::symmetric(8, 8))
                     .show(ui, |ui| {
                         ui.set_width((width - 16.0).max(160.0));
-                        ui.label(
-                            RichText::new("WORKSPACES")
-                                .size(9.0)
-                                .strong()
-                                .color(palette.section_label),
-                        );
-                        ui.add_space(4.0);
-                        for workspace in &workspaces {
-                            let active = workspace.id == active_workspace_id;
-                            let (rect, response) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 30.0),
-                                Sense::click(),
-                            );
-                            let fill = if active {
-                                palette.rail_row_active
-                            } else if response.hovered() {
-                                palette.rail_row_hover
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
-                            let (r, g, b) = workspace.color.rgb();
-                            let accent = Color32::from_rgb(r, g, b);
-                            let icon = if Workspace::is_private_id(workspace.id) {
-                                RailIcon::Private
-                            } else {
-                                workspace.icon.into()
-                            };
-                            paint_rail_icon(
-                                ui,
-                                egui::Rect::from_center_size(
-                                    pos2(rect.min.x + 15.0, rect.center().y),
-                                    vec2(16.0, 16.0),
-                                ),
-                                icon,
-                                accent,
-                            );
-                            let badges = if workspace.is_default && workspace.is_active {
-                                " · Default · Active"
-                            } else if workspace.is_default {
-                                " · Default"
-                            } else if workspace.is_active {
-                                " · Active"
-                            } else {
-                                ""
-                            };
-                            let label =
-                                format!("{}{}", truncate_title(&workspace.name, 20), badges);
-                            ui.painter().text(
-                                pos2(rect.min.x + 30.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                label,
-                                FontId::new(12.0, FontFamily::Proportional),
-                                if active {
-                                    palette.text_strong
+                        let max_height = (screen.height() - anchor.y - 24.0).max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("kasumi_workspace_menu_items")
+                            .max_height(max_height)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("WORKSPACES")
+                                        .size(9.0)
+                                        .strong()
+                                        .color(palette.section_label),
+                                );
+                                ui.add_space(4.0);
+                                for workspace in &workspaces {
+                                    let active = workspace.id == active_workspace_id;
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 30.0),
+                                        Sense::click(),
+                                    );
+                                    let fill = if active {
+                                        palette.rail_row_active
+                                    } else if response.hovered() {
+                                        palette.rail_row_hover
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+                                    let (r, g, b) = workspace.color.rgb();
+                                    let accent = Color32::from_rgb(r, g, b);
+                                    let icon = if Workspace::is_private_id(workspace.id) {
+                                        RailIcon::Private
+                                    } else {
+                                        workspace.icon.into()
+                                    };
+                                    paint_rail_icon(
+                                        ui,
+                                        egui::Rect::from_center_size(
+                                            pos2(rect.min.x + 15.0, rect.center().y),
+                                            vec2(16.0, 16.0),
+                                        ),
+                                        icon,
+                                        accent,
+                                    );
+                                    let badges = if workspace.is_default && workspace.is_active {
+                                        " · Default · Active"
+                                    } else if workspace.is_default {
+                                        " · Default"
+                                    } else if workspace.is_active {
+                                        " · Active"
+                                    } else {
+                                        ""
+                                    };
+                                    let label = format!(
+                                        "{}{}",
+                                        truncate_title(&workspace.name, 20),
+                                        badges
+                                    );
+                                    ui.painter().text(
+                                        pos2(rect.min.x + 30.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        label,
+                                        FontId::new(12.0, FontFamily::Proportional),
+                                        if active {
+                                            palette.text_strong
+                                        } else {
+                                            palette.text
+                                        },
+                                    );
+                                    if response.clicked() {
+                                        clicked_workspace = Some(workspace.id);
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                if creating {
+                                    ui.label(
+                                        RichText::new("NEW WORKSPACE")
+                                            .size(9.0)
+                                            .strong()
+                                            .color(palette.section_label),
+                                    );
+                                    ui.add_space(3.0);
+                                    let name_input = ui.add(
+                                        TextEdit::singleline(&mut new_name)
+                                            .id(egui::Id::new("kasumi_workspace_menu_name"))
+                                            .hint_text("Workspace name")
+                                            .desired_width(ui.available_width()),
+                                    );
+                                    if name_input.lost_focus()
+                                        && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        enter_create = true;
+                                    }
+                                    ui.add_space(5.0);
+                                    ui.label(
+                                        RichText::new("ICON")
+                                            .size(9.0)
+                                            .color(palette.section_label),
+                                    );
+                                    workspace_icon_choice(ui, &mut new_icon, palette);
+                                    ui.add_space(5.0);
+                                    ui.label(
+                                        RichText::new("ACCENT")
+                                            .size(9.0)
+                                            .color(palette.section_label),
+                                    );
+                                    workspace_color_choice(ui, &mut new_color, palette);
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        create_clicked = material_button(
+                                            ui,
+                                            RailIcon::Plus,
+                                            "Create",
+                                            MaterialButtonStyle::Filled,
+                                            palette,
+                                            true,
+                                        )
+                                        .clicked();
+                                        cancel_create = material_button(
+                                            ui,
+                                            RailIcon::ChevronLeft,
+                                            "Cancel",
+                                            MaterialButtonStyle::Outlined,
+                                            palette,
+                                            true,
+                                        )
+                                        .clicked();
+                                    });
                                 } else {
-                                    palette.text
-                                },
-                            );
-                            if response.clicked() {
-                                clicked_workspace = Some(workspace.id);
-                            }
-                        }
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                        if creating {
-                            ui.label(
-                                RichText::new("NEW WORKSPACE")
-                                    .size(9.0)
-                                    .strong()
-                                    .color(palette.section_label),
-                            );
-                            ui.add_space(3.0);
-                            let name_input = ui.add(
-                                TextEdit::singleline(&mut new_name)
-                                    .id(egui::Id::new("kasumi_workspace_menu_name"))
-                                    .hint_text("Workspace name")
-                                    .desired_width(ui.available_width()),
-                            );
-                            if name_input.lost_focus()
-                                && ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                enter_create = true;
-                            }
-                            ui.add_space(5.0);
-                            ui.label(RichText::new("ICON").size(9.0).color(palette.section_label));
-                            workspace_icon_choice(ui, &mut new_icon, palette);
-                            ui.add_space(5.0);
-                            ui.label(
-                                RichText::new("ACCENT")
-                                    .size(9.0)
-                                    .color(palette.section_label),
-                            );
-                            workspace_color_choice(ui, &mut new_color, palette);
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                create_clicked = material_button(
-                                    ui,
-                                    RailIcon::Plus,
-                                    "Create",
-                                    MaterialButtonStyle::Filled,
-                                    palette,
-                                    true,
-                                )
-                                .clicked();
-                                cancel_create = material_button(
-                                    ui,
-                                    RailIcon::ChevronLeft,
-                                    "Cancel",
-                                    MaterialButtonStyle::Outlined,
-                                    palette,
-                                    true,
-                                )
-                                .clicked();
+                                    ui.horizontal(|ui| {
+                                        begin_create = material_button(
+                                            ui,
+                                            RailIcon::Plus,
+                                            "New workspace",
+                                            MaterialButtonStyle::Tonal,
+                                            palette,
+                                            true,
+                                        )
+                                        .clicked();
+                                        open_incognito = material_button(
+                                            ui,
+                                            RailIcon::Private,
+                                            "Incognito",
+                                            MaterialButtonStyle::Outlined,
+                                            palette,
+                                            true,
+                                        )
+                                        .clicked();
+                                    });
+                                }
                             });
-                        } else {
-                            ui.horizontal(|ui| {
-                                begin_create = material_button(
-                                    ui,
-                                    RailIcon::Plus,
-                                    "New workspace",
-                                    MaterialButtonStyle::Tonal,
-                                    palette,
-                                    true,
-                                )
-                                .clicked();
-                                open_incognito = material_button(
-                                    ui,
-                                    RailIcon::Private,
-                                    "Incognito",
-                                    MaterialButtonStyle::Outlined,
-                                    palette,
-                                    true,
-                                )
-                                .clicked();
-                            });
-                        }
                     })
                     .response
                     .rect
@@ -6511,16 +6617,16 @@ impl ChromeRenderer {
         let workspace_count = workspaces.len();
         let mut settings_tab = state.settings_tab;
         let mut workspace_actions: Vec<UiAction> = Vec::new();
-        let mut selected_workspace_id = state
+        let previous_selected = state
             .selected_workspace_id
+            .filter(|id| workspaces.iter().any(|workspace| workspace.id == *id));
+        let mut selected_workspace_id = previous_selected
             .or_else(|| active_workspace.as_ref().map(|workspace| workspace.id))
             .or_else(|| workspaces.first().map(|workspace| workspace.id));
-        if !workspaces
-            .iter()
-            .any(|workspace| Some(workspace.id) == selected_workspace_id)
-        {
-            if let Some(workspace) = active_workspace.as_ref().or_else(|| workspaces.first()) {
-                selected_workspace_id = Some(workspace.id);
+        if previous_selected.is_none() {
+            if let Some(workspace) = selected_workspace_id
+                .and_then(|id| workspaces.iter().find(|workspace| workspace.id == id))
+            {
                 edit_name = workspace.name.clone();
                 edit_icon = workspace.icon;
                 edit_color = workspace.color;
@@ -6755,13 +6861,13 @@ impl ChromeRenderer {
                                 ui.add_space(3.0);
                                 ui.add_enabled(
                                     !draft.ask_where_to_save,
-                                    egui::Label::new("Download folder (leave empty for the default Downloads folder):"),
+                                    egui::Label::new("Download folder (absolute path; leave empty for the default Downloads folder):"),
                                 );
                                 ui.add_enabled(
                                     !draft.ask_where_to_save,
                                     egui::TextEdit::singleline(&mut draft.download_directory)
                                         .desired_width(320.0)
-                                        .hint_text("~/Downloads"),
+                                        .hint_text("/Users/you/Downloads"),
                                 );
                                 ui.label(
                                     RichText::new(if draft.ask_where_to_save {
@@ -7205,8 +7311,14 @@ impl ChromeRenderer {
         }
 
         let bookmarks = state.bookmarks.clone();
-        let workspaces = state.workspaces.clone();
+        let workspaces: Vec<WorkspaceInfo> = state
+            .workspaces
+            .iter()
+            .filter(|workspace| !Workspace::is_private_id(workspace.id))
+            .cloned()
+            .collect();
         let active_tab_id = state.active_tab_id;
+        let can_add_bookmarks = active_tab_id.is_some() && !active_tab_is_private(state);
         let mut bookmark_search = state.bookmark_search_query.clone();
         let mut selected_bookmark_key = state.selected_bookmark_key.clone();
         let mut bookmark_title = state.bookmark_title_draft.clone();
@@ -7278,6 +7390,7 @@ impl ChromeRenderer {
                                     &bookmarks,
                                     &workspaces,
                                     active_tab_id,
+                                    can_add_bookmarks,
                                     &mut bookmark_search,
                                     &mut selected_bookmark_key,
                                     &mut bookmark_title,
@@ -7540,15 +7653,13 @@ impl ChromeRenderer {
         text: impl Into<String>,
         expanded: bool,
     ) {
-        // Expanded controls already draw visible labels. Tooltips are reserved
-        // for the collapsed icon rail so they act as the button labels there.
         if !rail_tooltip_enabled(expanded) || !response.hovered() {
             return;
         }
 
         let rail = ui.clip_rect();
         let screen = ui.ctx().viewport_rect();
-        let text = text.into();
+        let text = sanitize_chrome_text(&text.into());
         let (width, height) = tooltip_size_for_text(ui.ctx(), &text, expanded);
         let anchor = page_tooltip_anchor(rail, response.rect, screen, width, height);
         *tooltip = Some(RailTooltip {
@@ -7581,7 +7692,8 @@ impl ChromeRenderer {
         if let Some(favicon) = &tab.favicon {
             if let Some(texture) = self.favicon_textures.get(&favicon.url) {
                 let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+                ui.painter()
+                    .image(texture.texture.id(), rect, uv, Color32::WHITE);
                 return;
             }
         }
@@ -7960,7 +8072,7 @@ pub struct ChromeOverlayRenderer {
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     /// Find-bar result rows need the same cached site icons as the rail.
-    favicon_textures: HashMap<String, egui::TextureHandle>,
+    favicon_textures: HashMap<String, CachedFavicon>,
 }
 
 impl ChromeOverlayRenderer {
@@ -8019,21 +8131,28 @@ impl ChromeOverlayRenderer {
             let Some(favicon) = &tab.favicon else {
                 continue;
             };
-            if favicon.width == 0 || favicon.height == 0 || favicon.rgba.is_empty() {
+            let Some(image) = ChromeRenderer::validated_favicon_image(favicon) else {
                 continue;
-            }
+            };
             live_urls.insert(favicon.url.clone());
-            if self.favicon_textures.contains_key(&favicon.url) {
+            let fingerprint = favicon_fingerprint(favicon);
+            if self
+                .favicon_textures
+                .get(&favicon.url)
+                .is_some_and(|cached| cached.fingerprint == fingerprint)
+            {
                 continue;
             }
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [favicon.width as usize, favicon.height as usize],
-                &favicon.rgba[..],
-            );
             let texture =
                 self.egui_ctx
                     .load_texture(favicon.url.clone(), image, TextureOptions::LINEAR);
-            self.favicon_textures.insert(favicon.url.clone(), texture);
+            self.favicon_textures.insert(
+                favicon.url.clone(),
+                CachedFavicon {
+                    texture,
+                    fingerprint,
+                },
+            );
         }
         self.favicon_textures
             .retain(|url, _| live_urls.contains(url));
@@ -8815,7 +8934,7 @@ fn find_term_color(index: usize) -> Color32 {
 fn paint_find_favicon(
     ui: &mut Ui,
     tab: &TabInfo,
-    textures: &HashMap<String, egui::TextureHandle>,
+    textures: &HashMap<String, CachedFavicon>,
     palette: &ChromePalette,
 ) {
     let rect = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover()).0;
@@ -8825,7 +8944,8 @@ fn paint_find_favicon(
     if let Some(favicon) = &tab.favicon {
         if let Some(texture) = textures.get(&favicon.url) {
             let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+            ui.painter()
+                .image(texture.texture.id(), rect, uv, Color32::WHITE);
             return;
         }
     }
@@ -8913,8 +9033,8 @@ pub fn find_bar_geometry(viewport: egui::Rect) -> (f32, f32, f32) {
 
 /// Tooltips are labels for the icon-only collapsed rail. Expanded controls
 /// already draw visible text, so expanded-mode tooltips are disabled.
-pub fn rail_tooltip_enabled(expanded: bool) -> bool {
-    !expanded
+pub fn rail_tooltip_enabled(_expanded: bool) -> bool {
+    true
 }
 
 /// Maximum tooltip width and minimum card height for each rail mode. Actual
@@ -8976,22 +9096,10 @@ pub fn rail_status_icon_size(expanded: bool) -> f32 {
     }
 }
 
-/// Number of rows in the context menu, including the dynamic workspace list.
+/// Number of rows in the context menu, derived from the exact same dynamic
+/// item list so private tabs and workspace filtering always match the layout.
 pub fn rail_menu_item_count(state: &ChromeState, tab_id: u64) -> usize {
-    const BASE_ITEMS: usize = 10;
-    let tab = state.tabs.iter().find(|tab| tab.id == tab_id);
-    if tab.is_some_and(|tab| tab.is_pinned) {
-        return BASE_ITEMS + 1;
-    }
-    let current_workspace_id = tab
-        .map(|tab| tab.workspace_id)
-        .unwrap_or(state.active_workspace_id);
-    let other_workspaces = state
-        .workspaces
-        .iter()
-        .filter(|workspace| workspace.id != current_workspace_id)
-        .count();
-    BASE_ITEMS + 1 + other_workspaces.max(1)
+    rail_menu_items(state, tab_id).len()
 }
 
 /// Card size for the rail tab context menu. It grows when more workspaces are
@@ -9380,23 +9488,26 @@ pub fn command_palette_items(
     let trimmed = query.trim();
     let mut items = Vec::new();
 
-    let tab_item = |tab: &TabInfo| CommandPaletteItem {
-        icon: if Workspace::is_private_id(tab.workspace_id) {
-            ICON_VISIBILITY_OFF.into()
-        } else if tab.is_pinned {
-            ICON_PUSH_PIN.into()
-        } else if tab.display_state == TabDisplayState::Hibernated {
-            ICON_BEDTIME.into()
-        } else {
-            ICON_TAB.into()
-        },
-        label: if tab.title.is_empty() {
+    let tab_item = |tab: &TabInfo| {
+        let label = if tab.title.is_empty() {
             "New Tab".to_string()
         } else {
-            tab.title.clone()
-        },
-        subtitle: format!("{} · {}", tab.workspace_name, tab.url),
-        action: CommandAction::SelectTab(tab.id),
+            truncate_title(&tab.title, 40)
+        };
+        CommandPaletteItem {
+            icon: if Workspace::is_private_id(tab.workspace_id) {
+                ICON_VISIBILITY_OFF.into()
+            } else if tab.is_pinned {
+                ICON_PUSH_PIN.into()
+            } else if tab.display_state == TabDisplayState::Hibernated {
+                ICON_BEDTIME.into()
+            } else {
+                ICON_TAB.into()
+            },
+            label,
+            subtitle: format!("{} · {}", tab.workspace_name, truncate_title(&tab.url, 120)),
+            action: CommandAction::SelectTab(tab.id),
+        }
     };
 
     let pin_item = || {
@@ -9518,7 +9629,8 @@ pub fn command_palette_items(
 
     let needle = trimmed.to_lowercase();
     let url = resolve_omnibox_with_search(trimmed, preferences.search_url_prefix());
-    let looks_like_address = trimmed.contains('.')
+    let looks_like_address = url::Url::parse(trimmed).is_ok()
+        || trimmed.contains('.')
         || trimmed.contains("://")
         || trimmed.starts_with("view-source:")
         || trimmed.starts_with("data:");
@@ -9836,18 +9948,21 @@ pub fn format_history_time(last_visited: u64, now: u64) -> String {
 }
 
 /// Normalize a bookmark URL without silently turning plain text into a search.
+/// Only web/file documents may be stored; script-bearing schemes are rejected.
 pub fn normalize_bookmark_url(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if url::Url::parse(trimmed).is_ok() {
-        return Some(trimmed.to_string());
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        return matches!(parsed.scheme(), "http" | "https" | "file").then(|| trimmed.to_string());
     }
     if !trimmed.contains(' ') && trimmed.contains('.') {
         let candidate = format!("https://{trimmed}");
-        if url::Url::parse(&candidate).is_ok() {
-            return Some(candidate);
+        if let Ok(parsed) = url::Url::parse(&candidate) {
+            if parsed.host_str().is_some_and(|host| !host.is_empty()) {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -9869,27 +9984,51 @@ pub fn resolve_omnibox_with_search(input: &str, search_url_prefix: &str) -> Stri
         return crate::config::DEFAULT_HOME_URL.to_string();
     }
 
+    let search = || {
+        let encoded = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect::<String>();
+        format!("{}{}", search_url_prefix, encoded)
+    };
+
     // CEF's view-source: pseudo-scheme is not a normal URL for `url::Url`,
     // but it must survive omnibox input unchanged. URL schemes are
-    // case-insensitive.
-    if trimmed
+    // case-insensitive; script-bearing inner schemes are rejected.
+    if let Some(rest) = trimmed
         .get(..12)
-        .map(|prefix| prefix.eq_ignore_ascii_case("view-source:"))
-        .unwrap_or(false)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("view-source:"))
+        .and_then(|_| trimmed.get(12..))
     {
+        let inner = rest.trim();
+        if inner.is_empty() {
+            return trimmed.to_string();
+        }
+        if let Ok(parsed) = url::Url::parse(inner) {
+            if !matches!(parsed.scheme(), "javascript" | "vbscript") {
+                return trimmed.to_string();
+            }
+            return search();
+        }
         return trimmed.to_string();
     }
 
-    if url::Url::parse(trimmed).is_ok() {
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "javascript" | "vbscript") {
+            return search();
+        }
         return trimmed.to_string();
     }
 
     if !trimmed.contains(' ') && trimmed.contains('.') {
-        return format!("https://{}", trimmed);
+        let candidate = format!("https://{trimmed}");
+        if url::Url::parse(&candidate)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::is_empty))
+            == Some(false)
+        {
+            return candidate;
+        }
     }
 
-    let encoded = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect::<String>();
-    format!("{}{}", search_url_prefix, encoded)
+    search()
 }
 
 #[cfg(test)]

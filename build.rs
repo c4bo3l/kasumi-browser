@@ -5,14 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// MSVC-style resource compilers treat a leading `/` as an option, so POSIX
-/// absolute paths cannot be passed as arguments. Cargo runs build scripts from
-/// the package root, where a manifest-relative path works for every compiler.
+/// absolute paths cannot be passed as arguments. The command runs from the
+/// output directory and receives just the file name, which works regardless of
+/// where `CARGO_TARGET_DIR` places the build.
 fn compiler_arg(path: &Path) -> String {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    path.strip_prefix(manifest_dir)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .into_owned()
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
 enum CompileAttempt {
@@ -21,8 +20,12 @@ enum CompileAttempt {
     NotFound,
 }
 
-fn try_compile(program: &str, args: &[&str]) -> CompileAttempt {
-    match Command::new(program).args(args).output() {
+fn try_compile(program: &str, args: &[&str], current_dir: &Path) -> CompileAttempt {
+    match Command::new(program)
+        .current_dir(current_dir)
+        .args(args)
+        .output()
+    {
         Ok(output) if output.status.success() => CompileAttempt::Succeeded,
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -114,7 +117,7 @@ fn main() {
     let mut failures = Vec::new();
     for (program, args) in attempts {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        match try_compile(program, &arg_refs) {
+        match try_compile(program, &arg_refs, &out_dir) {
             CompileAttempt::Succeeded => {
                 compiled = true;
                 break;

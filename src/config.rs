@@ -450,6 +450,14 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
             "refusing to create an empty directory path",
         ));
     }
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing symlinked directory path {}", path.display()),
+            ));
+        }
+    }
     let mut missing = Vec::new();
     let mut current = path.to_path_buf();
     loop {
@@ -486,7 +494,14 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
         let builder = std::fs::DirBuilder::new();
         match builder.create(&directory) {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && directory.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let is_real_directory = std::fs::symlink_metadata(&directory)
+                    .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_real_directory {
+                    return Err(error);
+                }
+            }
             Err(error) => return Err(error),
         }
     }

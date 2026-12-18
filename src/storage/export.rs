@@ -5,7 +5,8 @@
 //! so history is exported as CSV with both Unix and ISO-8601 UTC timestamps.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::config::create_private_dir_all;
@@ -197,6 +198,50 @@ pub fn history_csv(history: &[HistoryItem]) -> String {
     out
 }
 
+/// Create a new private export file atomically without following symlinks or
+/// replacing an existing path. If the base name is already taken, append a
+/// numeric suffix until an exclusive create succeeds.
+fn write_export_file(
+    directory: &Path,
+    stem: &str,
+    extension: &str,
+    contents: &str,
+) -> std::io::Result<PathBuf> {
+    for suffix in 0..1000u32 {
+        let name = if suffix == 0 {
+            format!("{stem}.{extension}")
+        } else {
+            format!("{stem}-{suffix}.{extension}")
+        };
+        let path = directory.join(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                if let Err(error) = file
+                    .write_all(contents.as_bytes())
+                    .and_then(|()| file.sync_all())
+                {
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique export file",
+    ))
+}
+
 /// Write the requested export files into `directory`. All disk work happens on
 /// the caller's background thread; this function never touches UI state.
 pub fn export_data(
@@ -220,9 +265,9 @@ pub fn export_data(
     }
 
     if let Some(bookmarks) = bookmarks {
-        let path = directory.join(format!("kasumi-bookmarks-{stamp}.html"));
-        match fs::write(&path, bookmarks_html(bookmarks)) {
-            Ok(()) => result.files.push(path),
+        let stem = format!("kasumi-bookmarks-{stamp}");
+        match write_export_file(directory, &stem, "html", &bookmarks_html(bookmarks)) {
+            Ok(path) => result.files.push(path),
             Err(error) => result
                 .errors
                 .push(format!("Could not export bookmarks: {error}")),
@@ -230,9 +275,9 @@ pub fn export_data(
     }
 
     if let Some(history) = history {
-        let path = directory.join(format!("kasumi-history-{stamp}.csv"));
-        match fs::write(&path, history_csv(history)) {
-            Ok(()) => result.files.push(path),
+        let stem = format!("kasumi-history-{stamp}");
+        match write_export_file(directory, &stem, "csv", &history_csv(history)) {
+            Ok(path) => result.files.push(path),
             Err(error) => result
                 .errors
                 .push(format!("Could not export history: {error}")),
