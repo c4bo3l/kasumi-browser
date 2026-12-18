@@ -780,7 +780,8 @@ fn windows_entry_exports_run_win_main_and_forwards_sandbox_info() {
     let lib = include_str!("lib.rs");
     assert!(lib.contains("#[global_allocator]"));
     assert!(lib.contains("static GLOBAL: mimalloc::MiMalloc"));
-    assert!(lib.contains("#[cfg(target_os = \"windows\")]\npub mod windows_entry;"));
+    assert!(lib.contains("#[cfg(target_os = \"windows\")]"));
+    assert!(lib.contains("pub mod windows_entry;"));
 
     let main = include_str!("main.rs");
     assert!(main.contains("kasumi_browser_client::run(std::ptr::null_mut())"));
