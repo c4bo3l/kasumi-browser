@@ -618,6 +618,26 @@ fn windows_system_root_rejects_relative_or_malformed_paths() {
 }
 
 #[test]
+fn prepare_runtime_data_dir_falls_back_when_resolved_path_is_unusable() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let base = std::env::temp_dir().join(format!(
+        "kasumi-runtime-fallback-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&base).expect("fixture dir");
+    let blocker = base.join("not-a-directory");
+    std::fs::write(&blocker, b"block").expect("seed blocker file");
+    let fallback_path = base.join("fallback");
+    let result =
+        prepare_runtime_data_dir(Some(blocker.join("child")), || Ok(fallback_path.clone()));
+    assert_eq!(result, Ok(fallback_path));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn runtime_data_dir_fallback_is_cached_including_errors() {
     let fixture = std::env::temp_dir().join("kasumi-runtime-cache-fixture");
     let cell = std::sync::OnceLock::new();

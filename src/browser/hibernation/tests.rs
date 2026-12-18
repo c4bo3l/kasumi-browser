@@ -2018,6 +2018,7 @@ fn display_picker_only_authorizes_after_script_delivery_and_clears_on_lifecycle(
             picker: crate::ui::chrome::DisplayMediaPicker {
                 tab_id: 7,
                 token: "kdm-1".to_string(),
+                origin: "https://chat.example".to_string(),
                 sources: Vec::new(),
             },
         },
@@ -2540,6 +2541,152 @@ fn download_collision_checks_are_case_insensitive_and_skip_own_download() {
     assert_eq!(resolved, explicit);
     assert!(allow_replace);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn title_changes_coalesce_into_history_title_updates() {
+    let (mut manager, mut db_rx, tab_id) = test_manager_with_storage();
+    manager.handle_browser_event(BrowserEvent::TitleChange {
+        tab_id,
+        title: "Loading".to_string(),
+    });
+    manager.handle_browser_event(BrowserEvent::TitleChange {
+        tab_id,
+        title: "Final".to_string(),
+    });
+    let before_tick = drain_db_commands(&mut db_rx);
+    assert!(before_tick.iter().all(|command| !matches!(
+        command,
+        DbCommand::RecordVisit { .. } | DbCommand::UpdateHistoryTitle { .. }
+    )));
+    manager.pending_browser_spawns.clear();
+    manager.pending_navigation_checks.clear();
+    manager.last_tick = Instant::now() - Duration::from_secs(2);
+    manager.tick();
+    let commands = drain_db_commands(&mut db_rx);
+    let updates: Vec<_> = commands
+        .iter()
+        .filter_map(|command| match command {
+            DbCommand::UpdateHistoryTitle { url, title } => Some((url.clone(), title.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].1, "Final");
+    assert!(commands
+        .iter()
+        .all(|command| !matches!(command, DbCommand::RecordVisit { .. })));
+}
+
+#[test]
+fn navigate_on_active_tab_without_browser_replaces_queued_spawn() {
+    let mut manager = permission_test_manager();
+    let tab_id = manager.create_tab(Some("https://old.example/".to_string()), true);
+    manager.handle_ui_action(UiAction::Navigate {
+        tab_id,
+        url: "https://new.example/".to_string(),
+    });
+    let tab = manager.tabs.iter().find(|tab| tab.id == tab_id).unwrap();
+    assert_eq!(tab.url, "https://new.example/");
+    let queued = manager
+        .pending_browser_spawns
+        .iter()
+        .filter(|(id, _, _)| *id == tab_id)
+        .collect::<Vec<_>>();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].1, "https://new.example/");
+}
+
+#[test]
+fn toggle_pin_in_second_workspace_stays_in_its_group() {
+    let mut manager = permission_test_manager();
+    manager.create_workspace(
+        "Studio".to_string(),
+        WorkspaceIcon::Palette,
+        WorkspaceColor::Purple,
+    );
+    let workspace_id = manager.active_workspace_id;
+    assert_ne!(workspace_id, Workspace::DEFAULT_ID);
+    let target = manager.create_tab(Some("https://pin.example/".to_string()), true);
+    manager.toggle_pin_tab(target);
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == target)
+        .expect("pinned tab");
+    assert_eq!(tab.workspace_id, workspace_id);
+    assert!(tab.pinned);
+    let workspace_ids: Vec<u64> = manager
+        .tabs
+        .iter()
+        .filter(|tab| tab.id == target)
+        .map(|tab| tab.workspace_id)
+        .collect();
+    assert_eq!(workspace_ids, vec![workspace_id]);
+}
+
+#[test]
+fn finalizing_download_path_is_reserved_from_new_downloads() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let directory = std::env::temp_dir().join(format!(
+        "kasumi-finalizing-reservation-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).expect("fixture dir");
+    let mut manager = permission_test_manager();
+    manager
+        .finalizing_paths
+        .insert(9, directory.join("reserved.bin"));
+    let chosen = manager.unique_download_path_for(&directory, "reserved.bin", None);
+    assert_eq!(
+        chosen.file_name().and_then(|name| name.to_str()),
+        Some("reserved-1.bin")
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn rich_find_snippets_are_sanitized_and_bounded() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 1);
+    manager.find_results.insert(
+        1,
+        FindResultSnapshot {
+            count: 1,
+            active_ordinal: 0,
+            final_update: true,
+            request_id: 5,
+            advanced: false,
+            pending: false,
+        },
+    );
+    manager.handle_browser_event(BrowserEvent::FindResultRich {
+        tab_id: 1,
+        request_id: 5,
+        count: 1,
+        active_ordinal: 0,
+        snippets: vec![FindSnippet {
+            ordinal: 1,
+            before: "a\u{202E}b".to_string(),
+            matched: "M".repeat(400),
+            after: "c".to_string(),
+            heading: "h\nheading".to_string(),
+            href: "https://x.example/".to_string(),
+            line: "l".to_string(),
+            sentence: "s".to_string(),
+            term_index: 99,
+        }],
+        error: String::new(),
+        cleared: false,
+    });
+    let snippet = &manager.find_snippets[&1][0];
+    assert_eq!(snippet.before, "a b");
+    assert!(snippet.matched.chars().count() <= 120);
+    assert_eq!(snippet.heading, "h heading");
+    assert_eq!(snippet.term_index, 7);
 }
 
 #[test]

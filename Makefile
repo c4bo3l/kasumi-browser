@@ -88,8 +88,16 @@ linux-tarball: linux-staging
 linux-sandbox-helper:
 	@case "$(LINUX_PROFILE)" in debug|release) ;; *) echo "error: LINUX_PROFILE must be debug or release (got '$(LINUX_PROFILE)')" >&2; exit 1 ;; esac
 	@helper="target/$(LINUX_PROFILE)/chrome-sandbox"; \
+	if [ -L "$$helper" ]; then \
+		echo "error: $$helper is a symlink; refusing to change ownership/mode" >&2; \
+		exit 1; \
+	fi; \
 	if [ ! -f "$$helper" ]; then \
 		echo "error: missing $$helper; build the $(LINUX_PROFILE) profile first" >&2; \
+		exit 1; \
+	fi; \
+	if [ "$$(id -u)" -ne 0 ] && [ ! -O "$$helper" ]; then \
+		echo "error: $$helper is not owned by the current user" >&2; \
 		exit 1; \
 	fi; \
 	if [ "$$(id -u)" -eq 0 ]; then \
@@ -102,7 +110,7 @@ linux-sandbox-helper:
 	[ "$$meta" = "0:0 4755" ] || { echo "error: $$helper metadata is '$$meta' (expected '0:0 4755')" >&2; exit 1; }; \
 	echo "Configured dev sandbox helper: $$helper ($$meta root:root mode 4755)"
 
-bundle:
+bundle: release
 	cargo run --release --bin bundle
 
 clean:

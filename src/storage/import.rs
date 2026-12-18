@@ -8,6 +8,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
@@ -20,6 +21,13 @@ const MAX_TITLE_LEN: usize = 512;
 const MAX_FOLDER_LEN: usize = 256;
 const MAX_FOLDER_PART_LEN: usize = 64;
 const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
+/// Upper bounds for untrusted profile files so a huge or crafted local profile
+/// cannot exhaust memory or the temp volume during import.
+const MAX_BOOKMARKS_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SAFARI_PLUTIL_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PROFILE_DB_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PROFILE_SIDECAR_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_FIREFOX_BOOKMARK_ROWS: i64 = 500_000;
 
 /// Browser vendors whose local profiles Kasumi can read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -246,16 +254,25 @@ fn detect_safari() -> Option<BrowserProfile> {
     })
 }
 
+fn env_absolute_dir(name: &str) -> Option<PathBuf> {
+    let value = std::env::var(name).ok()?;
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.contains('\0')
+        || !Path::new(trimmed).is_absolute()
+    {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    env_absolute_dir("HOME").or_else(|| env_absolute_dir("USERPROFILE"))
 }
 
 fn local_app_data_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
+    env_absolute_dir("LOCALAPPDATA").or_else(|| env_absolute_dir("APPDATA"))
 }
 
 /// Parse the selected parts of a profile. `progress` is called with short,
@@ -329,8 +346,30 @@ struct ChromeBookmarkNode {
     url: String,
 }
 
+fn read_limited_text(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if metadata.len() > max_bytes {
+        return Err(format!(
+            "file is too large ({} bytes, limit {max_bytes} bytes)",
+            metadata.len()
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("file exceeds the {max_bytes} byte import limit"));
+    }
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
 fn parse_chromium_bookmarks(path: &Path) -> Result<Vec<ImportedBookmark>, String> {
-    let content = std::fs::read_to_string(path)
+    let content = read_limited_text(path, MAX_BOOKMARKS_FILE_BYTES)
         .map_err(|error| format!("Could not read bookmarks: {error}"))?;
     let file: ChromeBookmarksFile = serde_json::from_str(&content)
         .map_err(|error| format!("Could not parse bookmarks: {error}"))?;
@@ -391,7 +430,7 @@ fn parse_chromium_history(conn: &Connection) -> Result<Vec<ImportedVisit>, Strin
         .map_err(|error| format!("Could not read history rows: {error}"))?;
 
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     for row in rows.flatten() {
         let Some(url) = normalize_url(&row.0) else {
             continue;
@@ -420,11 +459,12 @@ fn parse_firefox_bookmarks(conn: &Connection) -> Result<Vec<ImportedBookmark>, S
     let mut statement = conn
         .prepare(
             "SELECT b.id, b.parent, IFNULL(b.title, ''), b.type, IFNULL(p.url, '') \
-             FROM moz_bookmarks b LEFT JOIN moz_places p ON p.id = b.fk",
+             FROM moz_bookmarks b LEFT JOIN moz_places p ON p.id = b.fk \
+             LIMIT ?1",
         )
         .map_err(|error| format!("Could not read Firefox bookmarks: {error}"))?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map([MAX_FIREFOX_BOOKMARK_ROWS], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
@@ -504,7 +544,7 @@ fn parse_firefox_history(conn: &Connection) -> Result<Vec<ImportedVisit>, String
         .map_err(|error| format!("Could not read Firefox history rows: {error}"))?;
 
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     for row in rows.flatten() {
         let Some(url) = normalize_url(&row.0) else {
             continue;
@@ -526,8 +566,14 @@ fn parse_safari_bookmarks(path: &Path) -> Result<Vec<ImportedBookmark>, String> 
     if !cfg!(target_os = "macos") {
         return Err("Safari bookmarks are only available on macOS".to_string());
     }
-    let output = std::process::Command::new("plutil")
-        .args(["-convert", "json", "-o", "-"])
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("Could not read Safari bookmarks: {error}"))?;
+    if !metadata.is_file() || metadata.len() > MAX_SAFARI_PLUTIL_OUTPUT_BYTES as u64 {
+        return Err("Safari bookmarks file is too large to import".to_string());
+    }
+    // Resolve the system tool absolutely and separate options from the path.
+    let output = std::process::Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-", "--"])
         .arg(path)
         .output()
         .map_err(|error| format!("Could not run plutil: {error}"))?;
@@ -538,6 +584,9 @@ fn parse_safari_bookmarks(path: &Path) -> Result<Vec<ImportedBookmark>, String> 
         } else {
             detail
         });
+    }
+    if output.stdout.len() > MAX_SAFARI_PLUTIL_OUTPUT_BYTES {
+        return Err("Safari bookmarks output is too large to import".to_string());
     }
     let value: Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("Could not parse Safari bookmarks: {error}"))?;
@@ -604,8 +653,8 @@ fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> Option<St
     object.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-fn copy_private_file(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let mut input = std::fs::File::open(source)?;
+fn copy_private_file(source: &Path, destination: &Path, max_bytes: u64) -> std::io::Result<()> {
+    let input = std::fs::File::open(source)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -614,7 +663,13 @@ fn copy_private_file(source: &Path, destination: &Path) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut output = options.open(destination)?;
-    std::io::copy(&mut input, &mut output)?;
+    let copied = std::io::copy(&mut input.take(max_bytes.saturating_add(1)), &mut output)?;
+    if copied > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("profile file exceeds the {max_bytes} byte import limit"),
+        ));
+    }
     output.sync_all()
 }
 
@@ -627,14 +682,18 @@ fn with_readonly_copy<T>(
 
     let temp = temp_dir.join("profile.sqlite");
     let copy_result = (|| -> std::io::Result<()> {
-        copy_private_file(path, &temp)?;
+        copy_private_file(path, &temp, MAX_PROFILE_DB_BYTES)?;
         for suffix in ["-wal", "-shm"] {
             let mut sidecar = path.as_os_str().to_os_string();
             sidecar.push(suffix);
             let sidecar = PathBuf::from(sidecar);
             let mut destination = temp.as_os_str().to_os_string();
             destination.push(suffix);
-            match copy_private_file(&sidecar, &PathBuf::from(destination)) {
+            match copy_private_file(
+                &sidecar,
+                &PathBuf::from(destination),
+                MAX_PROFILE_SIDECAR_BYTES,
+            ) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -686,7 +745,7 @@ fn push_bookmark(
 
 fn push_visit(
     out: &mut Vec<ImportedVisit>,
-    seen: &mut HashSet<String>,
+    index: &mut HashMap<String, usize>,
     url: String,
     raw_title: &str,
     visit_count: u32,
@@ -695,20 +754,20 @@ fn push_visit(
     if out.len() >= MAX_HISTORY {
         return;
     }
-    if let Some(existing) = out.iter_mut().find(|visit| visit.url == url) {
-        existing.visit_count = existing
-            .visit_count
-            .saturating_add(visit_count)
-            .min(u32::MAX);
-        existing.last_visited = existing.last_visited.max(last_visited);
-        if existing.title.is_empty() {
-            existing.title = sanitize_text(raw_title, MAX_TITLE_LEN);
+    if let Some(&existing_index) = index.get(&url) {
+        if let Some(existing) = out.get_mut(existing_index) {
+            existing.visit_count = existing
+                .visit_count
+                .saturating_add(visit_count)
+                .min(u32::MAX);
+            existing.last_visited = existing.last_visited.max(last_visited);
+            if existing.title.is_empty() {
+                existing.title = sanitize_text(raw_title, MAX_TITLE_LEN);
+            }
         }
         return;
     }
-    if !seen.insert(url.clone()) {
-        return;
-    }
+    index.insert(url.clone(), out.len());
     out.push(ImportedVisit {
         url,
         title: sanitize_text(raw_title, MAX_TITLE_LEN),

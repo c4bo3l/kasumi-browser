@@ -40,8 +40,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         use std::path::PathBuf;
 
         use cef::build_util::mac::{bundle, BundleInfo};
-        let target_dir = PathBuf::from("target/release");
-        let output_dir = PathBuf::from("target/bundle");
+        let target_root = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("target"));
+        let target_dir = target_root.join("release");
+        let output_dir = target_root.join("bundle");
+        let executable = target_dir.join("kasumi-browser");
+        if !executable.is_file() {
+            return Err(format!(
+                "missing release browser binary {}; run `cargo build --release` first",
+                executable.display()
+            )
+            .into());
+        }
         std::fs::create_dir_all(&output_dir)?;
 
         let resources_path = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons"));
@@ -84,6 +95,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `CFBundleIconName` when resolving the Dock/Finder icon. Declaring both
         // keeps unsigned development bundles from falling back to a generic icon.
         let contents = insert_plist_string_key(&contents, "CFBundleIconName", "kasumi-browser");
+        for key in [
+            "NSScreenCaptureUsageDescription",
+            "NSAudioCaptureUsageDescription",
+            "CFBundleIconName",
+        ] {
+            if !contents.contains(&format!("<key>{key}</key>")) {
+                return Err(format!(
+                    "Info.plist is missing required key {key} after bundle generation"
+                )
+                .into());
+            }
+        }
         std::fs::write(&info_plist, contents)?;
 
         // Chromium runs capture work in helper apps. macOS may attribute a TCC

@@ -91,6 +91,77 @@ fn export_data_writes_only_requested_files() {
     fs::remove_dir_all(&directory).ok();
 }
 
+#[cfg(unix)]
+#[test]
+fn export_never_overwrites_existing_files_or_follows_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let directory = std::env::temp_dir().join(format!(
+        "kasumi-export-collision-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&directory).expect("export dir");
+    let existing = directory.join("kasumi-bookmarks-42.html");
+    fs::write(&existing, "ORIGINAL").expect("seed existing");
+    let victim = directory.join("kasumi-history-42.csv");
+    fs::write(&victim, "VICTIM").expect("seed victim");
+    let link = directory.join("kasumi-history-42.csv");
+    fs::remove_file(&link).expect("remove seed link placeholder");
+    // Use a separate symlink target for the timestamped history export.
+    let target = directory.join("victim-target");
+    fs::write(&target, "VICTIM").expect("seed symlink victim");
+    std::os::unix::fs::symlink(&target, &link).expect("seed symlink");
+
+    let bookmarks = vec![bookmark(1, "Personal", "https://example", "Example")];
+    let history = vec![HistoryItem {
+        url: "https://example".to_string(),
+        title: "Example".to_string(),
+        visit_count: 1,
+        last_visited: 1,
+    }];
+    let result = export_data(&directory, 42, Some(&bookmarks), Some(&history));
+
+    assert!(result.success(), "{:?}", result.errors);
+    assert_eq!(
+        fs::read_to_string(&existing).expect("existing unchanged"),
+        "ORIGINAL"
+    );
+    assert_eq!(
+        fs::read_to_string(&target).expect("symlink target unchanged"),
+        "VICTIM"
+    );
+    let bookmark_file = result
+        .files
+        .iter()
+        .find(|path| path.to_string_lossy().contains("bookmarks"))
+        .expect("bookmark export file");
+    assert_eq!(
+        bookmark_file.file_name().and_then(|name| name.to_str()),
+        Some("kasumi-bookmarks-42-1.html")
+    );
+    let history_file = result
+        .files
+        .iter()
+        .find(|path| path.to_string_lossy().contains("history"))
+        .expect("history export file");
+    assert_eq!(
+        history_file.file_name().and_then(|name| name.to_str()),
+        Some("kasumi-history-42-1.csv")
+    );
+    for path in &result.files {
+        let mode = fs::metadata(path)
+            .expect("export metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "export must be private");
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
 #[test]
 fn export_data_reports_directory_failure() {
     let unique = std::time::SystemTime::now()

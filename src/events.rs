@@ -656,6 +656,7 @@ pub enum BrowserEvent {
     DisplayMediaPickerRequested {
         tab_id: u64,
         token: String,
+        origin: String,
     },
     /// A page called `Notification.requestPermission()`. `token` identifies the
     /// renderer promise that the native prompt resolves.
@@ -944,7 +945,7 @@ impl std::fmt::Debug for BrowserEvent {
                 .field("tab_id", tab_id)
                 .field("prompt_id", prompt_id)
                 .finish(),
-            Self::DisplayMediaPickerRequested { tab_id, token } => f
+            Self::DisplayMediaPickerRequested { tab_id, token, .. } => f
                 .debug_struct("DisplayMediaPickerRequested")
                 .field("tab_id", tab_id)
                 .field("token", token)

@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use crate::browser::client::new_tab_disposition;
 use crate::events::{BrowserEvent, BrowserEventSender};
@@ -175,12 +175,13 @@ wrap_resource_request_handler! {
         event_sender: BrowserEventSender,
         engine: Arc<Engine>,
         enabled: Arc<AtomicBool>,
+        first_party_url: Arc<RwLock<String>>,
     }
 
     impl ResourceRequestHandler {
         fn on_before_resource_load(
             &self,
-            browser: Option<&mut cef::Browser>,
+            _browser: Option<&mut cef::Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut cef::Request>,
             _callback: Option<&mut Callback>,
@@ -200,16 +201,21 @@ wrap_resource_request_handler! {
             }
 
             // Third-party/domain rules must be evaluated against the top-level
-            // document, not the subframe that issued the request. Fall back to
-            // the request frame only when the main frame URL is unavailable.
-            let first_party_url = browser
-                .and_then(|browser| browser.main_frame())
-                .map(|frame| CefString::from(&frame.url()).to_string())
-                .filter(|url| !url.is_empty())
-                .or_else(|| {
-                    frame.map(|f| CefString::from(&f.url()).to_string())
-                })
-                .unwrap_or_default();
+            // document, not the subframe that issued the request. This callback
+            // runs on CEF's IO thread, so read the UI-thread-maintained
+            // top-level URL snapshot instead of touching browser/frame objects.
+            // Fall back to the request frame only when no snapshot is available.
+            let snapshot = match self.first_party_url.read() {
+                Ok(url) => url.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            let first_party_url = if snapshot.trim().is_empty() {
+                frame
+                    .map(|f| CefString::from(&f.url()).to_string())
+                    .unwrap_or_default()
+            } else {
+                snapshot
+            };
 
             let req_type = map_resource_type(req.resource_type());
             if !adblock_applies_to(req_type) {
@@ -305,8 +311,15 @@ pub fn create_tab_request_handler(
     event_sender: BrowserEventSender,
     engine: Arc<Engine>,
     enabled: Arc<AtomicBool>,
+    first_party_url: Arc<RwLock<String>>,
 ) -> RequestHandler {
-    let res_handler = TabResourceRequestHandler::new(tab_id, event_sender.clone(), engine, enabled);
+    let res_handler = TabResourceRequestHandler::new(
+        tab_id,
+        event_sender.clone(),
+        engine,
+        enabled,
+        first_party_url,
+    );
     TabRequestHandler::new(res_handler.into(), event_sender, tab_id)
 }
 

@@ -69,6 +69,12 @@ pub enum DbCommand {
         url: String,
         title: String,
     },
+    /// Update the cached title of an existing history row without counting a
+    /// new visit (document.title updates arrive independently of navigation).
+    UpdateHistoryTitle {
+        url: String,
+        title: String,
+    },
     SaveSession {
         tabs: Vec<SessionTabSnapshot>,
     },
@@ -155,7 +161,9 @@ pub struct StorageHandle {
 
 impl StorageHandle {
     pub fn send(&self, cmd: DbCommand) {
-        let _ = self.sender.send(cmd);
+        if self.sender.send(cmd).is_err() {
+            tracing::warn!("SQLite worker unavailable; dropping persistence update");
+        }
     }
 
     /// Build a handle backed by an in-memory channel so tests can assert which
@@ -167,6 +175,10 @@ impl StorageHandle {
 
     pub fn record_visit(&self, url: String, title: String) {
         self.send(DbCommand::RecordVisit { url, title });
+    }
+
+    pub fn update_history_title(&self, url: String, title: String) {
+        self.send(DbCommand::UpdateHistoryTitle { url, title });
     }
 
     pub fn save_session(&self, tabs: Vec<SessionTabSnapshot>) {
@@ -329,8 +341,15 @@ impl StorageManager {
             }
         }
 
+        restrict_database_file_permissions(db_path);
         let conn = Connection::open(db_path)?;
         conn.execute_batch(include_str!("schema.sql"))?;
+        restrict_database_file_permissions(db_path);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            restrict_database_file_permissions(Path::new(&sidecar));
+        }
 
         // The native segmented engine was added in the same 0.7 release as the
         // downloads table. Existing development databases still get an in-place
@@ -737,7 +756,7 @@ impl StorageManager {
     }
 
     /// Spawn dedicated background database worker thread.
-    pub fn start_worker(&self) -> StorageHandle {
+    pub fn start_worker(&self) -> Result<StorageHandle, String> {
         let (tx, rx) = unbounded_channel::<DbCommand>();
         let db_path = self.db_path.clone();
 
@@ -746,9 +765,46 @@ impl StorageManager {
             .spawn(move || {
                 run_worker_loop(db_path, rx);
             })
-            .expect("Failed to spawn sqlite worker thread");
+            .map_err(|error| format!("Failed to spawn sqlite worker thread: {error}"))?;
 
-        StorageHandle { sender: tx }
+        Ok(StorageHandle { sender: tx })
+    }
+}
+
+/// Tighten the SQLite database and sidecar files to owner-only permissions on
+/// Unix. The parent component may be shared (such as `/tmp`), so only the
+/// database files themselves are restricted.
+fn restrict_database_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        // Pre-create with 0600 before SQLite creates WAL/SHM sidecars so they
+        // inherit the database's private mode rather than the process umask.
+        if !path.exists() {
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)
+            {
+                drop(file);
+            }
+        }
+        if path.exists() {
+            if let Err(error) =
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            {
+                tracing::warn!(
+                    "Could not set private permissions on {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 
@@ -789,65 +845,69 @@ fn apply_command(conn: &mut Connection, cmd: DbCommand) {
                 tracing::warn!("Failed to record history visit: {}", e);
             }
         }
-        DbCommand::SaveSession { tabs } => {
-            let tx = match conn.transaction() {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!("Failed to begin session save transaction: {}", e);
-                    return;
-                }
-            };
-
-            let _ = tx.execute("DELETE FROM session_tabs", []);
-
-            for (idx, tab) in tabs.iter().enumerate() {
-                let _ = tx.execute(
-                    "INSERT INTO session_tabs
-                     (tab_index, workspace_id, url, title, is_active, is_hibernated, is_pinned)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        idx as i64,
-                        tab.workspace_id as i64,
-                        tab.url,
-                        tab.title,
-                        if tab.is_active { 1 } else { 0 },
-                        if tab.is_hibernated { 1 } else { 0 },
-                        if tab.is_pinned { 1 } else { 0 },
-                    ],
-                );
+        DbCommand::UpdateHistoryTitle { url, title } => {
+            let res = conn.execute(
+                "UPDATE history
+                 SET title = CASE WHEN ?2 != '' THEN ?2 ELSE title END
+                 WHERE url = ?1",
+                params![url, title],
+            );
+            if let Err(e) = res {
+                tracing::warn!("Failed to update history title: {}", e);
             }
+        }
+        DbCommand::SaveSession { tabs } => {
+            let result = (|| -> Result<(), rusqlite::Error> {
+                let tx = conn.transaction()?;
+                tx.execute("DELETE FROM session_tabs", [])?;
 
-            if let Err(e) = tx.commit() {
-                tracing::warn!("Failed to commit session save transaction: {}", e);
+                for (idx, tab) in tabs.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO session_tabs
+                         (tab_index, workspace_id, url, title, is_active, is_hibernated, is_pinned)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            idx as i64,
+                            tab.workspace_id as i64,
+                            tab.url,
+                            tab.title,
+                            if tab.is_active { 1 } else { 0 },
+                            if tab.is_hibernated { 1 } else { 0 },
+                            if tab.is_pinned { 1 } else { 0 },
+                        ],
+                    )?;
+                }
+
+                tx.commit()
+            })();
+            if let Err(e) = result {
+                tracing::warn!("Failed to save session: {e}");
             }
         }
         DbCommand::SaveWorkspaces { workspaces } => {
-            let tx = match conn.transaction() {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!("Failed to begin workspace save transaction: {}", e);
-                    return;
+            let result = (|| -> Result<(), rusqlite::Error> {
+                let tx = conn.transaction()?;
+                tx.execute("DELETE FROM workspaces", [])?;
+                for workspace in &workspaces {
+                    tx.execute(
+                        "INSERT INTO workspaces
+                         (id, name, icon, color, is_default, is_active, sort_index)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            workspace.id as i64,
+                            Workspace::normalize_name(&workspace.name),
+                            workspace.icon.storage_key(),
+                            workspace.color.storage_key(),
+                            if workspace.is_default { 1 } else { 0 },
+                            if workspace.is_active { 1 } else { 0 },
+                            workspace.id as i64,
+                        ],
+                    )?;
                 }
-            };
-            let _ = tx.execute("DELETE FROM workspaces", []);
-            for workspace in &workspaces {
-                let _ = tx.execute(
-                    "INSERT INTO workspaces
-                     (id, name, icon, color, is_default, is_active, sort_index)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        workspace.id as i64,
-                        Workspace::normalize_name(&workspace.name),
-                        workspace.icon.storage_key(),
-                        workspace.color.storage_key(),
-                        if workspace.is_default { 1 } else { 0 },
-                        if workspace.is_active { 1 } else { 0 },
-                        workspace.id as i64,
-                    ],
-                );
-            }
-            if let Err(e) = tx.commit() {
-                tracing::warn!("Failed to commit workspace save transaction: {}", e);
+                tx.commit()
+            })();
+            if let Err(e) = result {
+                tracing::warn!("Failed to save workspaces: {e}");
             }
         }
         DbCommand::AddBookmark {
@@ -1179,6 +1239,8 @@ fn apply_browser_import(
         report.bookmarks_found = bookmarks.len();
         report.history_found = history.len();
     } else if let Err(error) = result {
+        report.bookmarks_added = 0;
+        report.history_added = 0;
         report.errors.push(error);
     }
     let _ = reply.send(report);

@@ -259,6 +259,22 @@ fn resolve_omnibox_passes_through_absolute_urls() {
 }
 
 #[test]
+fn resolve_omnibox_treats_script_schemes_as_search_queries() {
+    for input in [
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "vbscript:msgbox(1)",
+        "view-source:javascript:alert(1)",
+    ] {
+        let resolved = resolve_omnibox(input);
+        assert!(
+            resolved.starts_with(DEFAULT_SEARCH_URL_PREFIX),
+            "{input:?} must resolve to a search, got {resolved:?}"
+        );
+    }
+}
+
+#[test]
 fn resolve_omnibox_prepends_https_to_bare_domains() {
     assert_eq!(
         resolve_omnibox("github.com/rust-lang"),
@@ -330,6 +346,31 @@ fn bookmark_url_normalization_never_creates_a_search_url() {
     );
     assert_eq!(normalize_bookmark_url("hello world"), None);
     assert_eq!(normalize_bookmark_url("   "), None);
+    for blocked in [
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "vbscript:msgbox(1)",
+        "about:blank",
+    ] {
+        assert_eq!(normalize_bookmark_url(blocked), None, "{blocked:?}");
+    }
+    assert_eq!(
+        normalize_bookmark_url("file:///tmp/page.html"),
+        Some("file:///tmp/page.html".to_string())
+    );
+}
+
+#[test]
+fn command_palette_truncates_long_tab_titles() {
+    let long_title = "A".repeat(120);
+    let tabs = vec![tab(1, &long_title, "https://example.com")];
+    let items = command_palette_items("", &tabs, Some(1), &BrowserPreferences::default());
+    let tab_row = items
+        .into_iter()
+        .find(|item| item.action == CommandAction::SelectTab(1))
+        .expect("tab row");
+    assert!(tab_row.label.chars().count() <= 41, "{:?}", tab_row.label);
+    assert!(tab_row.label.ends_with('…'));
 }
 
 #[test]
@@ -548,9 +589,9 @@ fn resolve_omnibox_preserves_view_source_scheme_case_insensitively() {
 }
 
 #[test]
-fn tooltips_are_limited_to_the_collapsed_rail() {
+fn tooltips_are_available_in_both_rail_modes() {
     assert!(rail_tooltip_enabled(false));
-    assert!(!rail_tooltip_enabled(true));
+    assert!(rail_tooltip_enabled(true));
 }
 
 #[test]

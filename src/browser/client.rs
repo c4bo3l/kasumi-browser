@@ -1,5 +1,5 @@
 use crate::browser::find::{
-    parse_result as parse_find_result, FIND_RESULT_CONSOLE_PREFIX,
+    parse_result as parse_find_result, FIND_RESULT_CONSOLE_PREFIX, MAX_PAYLOAD_BYTES,
     RENDERER_SHIM as FIND_RENDERER_SHIM,
 };
 use crate::browser::notifications::{
@@ -24,6 +24,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// unbounded stream of renderer events on the UI channel.
 const MAX_CONSOLE_MESSAGE_BYTES: usize = 64 * 1024;
 const CONSOLE_EVENTS_PER_SECOND: u64 = 64;
+/// Rich find payloads legitimately exceed ordinary console message caps.
+const MAX_FIND_MESSAGE_BYTES: usize = MAX_PAYLOAD_BYTES + 64;
 
 /// Per-window token cap stored in one atomic so CEF's UI thread never takes a
 /// mutex or blocks under a page console flood.
@@ -678,13 +680,21 @@ wrap_display_handler! {
             if !self.console_limiter.allow_now() {
                 return 1;
             }
-            if message
-                .as_slice()
-                .is_some_and(|slice| slice.len() > MAX_CONSOLE_MESSAGE_BYTES)
-            {
+            // Hard absolute cap before converting to a String. Rich find
+            // payloads get a larger cap than ordinary console messages.
+            let byte_len = message.as_slice().map_or(0, |slice| slice.len());
+            if byte_len > MAX_FIND_MESSAGE_BYTES {
                 return 1;
             }
             let message = message.to_string();
+            let allowed_len = if message.starts_with(FIND_RESULT_CONSOLE_PREFIX) {
+                MAX_FIND_MESSAGE_BYTES
+            } else {
+                MAX_CONSOLE_MESSAGE_BYTES
+            };
+            if message.len() > allowed_len {
+                return 1;
+            }
             let trusted_origin = browser_main_frame_origin(browser);
 
             if message.starts_with(DISPLAY_MEDIA_CONSOLE_PREFIX) {
@@ -698,6 +708,7 @@ wrap_display_handler! {
                 let _ = self.event_sender.send(BrowserEvent::DisplayMediaPickerRequested {
                     tab_id: self.tab_id,
                     token,
+                    origin: trusted_origin.clone(),
                 });
                 // This is an internal control message, not useful page logging.
                 return 1;
@@ -1090,13 +1101,6 @@ wrap_download_handler! {
                 .map(|name| name.to_string())
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| info.suggested_name.clone());
-            let _ = self.event_sender.send(BrowserEvent::DownloadStarted(info));
-
-            // "Ask where to save" delegates the destination to CEF's native
-            // save dialog. Otherwise seed CEF with the configured Downloads
-            // folder so non-segmentable downloads (blob:, data:, file:) also
-            // land there instead of CEF's temp directory. CEF's `download_path`
-            // must include the filename so the suggested extension survives.
             let ask = self.download_preferences.ask_where_to_save();
             let configured = self.download_preferences.download_directory();
             let trimmed = configured.trim();
@@ -1120,6 +1124,7 @@ wrap_download_handler! {
                 tracing::error!("No usable download directory is available; canceling download");
                 return 0;
             }
+            let _ = self.event_sender.send(BrowserEvent::DownloadStarted(info));
             if let Some(path) = download_target_path(&directory, &suggested_name) {
                 let path_text = path.to_string_lossy().to_string();
                 let cef_path = CefString::from(path_text.as_str());
@@ -1286,6 +1291,7 @@ pub fn create_tab_client(
     event_sender: BrowserEventSender,
     adblock_engine: std::sync::Arc<adblock::Engine>,
     adblock_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    first_party_url: std::sync::Arc<RwLock<String>>,
     download_preferences: SharedDownloadPreferences,
     print_options_receiver: Receiver<PrintOptions>,
 ) -> Client {
@@ -1309,6 +1315,7 @@ pub fn create_tab_client(
         event_sender,
         adblock_engine,
         adblock_enabled,
+        first_party_url,
     );
 
     TabClient::new(

@@ -40,6 +40,15 @@ use crate::events::{
     DownloadState, FindOptions, FindSnippet, MediaAccessPermissions, MediaPermissionCallback,
     ParallelDownloadEvent, PrintOptions, UiAction, WebNotification,
 };
+
+/// Sanitize and bound page-controlled console payload text before it is
+/// stored in native chrome state or rendered.
+fn sanitize_bounded_text(value: &str, max_chars: usize) -> String {
+    sanitize_chrome_text(value)
+        .chars()
+        .take(max_chars)
+        .collect()
+}
 use crate::storage::db::{
     BookmarkItem, HistoryItem, SessionTabSnapshot, SitePermission, StorageHandle,
 };
@@ -757,6 +766,10 @@ pub struct TabManager {
     /// waiting for the acknowledgement tick. Pause/resume/cancel are ignored
     /// until that outcome arrives so the state machine cannot race the rename.
     finalizing_downloads: HashSet<u32>,
+    /// Destination paths reserved while their writer finalizes, so a new
+    /// same-name download cannot reuse the path during the async finalize
+    /// window.
+    finalizing_paths: HashMap<u32, PathBuf>,
     /// Background filesystem actor. CEF and winit callbacks only queue writes.
     download_writer: DownloadWriter,
     /// Monotonic token for native request batches. Stale CEF URLRequest callbacks
@@ -907,6 +920,12 @@ pub struct TabManager {
     // Set when CEF forwards Cmd/Ctrl+Shift+C; consumed by the winit handler.
     copy_url_requested: bool,
 
+    /// Coalesced document.title updates waiting for the next watchdog tick.
+    pending_history_titles: HashMap<u64, (String, String)>,
+    /// Latest committed top-level URL snapshot per live browser, shared with
+    /// the adblocker ResourceRequestHandler on CEF's IO thread.
+    top_frame_urls: HashMap<u64, Arc<std::sync::RwLock<String>>>,
+
     // Favicon URLs already requested, and URLs seen before the browser exists.
     requested_favicons: HashSet<(u64, String)>,
     pending_favicon_urls: HashMap<u64, Vec<String>>,
@@ -1027,6 +1046,7 @@ impl TabManager {
             superseded_cef_downloads: HashSet::new(),
             parallel_downloads: HashMap::new(),
             finalizing_downloads: HashSet::new(),
+            finalizing_paths: HashMap::new(),
             download_writer: DownloadWriter::new(),
             next_download_generation: 1,
             next_tab_id: 1,
@@ -1092,6 +1112,8 @@ impl TabManager {
             bookmark_manager_requested: false,
             history_requested: false,
             copy_url_requested: false,
+            pending_history_titles: HashMap::new(),
+            top_frame_urls: HashMap::new(),
             requested_favicons: HashSet::new(),
             pending_favicon_urls: HashMap::new(),
             resolved_favicons: HashSet::new(),
@@ -1331,6 +1353,33 @@ impl TabManager {
             .and_then(|tab| tab.browser.as_ref())
             .and_then(|browser| browser.host())
             .and_then(|host| host.request_context())
+    }
+
+    /// Drop the incognito request context only once no private tab or private
+    /// download can still issue a request through it. Deferring this until after
+    /// event draining keeps a download whose source tab just closed from falling
+    /// back to the persistent global CEF context.
+    fn cleanup_private_context_if_idle(&mut self) {
+        if self.shutting_down
+            || self
+                .tabs
+                .iter()
+                .any(|tab| Self::is_private_workspace(tab.workspace_id))
+        {
+            return;
+        }
+        let has_active_private_download = self
+            .downloads
+            .iter()
+            .any(|info| !info.is_finished() && self.is_private_download(info))
+            || self
+                .parallel_downloads
+                .keys()
+                .any(|id| self.is_private_download_id(*id));
+        if !has_active_private_download {
+            self.private_context = None;
+            self.private_site_permissions.clear();
+        }
     }
 
     fn is_private_download(&self, info: &DownloadInfo) -> bool {
@@ -1785,7 +1834,9 @@ impl TabManager {
         }
         self.workspaces
             .retain(|workspace| !Self::is_private_workspace(workspace.id));
-        self.private_context = None;
+        // `private_context` is dropped after event draining (see
+        // `cleanup_private_context_if_idle`) so a download event queued right
+        // before the last private tab closed still uses the incognito context.
         self.private_site_permissions.clear();
         if Self::is_private_workspace(self.active_workspace_id) {
             self.active_workspace_id = self.normal_workspace_fallback();
@@ -1832,6 +1883,9 @@ impl TabManager {
         self.parallel_downloads.iter().any(|(id, runtime)| {
             Some(*id) != exclude_download_id
                 && runtime.final_path.to_string_lossy().to_lowercase() == candidate_key
+        }) || self.finalizing_paths.iter().any(|(id, path)| {
+            Some(*id) != exclude_download_id
+                && path.to_string_lossy().to_lowercase() == candidate_key
         })
     }
 
@@ -1985,7 +2039,29 @@ impl TabManager {
         self.parallel_downloads.insert(info.id, runtime);
         self.superseded_cef_downloads.insert(info.id);
 
-        let context = self.request_context_for_tab(info.tab_id);
+        let (download_id, _) = (info.id, info.url.clone());
+        let private_download = self.is_private_download(&info);
+        if private_download && self.private_context().is_none() {
+            tracing::error!(
+                "Refusing to start private download {download_id}: incognito request context unavailable"
+            );
+            self.parallel_downloads.remove(&download_id);
+            if let Some(callback) = self.download_callbacks.remove(&download_id) {
+                callback.cancel();
+            }
+            info.engine = DownloadEngine::Parallel;
+            info.state = DownloadState::Interrupted;
+            info.current_speed = 0;
+            info.updated_at = Self::now_unix_secs();
+            self.record_download(info.clone(), None);
+            self.queue_download_notification(&info, DownloadNotificationKind::Failed);
+            return;
+        }
+        let context = if private_download {
+            self.private_context()
+        } else {
+            self.request_context_for_tab(info.tab_id)
+        };
         let probe = parallel_download::start_probe(
             &self.event_sender,
             info.id,
@@ -2086,7 +2162,22 @@ impl TabManager {
             .parallel_downloads
             .get(&download_id)
             .map(|runtime| runtime.tab_id);
-        let context = tab_id.and_then(|tab_id| self.request_context_for_tab(tab_id));
+        let private_download = self.is_private_download_id(download_id)
+            || tab_id.is_some_and(|tab_id| self.is_private_tab(tab_id));
+        let context = if private_download {
+            match self.private_context() {
+                Some(context) => Some(context),
+                None => {
+                    tracing::error!(
+                        "Aborting private download {download_id}: incognito request context unavailable"
+                    );
+                    self.fail_native_download(download_id);
+                    return;
+                }
+            }
+        } else {
+            tab_id.and_then(|tab_id| self.request_context_for_tab(tab_id))
+        };
         let Some(runtime) = self.parallel_downloads.get_mut(&download_id) else {
             return;
         };
@@ -2182,7 +2273,20 @@ impl TabManager {
             return;
         }
 
-        let context = self.request_context_for_tab(tab_id);
+        let context = if self.is_private_download_id(download_id) || self.is_private_tab(tab_id) {
+            match self.private_context() {
+                Some(context) => Some(context),
+                None => {
+                    tracing::error!(
+                        "Aborting private download {download_id}: incognito request context unavailable"
+                    );
+                    self.fail_native_download(download_id);
+                    return;
+                }
+            }
+        } else {
+            self.request_context_for_tab(tab_id)
+        };
 
         let generation = self.next_download_generation;
         self.next_download_generation = self.next_download_generation.wrapping_add(1);
@@ -2317,11 +2421,19 @@ impl TabManager {
                 let Some((part_path, final_path, allow_replace)) = paths else {
                     return;
                 };
+                // Derive the writer's expected length from the chosen segment
+                // plan rather than the probe response, so a failed HEAD's
+                // Content-Length cannot be preallocated for an unknown-length
+                // plain GET fallback.
+                let writer_total = ranges
+                    .last()
+                    .map(|range| (range.end + 1).max(0))
+                    .unwrap_or(0);
                 self.download_writer.start(
                     download_id,
                     part_path,
                     final_path,
-                    total_bytes.max(0),
+                    writer_total,
                     true,
                     allow_replace,
                 );
@@ -2530,11 +2642,12 @@ impl TabManager {
 
     fn resume_native_download(&mut self, download_id: u32) {
         if self.parallel_downloads.contains_key(&download_id) {
-            if self.is_private_download_id(download_id) {
-                // Recreate the ephemeral context if the incognito tab closed;
-                // otherwise request_context_for_tab would fall back to the
-                // persistent global context.
-                let _ = self.private_context();
+            if self.is_private_download_id(download_id) && self.private_context().is_none() {
+                tracing::error!(
+                    "Cannot resume private download {download_id}: incognito request context unavailable"
+                );
+                self.fail_native_download(download_id);
+                return;
             }
             self.resume_segment_requests(download_id);
             self.set_download_state(download_id, DownloadState::InProgress);
@@ -2557,7 +2670,13 @@ impl TabManager {
     fn finish_native_download(&mut self, download_id: u32) {
         self.sync_native_download_info(download_id, false);
         self.cancel_native_requests(download_id);
-        self.parallel_downloads.remove(&download_id);
+        if let Some(path) = self
+            .parallel_downloads
+            .remove(&download_id)
+            .map(|runtime| runtime.final_path)
+        {
+            self.finalizing_paths.insert(download_id, path);
+        }
         self.finalizing_downloads.insert(download_id);
         self.download_writer.flush(download_id);
         self.download_writer.finish(download_id);
@@ -2714,7 +2833,7 @@ impl TabManager {
         } else if self.workspaces.iter().any(|w| w.id == closed.workspace_id) {
             closed.workspace_id
         } else {
-            self.active_workspace_id
+            self.normal_workspace_fallback()
         };
         let index = restore_insert_index(closed.index, self.tabs.len());
         tracing::info!(
@@ -2833,8 +2952,12 @@ impl TabManager {
     /// Close every live browser while preserving tab metadata for session restore.
     pub fn close_all_browsers(&mut self) {
         self.shutting_down = true;
+        self.flush_pending_history_titles();
         self.pending_browser_spawns.clear();
         self.pending_navigation_checks.clear();
+        if let Some(pending) = self.pending_print_dialog.take() {
+            pending.callback.cancel();
+        }
         self.discard_all_media_permissions();
         for tab in &mut self.tabs {
             if let Some(devtools_browser) = tab.devtools.docked_browser.take() {
@@ -2968,9 +3091,9 @@ impl TabManager {
         };
         let workspace_id = self.tabs[index].workspace_id;
         let pinned = !self.tabs[index].pinned;
-        let insert_at = pinned_insert_index(&self.tabs, workspace_id, Some(index));
         let mut tab = self.tabs.remove(index);
         tab.pinned = pinned;
+        let insert_at = insertion_index(&self.tabs, workspace_id, None, pinned);
         self.tabs.insert(insert_at, tab);
         self.sync_session();
     }
@@ -3123,6 +3246,7 @@ impl TabManager {
         self.find_snippets.remove(&id);
         self.find_errors.remove(&id);
         self.release_print_resources_for_tab(id);
+        self.top_frame_urls.remove(&id);
         self.discard_media_permissions_for_tab(id);
         self.requested_favicons.retain(|(tab_id, _)| *tab_id != id);
         self.pending_favicon_urls.remove(&id);
@@ -3664,16 +3788,44 @@ impl TabManager {
         self.pending_navigation_checks.remove(&tab_id);
     }
 
+    /// Update the adblocker's IO-thread view of a tab's top-level URL.
+    fn set_top_frame_url(&self, tab_id: u64, url: &str) {
+        if let Some(shared) = self.top_frame_urls.get(&tab_id) {
+            match shared.write() {
+                Ok(mut guard) => *guard = url.to_string(),
+                Err(poisoned) => *poisoned.into_inner() = url.to_string(),
+            }
+        }
+    }
+
+    /// Flush coalesced document.title history updates at most once per
+    /// watchdog tick so page-driven title changes cannot flood SQLite.
+    fn flush_pending_history_titles(&mut self) -> bool {
+        if self.pending_history_titles.is_empty() {
+            return false;
+        }
+        let pending = std::mem::take(&mut self.pending_history_titles);
+        let Some(storage) = self.storage.as_ref() else {
+            return false;
+        };
+        for (_, (url, title)) in pending {
+            storage.update_history_title(url, title);
+        }
+        true
+    }
+
     /// Queue a browser creation request for the next `about_to_wait` tick.
     fn queue_browser_spawn(&mut self, tab_id: u64, url: String, mode: BrowserSpawnMode) {
         if self.shutting_down {
             return;
         }
-        if self
+        if let Some((_, pending_url, pending_mode)) = self
             .pending_browser_spawns
-            .iter()
-            .any(|(id, _, _)| *id == tab_id)
+            .iter_mut()
+            .find(|(id, _, _)| *id == tab_id)
         {
+            *pending_url = url;
+            *pending_mode = mode;
             return;
         }
         tracing::info!("Queued {mode:?} browser spawn for tab {tab_id} ({url})");
@@ -3728,13 +3880,15 @@ impl TabManager {
             .collect();
 
         for tab_id in due {
-            let Some(check) = self.pending_navigation_checks.remove(&tab_id) else {
+            let Some(check) = self.pending_navigation_checks.get(&tab_id).cloned() else {
                 continue;
             };
             let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+                self.pending_navigation_checks.remove(&tab_id);
                 continue;
             };
-            if Some(tab_id) != self.active_tab_id {
+            if tab.state == TabState::Hibernated {
+                self.pending_navigation_checks.remove(&tab_id);
                 continue;
             }
             let Some(frame) = tab
@@ -3742,11 +3896,22 @@ impl TabManager {
                 .as_ref()
                 .and_then(|browser| browser.main_frame())
             else {
+                // Browser creation may still be in flight; keep the check
+                // without spending a retry attempt. If no creation is pending,
+                // drop the orphaned watchdog instead of spinning forever.
+                if self.pending_browser_creates > 0 {
+                    if let Some(pending) = self.pending_navigation_checks.get_mut(&tab_id) {
+                        pending.deadline = now + Duration::from_millis(750);
+                    }
+                } else {
+                    self.pending_navigation_checks.remove(&tab_id);
+                }
                 continue;
             };
             let current_url = CefString::from(&frame.url()).to_string();
             if !needs_initial_navigation(&current_url, &check.target_url) {
                 tracing::info!("Initial navigation committed for tab {tab_id}: {current_url}");
+                self.pending_navigation_checks.remove(&tab_id);
                 continue;
             }
 
@@ -3768,6 +3933,7 @@ impl TabManager {
                     },
                 );
             } else {
+                self.pending_navigation_checks.remove(&tab_id);
                 tracing::error!(
                     "Initial navigation still blank for tab {tab_id} after {} retries",
                     check.attempt + 1
@@ -3784,12 +3950,22 @@ impl TabManager {
             return false;
         }
         // Private tabs receive CEF's in-memory request context. Keeping it on
-        // the UI thread avoids sharing a request context across FFI handlers.
-        let mut private_context = if self.is_private_tab(tab_id) {
+        // the UI thread avoids sharing a request context across FFI handlers,
+        // and a missing private context fails closed instead of falling back to
+        // CEF's persistent global context.
+        let is_private = self.is_private_tab(tab_id);
+        let mut private_context = if is_private {
             self.private_context()
         } else {
             None
         };
+        if is_private && private_context.is_none() {
+            tracing::error!(
+                "Refusing to spawn private browser for tab {tab_id}: incognito request context unavailable"
+            );
+            self.pending_navigation_checks.remove(&tab_id);
+            return false;
+        }
         // Each browser gets a one-way channel for the latest native print
         // options. CEF's Linux print handler drains it on the UI thread when
         // the print-ready PDF is ready, without sharing a mutable lock.
@@ -3797,11 +3973,15 @@ impl TabManager {
             crossbeam_channel::unbounded::<PrintOptions>();
         self.print_options_senders
             .insert(tab_id, print_options_sender);
+        let top_frame_url = Arc::new(std::sync::RwLock::new(url.to_string()));
+        self.top_frame_urls
+            .insert(tab_id, Arc::clone(&top_frame_url));
         let mut client = client::create_tab_client(
             tab_id,
             self.event_sender.clone(),
             self.adblock_engine.clone(),
             Arc::clone(&self.adblock_enabled),
+            top_frame_url,
             self.download_preferences.clone(),
             print_options_receiver,
         );
@@ -4245,6 +4425,7 @@ impl TabManager {
                         | BrowserEvent::BrowserCreated { .. }
                         | BrowserEvent::DevToolsCreated { .. }
                         | BrowserEvent::DevToolsClosed { .. }
+                        | BrowserEvent::PrintJobFinished { .. }
                 )
             {
                 continue;
@@ -4253,6 +4434,7 @@ impl TabManager {
             handled = true;
         }
         self.resolve_ready_auto_media_permissions();
+        self.cleanup_private_context_if_idle();
         handled
     }
 
@@ -4541,7 +4723,11 @@ impl TabManager {
                     }
                 }
             }
-            BrowserEvent::DisplayMediaPickerRequested { tab_id, token } => {
+            BrowserEvent::DisplayMediaPickerRequested {
+                tab_id,
+                token,
+                origin,
+            } => {
                 // Only the visible tab may open the picker, one at a time, and
                 // the token is bounded. This stops a background page or a
                 // console-loop from repeatedly triggering native window
@@ -4560,7 +4746,20 @@ impl TabManager {
                     tab_id,
                     sources.len()
                 );
+                let origin = normalize_permission_origin(&origin);
                 if sources.is_empty() {
+                    self.pending_display_media_pickers.insert(
+                        token.clone(),
+                        PendingDisplayMediaPicker {
+                            tab_id,
+                            picker: DisplayMediaPicker {
+                                tab_id,
+                                token: token.clone(),
+                                origin,
+                                sources,
+                            },
+                        },
+                    );
                     self.resolve_display_media_picker(token, None);
                     return;
                 }
@@ -4571,6 +4770,7 @@ impl TabManager {
                         picker: DisplayMediaPicker {
                             tab_id,
                             token: token.clone(),
+                            origin,
                             sources,
                         },
                     },
@@ -4887,15 +5087,16 @@ impl TabManager {
             BrowserEvent::TitleChange { tab_id, title } => {
                 let title = sanitize_chrome_text(&title);
                 let private = self.is_private_tab(tab_id);
+                let mut history_update = None;
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.title = title.clone();
                     if !private {
-                        if let Some(ref storage) = self.storage {
-                            storage.record_visit(tab.url.clone(), title);
-                        }
+                        history_update = Some((tab.url.clone(), title));
                     }
                 }
-                self.sync_session();
+                if let Some(update) = history_update {
+                    self.pending_history_titles.insert(tab_id, update);
+                }
             }
             BrowserEvent::AddressChange { tab_id, url } => {
                 // A committed navigation invalidates any prompt from the page
@@ -4908,7 +5109,17 @@ impl TabManager {
                     tracing::info!("Initial navigation committed for tab {tab_id}: {url}");
                 }
                 let private = self.is_private_tab(tab_id);
+                if let Some((pending_url, pending_title)) =
+                    self.pending_history_titles.remove(&tab_id)
+                {
+                    if !private {
+                        if let Some(ref storage) = self.storage {
+                            storage.update_history_title(pending_url, pending_title);
+                        }
+                    }
+                }
                 let mut fallback = None;
+                self.set_top_frame_url(tab_id, &url);
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if tab.url != url {
                         // A new site needs a fresh favicon; stale pixels must not
@@ -5008,8 +5219,24 @@ impl TabManager {
                     return;
                 }
                 if !snippets.is_empty() {
-                    self.find_snippets.insert(tab_id, snippets);
+                    let sanitized: Vec<FindSnippet> = snippets
+                        .into_iter()
+                        .take(80)
+                        .map(|mut snippet| {
+                            snippet.before = sanitize_bounded_text(&snippet.before, 120);
+                            snippet.matched = sanitize_bounded_text(&snippet.matched, 120);
+                            snippet.after = sanitize_bounded_text(&snippet.after, 120);
+                            snippet.heading = sanitize_bounded_text(&snippet.heading, 160);
+                            snippet.href = sanitize_bounded_text(&snippet.href, 512);
+                            snippet.line = sanitize_bounded_text(&snippet.line, 400);
+                            snippet.sentence = sanitize_bounded_text(&snippet.sentence, 400);
+                            snippet.term_index = snippet.term_index.min(7);
+                            snippet
+                        })
+                        .collect();
+                    self.find_snippets.insert(tab_id, sanitized);
                 }
+                let error = sanitize_bounded_text(&error, 240);
                 if !error.is_empty() {
                     self.find_errors.insert(tab_id, error);
                     self.find_results.remove(&tab_id);
@@ -5084,9 +5311,17 @@ impl TabManager {
                     );
                     return;
                 }
+                if current_id.is_none() && browser_id.is_some() && self.pending_browser_creates > 0
+                {
+                    tracing::info!(
+                        "Ignoring stale BrowserClosed for tab {tab_id} browser {browser_id:?}: replacement browser creation is pending"
+                    );
+                    return;
+                }
                 self.pending_navigation_checks.remove(&tab_id);
                 self.discard_media_permissions_for_tab(tab_id);
                 self.release_print_resources_for_tab(tab_id);
+                let mut respawn_active: Option<(u64, String)> = None;
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if browser_identity_matches(current_id, browser_id) {
                         tab.browser = None;
@@ -5099,7 +5334,20 @@ impl TabManager {
                         }
                         tab.devtools.reset_closed();
                         tab.devtools.pending_create = None;
+                        if !self.shutting_down && tab.state != TabState::Hibernated {
+                            if self.active_tab_id == Some(tab_id) {
+                                tab.state = TabState::Active;
+                                respawn_active = Some((tab_id, tab.url.clone()));
+                            } else {
+                                tab.state = TabState::Background {
+                                    since: Instant::now(),
+                                };
+                            }
+                        }
                     }
+                }
+                if let Some((id, url)) = respawn_active {
+                    self.queue_browser_spawn(id, url, BrowserSpawnMode::ActiveOnly);
                 }
             }
             BrowserEvent::BrowserShortcut { tab_id, shortcut } => match shortcut {
@@ -5583,7 +5831,11 @@ impl TabManager {
             callback.cancel();
             return;
         }
-        self.cancel_print_dialog_for_tab(tab_id);
+        // Only one native print panel can own the shared overlay. Cancel any
+        // earlier pending prompt so its CEF callback is never dropped.
+        if let Some(previous) = self.pending_print_dialog.take() {
+            previous.callback.cancel();
+        }
         self.print_options.selection_only = false;
         let options = self.print_options.clone().sanitized();
         self.pending_print_dialog = Some(PendingPrintDialog {
@@ -6058,15 +6310,29 @@ impl TabManager {
                 self.focus_tab(tab_id);
             }
             UiAction::Navigate { tab_id, url } => {
+                let mut live_navigation = false;
+                if self.tabs.iter().any(|t| t.id == tab_id) {
+                    self.set_top_frame_url(tab_id, &url);
+                }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.url = url.clone();
                     if let Some(ref browser) = tab.browser {
                         if let Some(frame) = browser.main_frame() {
                             let cef_url = cef::CefString::from(url.as_str());
                             frame.load_url(Some(&cef_url));
+                            live_navigation = true;
                         }
+                    }
+                }
+                if !live_navigation && self.tabs.iter().any(|t| t.id == tab_id) {
+                    let is_active = self.active_tab_id == Some(tab_id);
+                    if is_active {
+                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            tab.state = TabState::Active;
+                        }
+                        self.cancel_pending_browser_spawn(tab_id);
+                        self.queue_browser_spawn(tab_id, url, BrowserSpawnMode::ActiveOnly);
                     } else {
-                        // If tab was hibernated, waking it triggers navigation to tab.url
                         self.focus_tab(tab_id);
                     }
                 }
@@ -6189,6 +6455,7 @@ impl TabManager {
                 self.cancel_native_requests(download_id);
                 self.download_writer.cancel(download_id);
                 self.parallel_downloads.remove(&download_id);
+                self.finalizing_paths.remove(&download_id);
                 let private = self.is_private_download_id(download_id);
                 if private {
                     self.private_download_ids.insert(download_id);
@@ -6223,6 +6490,7 @@ impl TabManager {
                     self.cancel_native_requests(id);
                     self.download_writer.cancel(id);
                     self.parallel_downloads.remove(&id);
+                    self.finalizing_paths.remove(&id);
                     if let Some(callback) = self.download_callbacks.remove(&id) {
                         callback.cancel();
                     }
@@ -6400,6 +6668,11 @@ impl TabManager {
         let now = Instant::now();
         let mut changed = false;
 
+        if self.flush_pending_history_titles() {
+            self.sync_session();
+            changed = true;
+        }
+
         // Expire DevTools requests that never produced a CEF browser so the
         // bottom HUD never stays stuck and the page keeps its full height.
         const DEVTOOLS_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -6430,6 +6703,7 @@ impl TabManager {
         // the rename/hard-link succeeded; a failure becomes Interrupted + Failed.
         for (download_id, ok) in self.download_writer.take_finalized() {
             self.finalizing_downloads.remove(&download_id);
+            self.finalizing_paths.remove(&download_id);
             let snapshot = self
                 .downloads
                 .iter_mut()
@@ -6510,6 +6784,7 @@ impl TabManager {
 
         let ram_ratio = ram_pressure(self.ram_used_bytes, self.ram_total_bytes);
 
+        self.cleanup_private_context_if_idle();
         // Critical memory pressure: hibernate ALL background tabs immediately
         if is_critical_pressure(ram_ratio) {
             tracing::warn!(
