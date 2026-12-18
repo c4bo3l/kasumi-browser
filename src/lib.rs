@@ -6,6 +6,8 @@ mod app;
 mod browser;
 mod config;
 mod events;
+#[cfg(any(target_os = "linux", test))]
+mod linux_sandbox;
 mod storage;
 mod ui;
 #[cfg(target_os = "windows")]
@@ -4023,6 +4025,18 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
     tracing_subscriber::fmt::init();
     tracing::info!("Kasumi Browser starting (PID: {})", std::process::id());
 
+    // Linux launch gate: Linux support is deferred until manual Linux
+    // verification can be completed. Fail closed before CEF initializes or
+    // any UI loop starts, stating that Linux support is not available yet.
+    // The sandbox preflight, staging, and X11/XWayland groundwork below stays
+    // compiled and tested for a future release; never bypass this gate.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = linux_sandbox::linux_support_gate() {
+        tracing::error!("FATAL: Linux support unavailable: {error}");
+        persist_fatal_startup_error(&format!("Linux support unavailable: {error}"));
+        std::process::exit(1);
+    }
+
     // ── 4. macOS: configure NSApplication CrAppControlProtocol ──────────────
     #[cfg(target_os = "macos")]
     {
@@ -4134,6 +4148,30 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
         }
     }
 
+    // Linux main process preflight: accept unprivileged user namespaces only
+    // with positive sysctl evidence and no blocker; otherwise require a
+    // regular, non-symlink `chrome-sandbox` beside the executable owned by
+    // root with mode 4755. Missing or unusable readiness fails closed here,
+    // before CEF initializes or any UI loop starts.
+    #[cfg(target_os = "linux")]
+    {
+        match linux_sandbox::preflight_linux_sandbox() {
+            Ok(mechanism) => {
+                tracing::info!(
+                    "Linux CEF sandbox preflight passed using {}",
+                    mechanism.label()
+                );
+            }
+            Err(error) => {
+                tracing::error!("FATAL: Linux CEF sandbox preflight failed: {error}");
+                persist_fatal_startup_error(&format!(
+                    "Linux CEF sandbox preflight failed: {error}"
+                ));
+                std::process::exit(1);
+            }
+        }
+    }
+
     let init_result = cef::initialize(
         Some(args.as_main_args()),
         Some(&settings),
@@ -4153,7 +4191,21 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
     let cef_pump_timer = CefPumpTimer::start();
 
     // ── 6. Run winit event loop (wgpu initializes once the window surface exists)
-    let event_loop = match EventLoop::<KasumiEvent>::with_user_event().build() {
+    #[cfg(target_os = "linux")]
+    let event_loop_result = {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        // Force winit's X11 backend on Linux (using XWayland in Wayland
+        // sessions) so raw window handles, native CEF child views, and
+        // transparent overlays match CEF's X11 embedding rather than asking
+        // winit for Wayland-native views. A missing DISPLAY makes `.build()`
+        // fail, which logs, persists, shuts CEF down, and exits nonzero below.
+        let mut builder = EventLoop::<KasumiEvent>::with_user_event();
+        builder.with_x11();
+        builder.build()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let event_loop_result = EventLoop::<KasumiEvent>::with_user_event().build();
+    let event_loop = match event_loop_result {
         Ok(el) => el,
         Err(e) => {
             tracing::error!("Failed to create event loop: {}", e);

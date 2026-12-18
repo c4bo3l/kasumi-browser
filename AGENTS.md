@@ -36,6 +36,7 @@ Every single commit must honor three non-negotiable engineering goals:
 5. **No `Arc<Mutex<Browser>>` Shared Across FFI:** Store `cef::Browser` handles exclusively on the main UI thread inside `TabManager`. Control them via messages/commands, never shared locks.
 6. **Clean Shutdown Sequence:** Close all active `BrowserHost` instances and flush SQLite WAL before exiting the winit loop. On macOS, disable the main-thread CEF pump timer, call `cef::shutdown()` from `about_to_wait` while winit's run-loop observers are still alive, and ignore reentrant `about_to_wait` ticks raised by CEF's NSApp pump. `on_before_close` may be delivered during `cef::shutdown()`; never call CEF message-loop work or shutdown from a `window_event` handler.
 7. **Windows Bootstrap DLL Entry:** The packaged Windows client builds as `kasumi-browser.dll` exporting `RunWinMain` (from `src/windows_entry.rs`); CEF's `bootstrap.exe` is staged as `kasumi-browser.exe` beside it. Forward the bootstrap-provided `sandbox_info` into both `cef::execute_process()` and `cef::initialize()`, keep `browser_subprocess_path` unset on Windows, and fail closed with a logged error and nonzero exit before the UI loop when sandbox information or artifacts are missing. Never launch the direct binary or retry unsandboxed.
+8. **Linux Launch Gate, Sandbox Groundwork & X11 Backend:** On `#[cfg(target_os = "linux")]`, Linux support is not available yet. The browser main process MUST call `linux_sandbox::linux_support_gate()` after logging initialization and before the Linux sandbox preflight or `cef::initialize()`, log and persist a clear support-unavailable error naming the deferred Linux release, and exit nonzero before the UI loop; never bypass the gate or run unsandboxed. The deferred sandbox groundwork MUST stay compiled and tested for a future release: preflight sandbox readiness before `cef::initialize()` (after `cef::execute_process()`). Accept unprivileged user namespaces only on positive sysctl evidence (`user.max_user_namespaces > 0` or `kernel.unprivileged_userns_clone == 1`) with no blocker (`user.max_user_namespaces == 0`, `kernel.unprivileged_userns_clone == 0`, `kernel.apparmor_restrict_unprivileged_userns == 1`; missing/unreadable evidence is blocked). Otherwise require a regular, non-symlink `chrome-sandbox` beside the executable owned `root:root` (uid 0 and gid 0) with mode `4755`; wrong ownership or mode makes the helper unusable. If neither path is usable, log and persist a remediation error naming the helper path and blocked sysctl with `sudo chown root:root <path> && sudo chmod 4755 <path>` / enable-userns guidance, then exit nonzero before the UI loop; never retry unsandboxed. Force winit's X11 backend with `EventLoopBuilderExtX11::with_x11()` before building the event loop on Linux so Wayland sessions use XWayland (Xlib/Xcb raw handles, child views below the top HUD and right of the rail, transparent overlays above the child view); a missing `DISPLAY` event-loop build error must log and exit nonzero. `scripts/stage-linux.sh` MUST stage `chrome-sandbox` beside `kasumi-browser` as `root:root` mode `4755` and verify it with `stat` (`0:0 4755`), failing closed on missing artifacts, sudo failure, or metadata mismatch.
 
 ### 2.2 Code Quality & Rust Best Practices
 - **No `.unwrap()` or `.expect()` in runtime/FFI paths:** Handle missing `Option`s or FFI errors gracefully with `tracing::warn!` / `tracing::error!`.
@@ -72,7 +73,7 @@ Use these exact crate versions and release profile settings:
 ```toml
 [package]
 name = "kasumi-browser"
-version = "0.21.1"
+version = "0.22.0"
 edition = "2021"
 
 [lib]
@@ -151,6 +152,7 @@ kasumi-browser/
 │   └── filters/                  # EasyList / EasyPrivacy filter files (or fallback starter rules)
 └── src/
     ├── lib.rs                    # MiMalloc, runtime run(), CEF execute_process(), initialize(), winit loop, shutdown()
+    ├── linux_sandbox.rs          # Linux launch gate plus deferred userns/helper sandbox readiness preflight and remediation
     ├── main.rs                   # Thin binary entry calling kasumi_browser_client::run(null)
     ├── windows_entry.rs          # Windows-only RunWinMain export forwarding bootstrap sandbox_info
     ├── config.rs                 # Constants & user config (RAM thresholds, idle timeouts, search URL)
@@ -180,7 +182,7 @@ kasumi-browser/
 
 ### 5.1 Chromium Memory & Bloat Switches (`src/app/flags.rs`)
 In `App::on_before_command_line_processing`, verify `process_type` is empty/`None` (main browser process only), then inject:
-- **Sandbox (INV-1):** `apply_sandbox_settings` sets `Settings.no_sandbox = 0` on every platform. Never add `no-sandbox`, `disable-gpu-sandbox`, or `in-process-gpu` switches, and never retry unsandboxed.
+- **Sandbox (INV-1):** `apply_sandbox_settings` sets `Settings.no_sandbox = 0` on every platform. Never add `no-sandbox`, `disable-gpu-sandbox`, or `in-process-gpu` switches, and never retry unsandboxed. Linux support is not available yet: `linux_sandbox::linux_support_gate()` stops every Linux browser-main launch after logging setup with a logged and persisted support-unavailable error before `cef::initialize()`; never bypass the gate. The deferred Linux groundwork runs the `linux_sandbox` preflight before `cef::initialize` and forces winit's X11/XWayland backend; packaged Linux staging enforces a `root:root` mode-`4755` `chrome-sandbox` beside `kasumi-browser`.
 - **Process Consolidation:**
   - `process-per-site` (shares 1 V8/Blink renderer process across tabs from the same domain)
   - `renderer-process-limit=6` (hard cap on concurrent renderer processes)

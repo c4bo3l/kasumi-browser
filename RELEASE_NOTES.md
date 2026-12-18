@@ -4,6 +4,33 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.22.0 — Unreleased
+
+### Security
+
+- Linux support is not available yet: the browser main process now hits a fail-closed launch gate (`linux_sandbox::linux_support_gate()`) after `cef::execute_process` and logging setup, logs and persists a clear support-unavailable error, and exits nonzero before `cef::initialize` or the UI loop. Kasumi currently supports macOS and Windows; Linux support is deferred to a future release.
+- Retained the deferred Linux CEF sandbox groundwork behind that gate for a future release. `src/linux_sandbox.rs` evaluates sandbox readiness from unprivileged user-namespace sysctl evidence (`user.max_user_namespaces`, `kernel.unprivileged_userns_clone`, `kernel.apparmor_restrict_unprivileged_userns`) or a regular, non-symlink `chrome-sandbox` beside the executable owned `root:root` with mode `4755`, failing closed with remediation; `src/lib.rs` keeps the preflight ordering, forced winit X11/XWayland backend, and `DISPLAY` fail-closed handling; `scripts/stage-linux.sh` plus `make linux-staging`, `make linux-tarball`, and `make linux-sandbox-helper` stage and verify the `chrome-sandbox` (`0:0 4755`) and `target/kasumi-browser-<version>-linux-<arch>.tar.gz` layout, with Linux still tested and staged in PR CI as future-release groundwork.
+- Linux builds keep `-Wl,-rpath,$ORIGIN` from `build.rs` so the deferred staged/dev executable can resolve its adjacent `libcef.so` once enabled; the Linux preflight also rejects a `chrome-sandbox` helper whose group is not root (`gid != 0`), enforcing full `root:root` ownership alongside uid 0 and mode 4755.
+
+### Changed
+
+- Added Linux launch-gate tests and source-order invariants asserting the gate runs after `cef::execute_process` and before the deferred Linux sandbox preflight and `cef::initialize`, alongside the existing sandbox readiness matrix, staging/CI packaging, X11/XWayland geometry/overlay, and documentation invariants.
+- Updated `Makefile` (`linux-staging`, `linux-tarball`, `linux-sandbox-helper`, help/`.PHONY`), `.github/workflows/pr.yml`, and `src/bin/bundle/tests.rs` with Linux staging, CI metadata, and documentation invariants.
+- Updated `AGENTS.md` and `README.md` to state that Linux support is not available yet while documenting the deferred Linux sandbox preflight, `chrome-sandbox` staging, userns/SUID helper paths, X11/XWayland behavior, and future HITL smoke/negative checks.
+- Bumped the package, bundle, canonical spec, docs, and installer default version from `0.21.1` to `0.22.0`.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo check --bins` and `cargo check --lib`
+- `cargo test --all-targets` (also `cargo test --bins` and `cargo test --lib`)
+- `bash -n scripts/stage-linux.sh`
+- `python3 -m unittest discover -s scripts -p 'test_update_filter_lists.py' -v`
+- `ruby -e "require 'yaml'; YAML.load_file('.github/workflows/pr.yml')"`
+- Manual Linux smoke is not applicable while Linux support is unavailable; Linux launch exits nonzero with the support-unavailable error before CEF/UI. Windows HITL helper inspection remains pending from the previous sandbox story.
+
+---
+
 ## v0.21.1 — Unreleased
 
 ### Changed

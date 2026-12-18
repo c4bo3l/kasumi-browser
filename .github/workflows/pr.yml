@@ -23,12 +23,15 @@ jobs:
           - name: macOS 15 Intel
             runner: macos-15-intel
             installer: false
+            linux: false
           - name: Windows
             runner: windows-latest
             installer: true
+            linux: false
           - name: Linux
             runner: ubuntu-latest
             installer: false
+            linux: true
     runs-on: ${{ matrix.runner }}
 
     steps:
@@ -89,6 +92,33 @@ jobs:
       - name: Run tests
         if: ${{ !matrix.installer }}
         run: cargo test --all-targets
+
+      - name: Build Linux release and stage sandboxed layout
+        if: ${{ matrix.linux }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_dir="target/release"
+          staging_dir="target/linux-staging"
+          make linux-staging LINUX_RELEASE_DIR="$release_dir" LINUX_STAGING_DIR="$staging_dir"
+
+          test -s "$staging_dir/kasumi-browser"
+          test -s "$staging_dir/libcef.so"
+          test -s "$staging_dir/chrome-sandbox"
+          test -d "$staging_dir/locales"
+
+          rpath_info="$(readelf -d "$staging_dir/kasumi-browser" | grep -E '\((RPATH|RUNPATH)\)')"
+          printf '%s\n' "$rpath_info"
+          printf '%s\n' "$rpath_info" | grep -Fq '$ORIGIN'
+
+          helper_meta="$(stat -c '%u:%g %a' "$staging_dir/chrome-sandbox")"
+          test "$helper_meta" = "0:0 4755"
+
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          tarball="target/kasumi-browser-$version-linux-$(uname -m).tar.gz"
+          test -s "$tarball"
+          tar -tzf "$tarball" >/dev/null
+          tar -tvzf "$tarball" | grep -F 'chrome-sandbox' | grep -F 'rwsr-xr-x'
 
       - name: Run tests (Windows release, static CRT)
         if: ${{ matrix.installer }}
