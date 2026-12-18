@@ -44,6 +44,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TARGET");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "linux" {
+        // Resolve the CEF runtime (`libcef.so`) beside the executable for both
+        // staged releases and direct `target/<profile>` development launches.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+    }
     let target_triple = env::var("TARGET").unwrap_or_default();
     if target_os != "windows" && !target_triple.contains("windows") {
         return;

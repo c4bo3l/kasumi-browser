@@ -534,3 +534,218 @@ fn signing_entitlement_files_match_the_role_matrix() {
     assert!(!empty.contains("<key>"));
     assert!(empty.contains("<dict/>"));
 }
+
+#[test]
+fn linux_switches_and_sandbox_setting_remain_enabled_in_source() {
+    let flags = repo_file("src/app/flags.rs");
+    assert!(flags.contains("settings.no_sandbox = 0;"));
+
+    let plain_start = flags
+        .find("pub const BROWSER_SWITCHES")
+        .expect("BROWSER_SWITCHES declaration");
+    let plain_end = flags[plain_start..]
+        .find("];")
+        .map(|offset| plain_start + offset)
+        .expect("BROWSER_SWITCHES end");
+    let plain = &flags[plain_start..plain_end];
+
+    let valued_start = flags
+        .find("pub const BROWSER_VALUE_SWITCHES")
+        .expect("BROWSER_VALUE_SWITCHES declaration");
+    let valued_end = flags[valued_start..]
+        .find("];")
+        .map(|offset| valued_start + offset)
+        .expect("BROWSER_VALUE_SWITCHES end");
+    let valued = &flags[valued_start..valued_end];
+
+    for forbidden in ["no-sandbox", "disable-gpu-sandbox", "in-process-gpu"] {
+        let literal = format!("\"{forbidden}\"");
+        assert!(
+            !plain.contains(&literal),
+            "plain switch list has {forbidden}"
+        );
+        assert!(
+            !valued.contains(&literal),
+            "valued switch list has {forbidden}"
+        );
+    }
+
+    let lib = repo_file("src/lib.rs");
+    assert!(lib.contains("app::flags::apply_sandbox_settings(&mut settings);"));
+    assert!(lib.contains("settings.external_message_pump = 1;"));
+    assert!(lib.contains("settings.multi_threaded_message_loop = 0;"));
+}
+
+#[test]
+fn linux_staging_script_gates_root_owned_setuid_helper() {
+    let script = repo_file("scripts/stage-linux.sh");
+    assert!(script.contains("BINARY=\"$RELEASE_DIR/kasumi-browser\""));
+    assert!(script.contains("missing Linux executable"));
+    assert!(script.contains("missing CEF runtime artifact"));
+    assert!(script.contains("missing CEF locales directory"));
+
+    for required in [
+        "libcef.so",
+        "chrome-sandbox",
+        "icudtl.dat",
+        "v8_context_snapshot.bin",
+        "chrome_100_percent.pak",
+        "chrome_200_percent.pak",
+        "resources.pak",
+        "locales",
+        "libEGL.so",
+        "libGLESv2.so",
+        "libvk_swiftshader.so",
+        "libvulkan.so.1",
+        "vk_swiftshader_icd.json",
+        "assets/filters",
+    ] {
+        assert!(
+            script.contains(required),
+            "Linux staging script is missing {required}"
+        );
+    }
+
+    // The release directory contains build artifacts too; staging copies the
+    // explicit runtime list instead of the whole directory.
+    assert!(!script.contains("cp -R \"$RELEASE_DIR\""));
+    assert!(!script.contains("cp -R \"$RELEASE_DIR/\""));
+
+    // Ownership/mode enforcement runs through root or sudo, then verifies the
+    // staged helper metadata with stat and fails closed on mismatch.
+    assert!(script.contains("chown root:root \"$STAGING_DIR/chrome-sandbox\""));
+    assert!(script.contains("chmod 4755 \"$STAGING_DIR/chrome-sandbox\""));
+    assert!(script.contains("\"$SUDO_BIN\" chown root:root \"$STAGING_DIR/chrome-sandbox\""));
+    assert!(script.contains("\"$SUDO_BIN\" chmod 4755 \"$STAGING_DIR/chrome-sandbox\""));
+    assert!(script.contains("command -v \"$SUDO_BIN\""));
+    assert!(script.contains("stat -c '%u:%g %a' \"$STAGING_DIR/chrome-sandbox\""));
+    assert!(script.contains("\"0:0 4755\""));
+    assert!(script.contains("staging is missing $required in $STAGING_DIR"));
+    assert!(script.contains("Staged sandboxed Linux layout"));
+}
+
+#[test]
+fn linux_staging_makefile_and_ci_verify_sandbox_helper_metadata() {
+    let makefile = repo_file("Makefile");
+    assert!(makefile.contains("linux-staging: release"));
+    assert!(makefile
+        .contains("bash scripts/stage-linux.sh \"$(LINUX_RELEASE_DIR)\" \"$(LINUX_STAGING_DIR)\""));
+    assert!(makefile.contains("LINUX_ARCH ?= $(shell uname -m)"));
+    assert!(makefile
+        .contains("LINUX_TARBALL = target/kasumi-browser-$(VERSION)-linux-$(LINUX_ARCH).tar.gz"));
+    assert!(makefile.contains(
+        "tar --owner=0 --group=0 --numeric-owner -C \"$(LINUX_STAGING_DIR)\" -czf \"$(LINUX_TARBALL)\" ."
+    ));
+    assert!(makefile.contains("test -s \"$(LINUX_TARBALL)\""));
+    assert!(makefile.contains("linux-tarball: linux-staging"));
+    assert!(makefile.contains("linux-staging linux-tarball linux-sandbox-helper"));
+    assert!(makefile.contains("linux-sandbox-helper:"));
+    assert!(makefile.contains("LINUX_PROFILE ?= debug"));
+    assert!(makefile.contains("target/$(LINUX_PROFILE)/chrome-sandbox"));
+    assert!(makefile.contains("chown root:root"));
+    assert!(makefile.contains("chmod 4755"));
+    assert!(makefile.contains("stat -c '%u:%g %a'"));
+    assert!(makefile.contains("@echo \"  make linux-staging"));
+    assert!(makefile.contains("@echo \"  make linux-tarball"));
+    assert!(makefile.contains("@echo \"  make linux-sandbox-helper"));
+
+    let ci = repo_file(".github/workflows/pr.yml");
+    assert!(ci.contains("linux: true"));
+    assert!(ci.contains("linux: false"));
+    assert!(ci.contains("if: ${{ matrix.linux }}"));
+    assert!(ci.contains(
+        "make linux-staging LINUX_RELEASE_DIR=\"$release_dir\" LINUX_STAGING_DIR=\"$staging_dir\""
+    ));
+    assert!(ci.contains("test -s \"$staging_dir/kasumi-browser\""));
+    assert!(ci.contains("test -s \"$staging_dir/libcef.so\""));
+    assert!(ci.contains("test -s \"$staging_dir/chrome-sandbox\""));
+    assert!(ci.contains("stat -c '%u:%g %a' \"$staging_dir/chrome-sandbox\""));
+    assert!(ci.contains("test \"$helper_meta\" = \"0:0 4755\""));
+    assert!(ci.contains("tarball=\"target/kasumi-browser-$version-linux-$(uname -m).tar.gz\""));
+    assert!(ci.contains("test -s \"$tarball\""));
+    assert!(ci.contains("tar -tzf \"$tarball\" >/dev/null"));
+    assert!(ci.contains("tar -tvzf \"$tarball\" | grep -F 'chrome-sandbox' | grep -F 'rwsr-xr-x'"));
+    assert!(ci.contains(
+        "rpath_info=\"$(readelf -d \"$staging_dir/kasumi-browser\" | grep -E '\\((RPATH|RUNPATH)\\)')\""
+    ));
+    assert!(ci.contains("printf '%s\\n' \"$rpath_info\" | grep -Fq '$ORIGIN'"));
+}
+
+#[test]
+fn linux_build_sets_origin_rpath_for_adjacent_libcef() {
+    let build = repo_file("build.rs");
+    let rpath_pos = build
+        .find("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN")
+        .expect("Linux build script emits $ORIGIN rpath");
+    let windows_return_pos = build
+        .find("if target_os != \"windows\"")
+        .expect("Windows-only early return");
+    assert!(
+        build.contains("if target_os == \"linux\""),
+        "origin rpath must be Linux-targeted"
+    );
+    assert!(
+        rpath_pos < windows_return_pos,
+        "Linux rpath must be emitted before the Windows-only early return"
+    );
+
+    let ci = repo_file(".github/workflows/pr.yml");
+    assert!(ci.contains("readelf -d \"$staging_dir/kasumi-browser\""));
+    assert!(ci.contains("grep -Fq '$ORIGIN'"));
+}
+
+#[test]
+fn linux_sandbox_docs_cover_staging_xwayland_and_manual_smoke() {
+    let readme = repo_file("README.md");
+    for needle in [
+        "make linux-staging",
+        "make linux-tarball",
+        "kasumi-browser-<version>-linux-<arch>.tar.gz",
+        "scripts/stage-linux.sh",
+        "make linux-sandbox-helper",
+        "LINUX_PROFILE=release",
+        "unprivileged user namespaces",
+        "XWayland",
+        "DISPLAY",
+        "chrome-sandbox",
+        "root:root",
+        "4755",
+        "--no-sandbox",
+        "--disable-gpu-sandbox",
+        "--in-process-gpu",
+    ] {
+        assert!(
+            readme.contains(needle),
+            "README must document Linux sandbox detail {needle:?}"
+        );
+    }
+    let readme_lower = readme.to_ascii_lowercase();
+    assert!(!readme_lower.contains("linux `chrome-sandbox` layout remains a follow-up"));
+    assert!(!readme_lower.contains("linux needs `chrome-sandbox` beside the binary"));
+    assert!(readme.contains("Linux support is not available yet"));
+    assert!(readme.contains("support-unavailable error"));
+
+    let agents = repo_file("AGENTS.md");
+    assert!(agents.contains("Linux Launch Gate"));
+    assert!(agents.contains("Linux support is not available yet"));
+    assert!(agents.contains("support-unavailable error"));
+    assert!(agents.contains("linux_support_gate"));
+    assert!(agents.contains("with_x11"));
+    assert!(agents.contains("chrome-sandbox"));
+    assert!(agents.contains("4755"));
+
+    let release_notes = repo_file("RELEASE_NOTES.md");
+    let latest_start = release_notes
+        .find("## v")
+        .expect("release notes have a version heading");
+    let latest_end = release_notes[latest_start + 1..]
+        .find("\n## v")
+        .map(|offset| latest_start + 1 + offset)
+        .unwrap_or(release_notes.len());
+    let latest = &release_notes[latest_start..latest_end];
+    assert!(latest.contains("Linux"));
+    assert!(latest.contains("not available yet"));
+    assert!(latest.contains("chrome-sandbox"));
+    assert!(latest.contains("4755"));
+    assert!(latest.contains("XWayland") || latest.contains("X11"));
+}

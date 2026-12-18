@@ -1072,3 +1072,158 @@ fn macos_dev_framework_stages_beside_unbundled_executable() {
     );
     let _ = std::fs::remove_dir_all(&fixture);
 }
+
+#[test]
+fn linux_launch_gate_fails_closed_before_cef_initialization() {
+    let lib = include_str!("lib.rs").replace("\r\n", "\n");
+    let execute_pos = lib
+        .find("cef::execute_process(")
+        .expect("execute_process call");
+    let gate_pos = lib
+        .find("linux_sandbox::linux_support_gate()")
+        .expect("Linux launch gate call");
+    let preflight_pos = lib
+        .find("linux_sandbox::preflight_linux_sandbox()")
+        .expect("Linux sandbox preflight call");
+    let init_pos = lib.find("cef::initialize(").expect("initialize call");
+
+    assert!(
+        execute_pos < gate_pos,
+        "Linux launch gate must run in the main process after execute_process"
+    );
+    assert!(
+        gate_pos < preflight_pos,
+        "Linux launch gate must block before the sandbox preflight"
+    );
+    assert!(
+        preflight_pos < init_pos,
+        "Linux sandbox groundwork must remain before cef::initialize"
+    );
+
+    let gate = &lib[gate_pos..preflight_pos];
+    assert!(gate.contains("Linux support unavailable"));
+    assert!(gate.contains("persist_fatal_startup_error"));
+    assert!(gate.contains("std::process::exit(1)"));
+
+    let module = include_str!("linux_sandbox.rs").replace("\r\n", "\n");
+    assert!(module.contains("pub const LINUX_SUPPORT_UNAVAILABLE"));
+    assert!(module.contains("Linux support is not available yet"));
+    assert!(module.contains("pub fn linux_support_gate()"));
+}
+
+#[test]
+fn linux_sandbox_preflight_runs_after_execute_process_and_before_initialize() {
+    let lib = include_str!("lib.rs").replace("\r\n", "\n");
+    assert!(lib.contains("#[cfg(any(target_os = \"linux\", test))]\nmod linux_sandbox;"));
+
+    let execute_pos = lib
+        .find("cef::execute_process(")
+        .expect("execute_process call");
+    let preflight_pos = lib
+        .find("linux_sandbox::preflight_linux_sandbox()")
+        .expect("Linux sandbox preflight call");
+    let init_pos = lib.find("cef::initialize(").expect("initialize call");
+
+    assert!(
+        execute_pos < preflight_pos,
+        "Linux sandbox preflight must run in the main process after execute_process"
+    );
+    assert!(
+        preflight_pos < init_pos,
+        "Linux sandbox preflight must fail closed before cef::initialize"
+    );
+
+    let preflight = &lib[preflight_pos..init_pos];
+    assert!(preflight.contains("Linux CEF sandbox preflight failed"));
+    assert!(preflight.contains("persist_fatal_startup_error"));
+    assert!(preflight.contains("std::process::exit(1)"));
+    assert!(preflight.contains("mechanism.label()"));
+
+    // No unsandboxed retry path is present in the runtime entry point.
+    assert!(!lib.contains("no_sandbox = 1"));
+    assert!(!lib.contains("no-sandbox"));
+    assert!(!lib.contains("disable-gpu-sandbox"));
+    assert!(!lib.contains("in-process-gpu"));
+}
+
+#[test]
+fn linux_event_loop_builder_forces_x11_before_build() {
+    let lib = include_str!("lib.rs").replace("\r\n", "\n");
+    assert!(lib.contains("use winit::platform::x11::EventLoopBuilderExtX11;"));
+
+    let builder_pos = lib
+        .find("EventLoop::<KasumiEvent>::with_user_event()")
+        .expect("winit event loop builder");
+    let tail = &lib[builder_pos..];
+    let x11_pos = tail.find("with_x11()").expect("forced X11 backend call");
+    let build_pos = tail.find("builder.build()").expect("event loop build");
+    assert!(
+        x11_pos < build_pos,
+        "Linux must force the X11 backend before building the winit event loop"
+    );
+
+    // The builder path is Linux-gated so macOS and Windows keep their existing
+    // event-loop construction.
+    assert!(lib.contains(
+        "    #[cfg(target_os = \"linux\")]\n    let event_loop_result = {\n        use winit::platform::x11::EventLoopBuilderExtX11;"
+    ));
+
+    // A missing DISPLAY fails event-loop creation with a logged, persisted
+    // error and nonzero exit instead of continuing unsandboxed.
+    assert!(tail.contains("Failed to create event loop"));
+    assert!(tail.contains("persist_fatal_startup_error"));
+    assert!(tail.contains("cef::shutdown();"));
+    assert!(tail.contains("std::process::exit(1);"));
+}
+
+#[test]
+fn xwayland_child_view_geometry_stays_below_hud_and_right_of_rail() {
+    // Under XWayland winit uses the forced X11 backend; compute_layout keeps
+    // the page viewport right of the rail and below the top HUD, and X11
+    // physical-pixel conversion preserves those insets at HiDPI scales.
+    let (page, _devtools) = compute_layout(2560, 1600, 2.0, true, DEVTOOLS_DEFAULT_HEIGHT, false);
+    assert_eq!(page.x, 208);
+    assert_eq!(page.y, TOP_HUD_HEIGHT as u32);
+    assert_eq!(page.width, 1280 - 208);
+    assert_eq!(page.height, 800 - TOP_HUD_HEIGHT as u32);
+    assert_eq!(
+        page.to_physical(),
+        (
+            416,
+            TOP_HUD_HEIGHT as u32 * 2,
+            2560 - 416,
+            1600 - TOP_HUD_HEIGHT as u32 * 2
+        )
+    );
+
+    let (collapsed, _) = compute_layout(1920, 1080, 1.5, false, DEVTOOLS_DEFAULT_HEIGHT, false);
+    assert_eq!(collapsed.x, 44);
+    assert_eq!(collapsed.y, TOP_HUD_HEIGHT as u32);
+    assert_eq!(collapsed.width, 1280 - 44);
+    assert_eq!(collapsed.height, 720 - TOP_HUD_HEIGHT as u32);
+}
+
+#[test]
+fn linux_xwayland_embedding_and_native_overlays_match_cef_child_view() {
+    let lib = include_str!("lib.rs");
+    // The forced X11/XWayland winit window provides an Xlib or Xcb raw window
+    // handle, both of which are mapped into CEF's child X11 view parent.
+    assert!(lib
+        .contains("RawWindowHandle::Xlib(xlib) => xlib.window as usize as *mut std::ffi::c_void"));
+    assert!(lib.contains(
+        "RawWindowHandle::Xcb(xcb) => xcb.window.get() as usize as *mut std::ffi::c_void"
+    ));
+
+    // Native overlays are separate transparent top-level windows shown and
+    // focused above the main window's CEF child view, while tooltip and
+    // notification windows are always-on-top and click-through/active as
+    // required. Linux takes the transparent path because it is not Windows.
+    assert!(lib.contains("attrs = attrs.with_transparent(true);"));
+    assert!(lib.contains(".with_window_level(WindowLevel::AlwaysOnTop);"));
+    assert!(lib.contains("window.set_window_level(WindowLevel::AlwaysOnTop);"));
+    assert!(lib.contains("window.set_visible(true);"));
+    assert!(lib.contains("window.focus_window();"));
+    // Overlay positioning follows the main window origin and scale factor.
+    assert!(lib.contains("overlay_screen_position(origin, (0.0, 0.0), main.scale_factor())"));
+    assert!(lib.contains("compute_layout("));
+}
