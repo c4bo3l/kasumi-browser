@@ -28,7 +28,7 @@ Every single commit must honor three non-negotiable engineering goals:
 
 ### 2.1 Rust + CEF FFI & Lifecycle Rules
 1. **`mimalloc` First:** `#[global_allocator] static GLOBAL: MiMalloc = MiMalloc;` MUST appear at the top of `src/main.rs`.
-2. **macOS Dynamic Library Loader:** On `#[cfg(target_os = "macos")]`, `cef::library_loader::LibraryLoader` MUST load the CEF framework at the very start of `main()` before `cef::args::Args` or `cef::execute_process()` is called.
+2. **macOS Dynamic Library Loader:** On `#[cfg(target_os = "macos")]`, `cef::library_loader::LibraryLoader` MUST load the CEF framework at the very start of `main()` before `cef::args::Args` or `cef::execute_process()` is called. **Helper sandbox exception:** helper subprocesses (`--type=<value>`) MUST initialize `libcef_sandbox.dylib` through a fallible dlopen/dlsym wrapper before loading the CEF framework, keep the sandbox context alive through `cef::execute_process()`, and destroy it before exiting. The main process skips helper sandbox initialization, preflights the sandbox dylib before `cef::initialize()`, and loads the framework before `cef::execute_process()`. Any missing sandbox artifact or failed initialization logs an error and exits nonzero before the UI loop; never fall back to `no_sandbox = 1` or add sandbox-disabling switches.
 3. **Subprocess Fork Trap:** Chromium spawns renderer, GPU, and utility subprocesses by re-executing the main binary with `--type=...`. `cef::execute_process()` MUST run before initializing `winit`, `tokio`, `wgpu`, or `rusqlite`. If `exit_code >= 0`, call `std::process::exit(exit_code)` immediately.
 4. **Never Block Chromium Threads:** CEF executes callbacks on `TID_UI`, `TID_IO`, and `TID_FILE`.
    - **FORBIDDEN:** Synchronous disk I/O, SQLite queries, or `std::sync::Mutex` locks that contend across threads inside any CEF handler (`Client`, `LifeSpanHandler`, `LoadHandler`, `RequestHandler`, `ResourceRequestHandler`).
@@ -59,7 +59,7 @@ Use these exact crate versions and release profile settings:
 ```toml
 [package]
 name = "kasumi-browser"
-version = "0.18.2"
+version = "0.19.0"
 edition = "2021"
 
 [dependencies]
@@ -161,6 +161,7 @@ kasumi-browser/
 
 ### 5.1 Chromium Memory & Bloat Switches (`src/app/flags.rs`)
 In `App::on_before_command_line_processing`, verify `process_type` is empty/`None` (main browser process only), then inject:
+- **Sandbox (INV-1):** `apply_sandbox_settings` sets `Settings.no_sandbox = 0` on every platform. Never add `no-sandbox`, `disable-gpu-sandbox`, or `in-process-gpu` switches, and never retry unsandboxed.
 - **Process Consolidation:**
   - `process-per-site` (shares 1 V8/Blink renderer process across tabs from the same domain)
   - `renderer-process-limit=6` (hard cap on concurrent renderer processes)

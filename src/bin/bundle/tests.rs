@@ -1,6 +1,9 @@
 #[cfg(target_os = "macos")]
 use super::{add_capture_usage_keys, insert_plist_string_key, xml_escape};
-use super::{bundle_version, copy_optional_filter_assets};
+use super::{
+    bundle_version, codesign_sign_args, codesign_verify_args, copy_optional_filter_assets,
+    framework_library_macho_files, signing_plan, verification_targets, HelperRole, SignTargetKind,
+};
 use std::path::Path;
 
 const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -178,4 +181,258 @@ fn optional_filter_assets_copy_into_executable_directory_when_present() {
     );
     assert!(!executable.join("assets/filters/notes.md").exists());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn signing_fixture(name: &str) -> std::path::PathBuf {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "kasumi-bundle-signing-{name}-{}-{unique}",
+        std::process::id()
+    ))
+}
+
+fn seed_signing_bundle(root: &Path, helper_suffixes: &[&str]) -> std::path::PathBuf {
+    let bundle = root.join("kasumi-browser.app");
+    let frameworks = bundle.join("Contents/Frameworks");
+    let framework = frameworks.join("Chromium Embedded Framework.framework");
+    let libraries = framework.join("Libraries");
+    std::fs::create_dir_all(&libraries).expect("seed framework libraries");
+    std::fs::write(
+        framework.join("Chromium Embedded Framework"),
+        b"\xcf\xfa\xed\xfe fixture",
+    )
+    .expect("seed framework binary");
+    let macho = [0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0];
+    for name in [
+        "libcef_sandbox.dylib",
+        "libvk_swiftshader.dylib",
+        "libvulkan.dylib",
+    ] {
+        std::fs::write(libraries.join(name), macho).expect("seed framework mach-o");
+    }
+    std::fs::write(
+        libraries.join("vk_swiftshader_icd.json"),
+        b"{\"file_format_version\":\"1.0.0\"}\n",
+    )
+    .expect("seed icd json");
+    for suffix in helper_suffixes {
+        let helper = frameworks.join(format!("kasumi-browser {suffix}.app/Contents/MacOS"));
+        std::fs::create_dir_all(helper).expect("seed helper app");
+    }
+    bundle
+}
+
+const ALL_HELPER_SUFFIXES: &[&str] = &[
+    "Helper (GPU)",
+    "Helper (Renderer)",
+    "Helper (Plugin)",
+    "Helper (Alerts)",
+    "Helper",
+];
+
+#[test]
+fn signing_plan_is_inside_out_with_role_entitlements() {
+    let root = signing_fixture("plan");
+    let bundle = seed_signing_bundle(&root, ALL_HELPER_SUFFIXES);
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plan = signing_plan(&bundle, manifest).expect("valid signing plan");
+
+    // 3 framework Mach-O libraries + framework bundle + 5 helpers + main app.
+    assert_eq!(plan.len(), 10);
+    let framework_dir = bundle.join("Contents/Frameworks/Chromium Embedded Framework.framework");
+    let libraries = framework_library_macho_files(&framework_dir).expect("framework libraries");
+    assert_eq!(libraries.len(), 3);
+    assert!(libraries
+        .iter()
+        .all(|path| path.extension().and_then(|ext| ext.to_str()) == Some("dylib")));
+    for (target, expected) in plan[..3].iter().zip(&libraries) {
+        assert_eq!(target.kind, SignTargetKind::FrameworkLibrary);
+        assert_eq!(&target.path, expected);
+        assert!(target.entitlements.is_none());
+    }
+    assert_eq!(plan[3].kind, SignTargetKind::FrameworkBundle);
+    assert_eq!(plan[3].path, framework_dir);
+    assert!(plan[3].entitlements.is_none());
+
+    let expected_roles = [
+        HelperRole::Gpu,
+        HelperRole::Renderer,
+        HelperRole::Plugin,
+        HelperRole::Alerts,
+        HelperRole::Generic,
+    ];
+    for (target, role) in plan[4..9].iter().zip(expected_roles) {
+        assert_eq!(target.kind, SignTargetKind::Helper(role));
+        let expected_entitlements = manifest.join(role.entitlements_file());
+        assert_eq!(target.entitlements.as_ref(), Some(&expected_entitlements));
+        let expected_file = match role {
+            HelperRole::Gpu | HelperRole::Renderer => "KasumiHelperAllowJit.entitlements",
+            HelperRole::Plugin | HelperRole::Alerts | HelperRole::Generic => {
+                "KasumiHelper.entitlements"
+            }
+        };
+        assert_eq!(
+            target
+                .entitlements
+                .as_ref()
+                .and_then(|path| path.file_name()),
+            Some(std::ffi::OsStr::new(expected_file))
+        );
+    }
+
+    assert_eq!(plan[9].kind, SignTargetKind::MainApp);
+    assert_eq!(plan[9].path, bundle);
+    assert_eq!(
+        plan[9].entitlements.as_ref(),
+        Some(&manifest.join("assets/macos/KasumiBrowser.entitlements"))
+    );
+
+    let framework_positions = plan
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| {
+            matches!(
+                target.kind,
+                SignTargetKind::FrameworkLibrary | SignTargetKind::FrameworkBundle
+            )
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let helper_positions = plan
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| matches!(target.kind, SignTargetKind::Helper(_)))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let main_position = plan
+        .iter()
+        .position(|target| target.kind == SignTargetKind::MainApp)
+        .expect("main app target");
+    assert!(framework_positions.iter().max() < helper_positions.iter().min());
+    assert!(helper_positions.iter().max() < Some(&main_position));
+
+    let verified = verification_targets(&plan).collect::<Vec<_>>();
+    assert_eq!(verified.len(), 6);
+    assert!(verified.iter().all(|target| matches!(
+        target.kind,
+        SignTargetKind::Helper(_) | SignTargetKind::MainApp
+    )));
+    assert_eq!(
+        verified.last().map(|target| &target.kind),
+        Some(&SignTargetKind::MainApp)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn signing_plan_fails_closed_on_missing_helpers_or_framework() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    let root = signing_fixture("missing-helper");
+    let bundle = seed_signing_bundle(
+        &root,
+        &[
+            "Helper (GPU)",
+            "Helper (Renderer)",
+            "Helper (Plugin)",
+            "Helper (Alerts)",
+        ],
+    );
+    assert!(signing_plan(&bundle, manifest).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+
+    let root = signing_fixture("missing-framework");
+    let bundle = seed_signing_bundle(&root, ALL_HELPER_SUFFIXES);
+    let framework_binary = bundle
+        .join("Contents/Frameworks/Chromium Embedded Framework.framework")
+        .join("Chromium Embedded Framework");
+    std::fs::remove_file(framework_binary).expect("remove framework binary");
+    assert!(signing_plan(&bundle, manifest).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn codesign_arguments_follow_identity_and_entitlement_rules() {
+    let target = Path::new("/tmp/KasumiBrowser.app");
+    let entitlements = Path::new("/repo/assets/macos/KasumiHelper.entitlements");
+
+    let ad_hoc = codesign_sign_args(None, Some(entitlements), target);
+    let ad_hoc_strings: Vec<String> = ad_hoc
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        ad_hoc_strings,
+        vec![
+            "--force",
+            "--sign",
+            "-",
+            "--entitlements",
+            "/repo/assets/macos/KasumiHelper.entitlements",
+            "/tmp/KasumiBrowser.app",
+        ]
+    );
+    assert!(!ad_hoc_strings
+        .iter()
+        .any(|arg| arg == "--deep" || arg == "--options" || arg == "--timestamp"));
+
+    let identity = "Developer ID Application: Example (TEAM123)";
+    let release = codesign_sign_args(Some(identity), None, target);
+    let release_strings: Vec<String> = release
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        release_strings,
+        vec![
+            "--force",
+            "--sign",
+            identity,
+            "--options",
+            "runtime",
+            "--timestamp",
+            "/tmp/KasumiBrowser.app",
+        ]
+    );
+
+    let release_with_entitlements = codesign_sign_args(Some(identity), Some(entitlements), target);
+    assert!(release_with_entitlements
+        .iter()
+        .any(|arg| arg == "--entitlements"));
+    assert!(!release_with_entitlements.iter().any(|arg| arg == "--deep"));
+
+    let verify = codesign_verify_args(target);
+    let verify_strings: Vec<String> = verify
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        verify_strings,
+        vec!["--verify", "--deep", "--strict", "/tmp/KasumiBrowser.app"]
+    );
+}
+
+#[test]
+fn signing_entitlement_files_match_the_role_matrix() {
+    let main = repo_file("assets/macos/KasumiBrowser.entitlements");
+    assert!(main.contains("<key>com.apple.security.device.camera</key>"));
+    assert!(main.contains("<key>com.apple.security.device.audio-input</key>"));
+    assert!(!main.contains("allow-jit"));
+    assert!(!main.contains("allow-unsigned-executable-memory"));
+    assert!(!main.contains("disable-library-validation"));
+
+    let allow_jit = repo_file("assets/macos/KasumiHelperAllowJit.entitlements");
+    assert!(allow_jit.contains("<key>com.apple.security.cs.allow-jit</key>"));
+    assert!(allow_jit.contains("<true/>"));
+    assert_eq!(allow_jit.matches("<key>").count(), 1);
+    assert!(!allow_jit.contains("device.camera"));
+    assert!(!allow_jit.contains("device.audio-input"));
+
+    let empty = repo_file("assets/macos/KasumiHelper.entitlements");
+    assert!(!empty.contains("<key>"));
+    assert!(empty.contains("<dict/>"));
 }

@@ -246,6 +246,77 @@ static SHUTDOWN_PROXY: OnceLock<winit::event_loop::EventLoopProxy<KasumiEvent>> 
 static SHORTCUT_PROXY: OnceLock<winit::event_loop::EventLoopProxy<KasumiEvent>> = OnceLock::new();
 
 #[cfg(target_os = "macos")]
+unsafe extern "C" fn mac_occlusion_update_noop(
+    _this: *mut std::ffi::c_void,
+    _cmd: *const std::ffi::c_void,
+) {
+}
+
+/// Chromium's `WebContentsOcclusionCheckerMac` schedules a zero-delay
+/// `performOcclusionStateUpdates` on window/browser close. `cef::shutdown()`
+/// destroys the content client singleton, so if that delayed perform fires
+/// afterwards it dereferences freed memory and crashes the process. Cancel any
+/// pending request around `cef::shutdown()` and neutralize the method so a
+/// notification-driven reschedule during AppKit teardown is also a no-op; this
+/// is safe before CEF loads or if the internal class changes.
+#[cfg(target_os = "macos")]
+fn neutralize_mac_occlusion_updates() {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    let class = unsafe { objc2::ffi::objc_getClass(c"WebContentsOcclusionCheckerMac".as_ptr()) };
+    if class.is_null() {
+        return;
+    }
+    let msg_send: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
+        unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as *const ()) };
+    let target = unsafe {
+        msg_send(
+            class as *mut c_void,
+            sel_to_ptr(objc2::runtime::Sel::register(c"sharedInstance")),
+        )
+    };
+    if target.is_null() {
+        return;
+    }
+    let update_selector = objc2::runtime::Sel::register(c"performOcclusionStateUpdates");
+    let nsobject = unsafe { objc2::ffi::objc_getClass(c"NSObject".as_ptr()) };
+    if nsobject.is_null() {
+        return;
+    }
+    let cancel: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+    ) = unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as *const ()) };
+    unsafe {
+        cancel(
+            nsobject as *mut c_void,
+            sel_to_ptr(objc2::runtime::Sel::register(
+                c"cancelPreviousPerformRequestsWithTarget:selector:object:",
+            )),
+            target,
+            sel_to_ptr(update_selector),
+            ptr::null_mut(),
+        );
+    }
+    extern "C" {
+        fn class_getInstanceMethod(cls: *mut c_void, name: *const c_void) -> *mut c_void;
+        fn method_setImplementation(method: *mut c_void, imp: *mut c_void) -> *mut c_void;
+    }
+    let method =
+        unsafe { class_getInstanceMethod(class as *mut c_void, sel_to_ptr(update_selector)) };
+    if !method.is_null() {
+        let noop: unsafe extern "C" fn(*mut c_void, *const c_void) = mac_occlusion_update_noop;
+        unsafe {
+            method_setImplementation(method, noop as *mut c_void);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" fn cef_shutdown_observer_callback(
     _observer: cf::CFRunLoopObserverRef,
     _activity: u32,
@@ -264,7 +335,11 @@ unsafe extern "C" fn cef_shutdown_observer_callback(
     // doing that inside winit's single-entry handler panics with
     // "tried to handle event while another event is currently being handled".
     tracing::info!("Running deferred CEF shutdown outside the winit event handler");
+    neutralize_mac_occlusion_updates();
     cef::shutdown();
+    // CEF teardown can post window occlusion notifications that schedule the
+    // same delayed perform while the content client is being destroyed.
+    neutralize_mac_occlusion_updates();
 
     if let Some(proxy) = SHUTDOWN_PROXY.get() {
         let _ = proxy.send_event(KasumiEvent::ShutdownComplete);
@@ -3222,69 +3297,605 @@ fn resolve_dev_cef_framework_dir(
     flat.is_dir().then_some(flat)
 }
 
+/// True when the executable path lives inside a macOS `.app` bundle.
+#[cfg(target_os = "macos")]
+fn is_inside_app_bundle(exe: &Path) -> bool {
+    exe.ancestors()
+        .any(|ancestor| ancestor.extension().and_then(|ext| ext.to_str()) == Some("app"))
+}
+
+/// Resolve the CEF framework directory for a bundled executable.
+///
+/// Main app: `<App>.app/Contents/MacOS/<exe>` -> `Contents/Frameworks/...`.
+/// Helper app: `<App>.app/Contents/Frameworks/<Helper>.app/Contents/MacOS/<exe>`
+/// -> `Contents/Frameworks/...`.
+#[cfg(target_os = "macos")]
+fn bundled_cef_framework_dir(exe: &Path, is_helper: bool) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    let frameworks_dir = if is_helper {
+        macos_dir.parent()?.parent()?.parent()?
+    } else {
+        let contents_dir = macos_dir.parent()?;
+        return Some(contents_dir.join("Frameworks/Chromium Embedded Framework.framework"));
+    };
+    Some(frameworks_dir.join("Chromium Embedded Framework.framework"))
+}
+
+/// Resolve `libcef_sandbox.dylib` for the current executable. Bundled
+/// executables must use the framework inside their own `.app` bundle and never
+/// fall back to a development checkout; unbundled executables use the resolved
+/// development framework directory. Missing artifacts are an error so startup
+/// fails closed instead of running unsandboxed.
+#[cfg(target_os = "macos")]
+fn resolve_macos_sandbox_dylib(
+    current_exe: &Path,
+    is_helper: bool,
+    dev_framework_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let framework_dir = if is_inside_app_bundle(current_exe) {
+        bundled_cef_framework_dir(current_exe, is_helper).ok_or_else(|| {
+            format!(
+                "cannot resolve bundled CEF framework directory from {}",
+                current_exe.display()
+            )
+        })?
+    } else {
+        dev_framework_dir
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "development CEF framework directory is unavailable".to_string())?
+    };
+    let dylib = framework_dir.join("Libraries/libcef_sandbox.dylib");
+    if dylib.is_file() {
+        Ok(dylib)
+    } else {
+        Err(format!("CEF sandbox dylib is missing: {}", dylib.display()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_dev_cef_framework_dir_canonical() -> PathBuf {
+    resolve_dev_cef_framework_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        cef::sys::get_cef_dir(),
+    )
+    .map(|path| match std::fs::canonicalize(&path) {
+        Ok(canonical) => canonical,
+        Err(_) => path,
+    })
+    .unwrap_or_else(|| {
+        PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/.cef/cef_macos_x86_64/Chromium Embedded Framework.framework"
+        ))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn load_dev_cef_framework(framework_dir: &Path) -> Result<(), String> {
+    let framework_binary = framework_dir.join("Chromium Embedded Framework");
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = std::ffi::CString::new(framework_binary.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid CEF framework path: {}", framework_binary.display()))?;
+    let loaded = unsafe { cef::load_library(Some(&*cpath.as_ptr().cast())) == 1 };
+    if loaded {
+        Ok(())
+    } else {
+        Err(format!(
+            "dev fallback CEF framework load failed: {}",
+            framework_binary.display()
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+const DEV_STAGED_CEF_DIRNAME: &str = "devcef";
+#[cfg(target_os = "macos")]
+const DEV_STAGED_SOURCE_MARKER: &str = ".kasumi-cef-source";
+
+/// Staged framework location beside an unbundled development executable.
+/// macOS sandboxed helpers may only read the framework from the executable's
+/// own directory, not the repository `.cef` checkout.
+#[cfg(target_os = "macos")]
+fn dev_staged_framework_dir(current_exe: &Path) -> Option<PathBuf> {
+    current_exe.parent().map(|dir| {
+        dir.join(DEV_STAGED_CEF_DIRNAME)
+            .join("Chromium Embedded Framework.framework")
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn dev_staged_source_stamp(source_framework: &Path) -> Result<String, String> {
+    let binary = source_framework.join("Chromium Embedded Framework");
+    let metadata = std::fs::metadata(&binary).map_err(|error| {
+        format!(
+            "cannot inspect development CEF framework binary {}: {error}",
+            binary.display()
+        )
+    })?;
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    Ok(format!(
+        "{}\n{}\n{}\n",
+        source_framework.display(),
+        metadata.len(),
+        modified_nanos
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(destination).map_err(|error| {
+        format!(
+            "cannot create staged CEF framework directory {}: {error}",
+            destination.display()
+        )
+    })?;
+    let entries = std::fs::read_dir(source).map_err(|error| {
+        format!(
+            "cannot read CEF framework directory {}: {error}",
+            source.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "cannot read entry in CEF framework directory {}: {error}",
+                source.display()
+            )
+        })?;
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        let file_type = entry.file_type().map_err(|error| {
+            format!(
+                "cannot inspect CEF framework entry {}: {error}",
+                source_path.display()
+            )
+        })?;
+        if file_type.is_dir() {
+            copy_dir_recursive(&source_path, &destination_path)?;
+        } else {
+            std::fs::copy(&source_path, &destination_path).map_err(|error| {
+                format!(
+                    "cannot copy CEF framework file {} to {}: {error}",
+                    source_path.display(),
+                    destination_path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn stage_framework_tree(source: &Path, staged: &Path) -> Result<(), String> {
+    if staged.exists() {
+        std::fs::remove_dir_all(staged).map_err(|error| {
+            format!(
+                "cannot remove previous staged CEF framework {}: {error}",
+                staged.display()
+            )
+        })?;
+    }
+    let cloned = std::process::Command::new("/bin/cp")
+        .arg("-cR")
+        .arg(source)
+        .arg(staged)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if cloned && staged.is_dir() {
+        return Ok(());
+    }
+    if staged.exists() {
+        let _ = std::fs::remove_dir_all(staged);
+    }
+    copy_dir_recursive(source, staged)
+}
+
+/// Copy the development CEF framework to a sandbox-readable location beside
+/// the unbundled executable. APFS clones are near-instant; a full recursive
+/// copy is the fallback on filesystems without clone support. The source
+/// stamp makes a CEF upgrade restage automatically.
+#[cfg(target_os = "macos")]
+fn ensure_dev_staged_framework(
+    current_exe: &Path,
+    source_framework_dir: &Path,
+) -> Result<PathBuf, String> {
+    let source = std::fs::canonicalize(source_framework_dir).map_err(|error| {
+        format!(
+            "cannot resolve development CEF framework {}: {error}",
+            source_framework_dir.display()
+        )
+    })?;
+    let staged = dev_staged_framework_dir(current_exe).ok_or_else(|| {
+        format!(
+            "cannot resolve staged CEF framework directory from {}",
+            current_exe.display()
+        )
+    })?;
+    if source == staged {
+        return Ok(staged);
+    }
+    if !source.join("Chromium Embedded Framework").is_file()
+        || !source.join("Libraries/libcef_sandbox.dylib").is_file()
+    {
+        return Err(format!(
+            "development CEF framework is incomplete: {}",
+            source.display()
+        ));
+    }
+    let marker = staged
+        .parent()
+        .map(|dir| dir.join(DEV_STAGED_SOURCE_MARKER))
+        .ok_or_else(|| {
+            format!(
+                "cannot resolve staged CEF marker path for {}",
+                staged.display()
+            )
+        })?;
+    let stamp = dev_staged_source_stamp(&source)?;
+    let ready = staged.join("Chromium Embedded Framework").is_file()
+        && staged.join("Libraries/libcef_sandbox.dylib").is_file()
+        && std::fs::read_to_string(&marker)
+            .map(|existing| existing == stamp)
+            .unwrap_or(false);
+    if ready {
+        return Ok(staged);
+    }
+    if let Some(parent) = staged.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "cannot create staged CEF directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+    stage_framework_tree(&source, &staged)?;
+    std::fs::write(&marker, stamp).map_err(|error| {
+        format!(
+            "cannot write staged CEF marker {}: {error}",
+            marker.display()
+        )
+    })?;
+    if !staged.join("Chromium Embedded Framework").is_file()
+        || !staged.join("Libraries/libcef_sandbox.dylib").is_file()
+    {
+        return Err(format!(
+            "staged development CEF framework is incomplete: {}",
+            staged.display()
+        ));
+    }
+    Ok(staged)
+}
+
+#[cfg(target_os = "macos")]
+struct MacFramework {
+    loader: Option<cef::library_loader::LibraryLoader>,
+    framework_dir: PathBuf,
+    running_from_bundle: bool,
+}
+
+/// Load the CEF framework on macOS. Main apps use the framework inside the
+/// bundle or the development fallback; helper subprocesses resolve the shared
+/// framework three directories up from their own executable.
+#[cfg(target_os = "macos")]
+fn load_macos_cef_framework(current_exe: &Path, is_helper: bool) -> Result<MacFramework, String> {
+    if is_helper {
+        if is_inside_app_bundle(current_exe) {
+            let framework_dir = bundled_cef_framework_dir(current_exe, true).ok_or_else(|| {
+                "cannot resolve bundled helper CEF framework directory".to_string()
+            })?;
+            let framework_binary = framework_dir.join("Chromium Embedded Framework");
+            if !framework_binary.is_file() {
+                return Err(format!(
+                    "helper CEF framework is missing: {}",
+                    framework_binary.display()
+                ));
+            }
+            let loader = cef::library_loader::LibraryLoader::new(current_exe, true);
+            if !loader.load() {
+                return Err(format!(
+                    "helper CEF framework library load failed: {}",
+                    framework_binary.display()
+                ));
+            }
+            return Ok(MacFramework {
+                loader: Some(loader),
+                framework_dir,
+                running_from_bundle: true,
+            });
+        }
+        let framework_dir = dev_staged_framework_dir(current_exe)
+            .filter(|dir| dir.join("Chromium Embedded Framework").is_file())
+            .ok_or_else(|| {
+                format!(
+                    "staged development CEF framework is missing for helper {}",
+                    current_exe.display()
+                )
+            })?;
+        load_dev_cef_framework(&framework_dir)?;
+        return Ok(MacFramework {
+            loader: None,
+            framework_dir,
+            running_from_bundle: false,
+        });
+    }
+
+    // A real .app bundle has <App>.app/Contents/MacOS/<exe> plus an Info.plist.
+    // Checking only for target/Frameworks is not enough: CEF's build script
+    // leaves that directory behind for dev builds too.
+    let bundle_contents = current_exe
+        .parent()
+        .and_then(|macos_dir| macos_dir.parent())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    let bundle_info_plist = bundle_contents.join("Info.plist");
+    let bundle_framework = bundle_contents.join("Frameworks/Chromium Embedded Framework.framework");
+    let is_bundled = (bundle_info_plist.exists() && bundle_framework.exists())
+        || is_inside_app_bundle(current_exe);
+
+    if is_bundled {
+        let framework_binary = bundle_framework.join("Chromium Embedded Framework");
+        if !framework_binary.is_file() {
+            return Err(format!(
+                "CEF framework binary is missing: {}",
+                framework_binary.display()
+            ));
+        }
+        let loader = cef::library_loader::LibraryLoader::new(current_exe, false);
+        if !loader.load() {
+            return Err(format!(
+                "CEF framework library load failed: {}",
+                framework_binary.display()
+            ));
+        }
+        Ok(MacFramework {
+            loader: Some(loader),
+            framework_dir: bundle_framework,
+            running_from_bundle: true,
+        })
+    } else {
+        let source_dir = resolve_dev_cef_framework_dir_canonical();
+        let staged_dir = ensure_dev_staged_framework(current_exe, &source_dir)?;
+        load_dev_cef_framework(&staged_dir)?;
+        Ok(MacFramework {
+            loader: None,
+            framework_dir: staged_dir,
+            running_from_bundle: false,
+        })
+    }
+}
+
+/// Fallible loader for `libcef_sandbox.dylib` on macOS.
+///
+/// `cef::sandbox::Sandbox` panics on a fixed relative path, so helper startup
+/// uses this small dlopen/dlsym wrapper instead. The sandbox context must stay
+/// alive for the lifetime of the helper process and is destroyed explicitly
+/// before `execute_process` returns the exit code.
+#[cfg(target_os = "macos")]
+mod macos_sandbox {
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    use std::path::Path;
+
+    const RTLD_NOW: c_int = 2;
+    const RTLD_LOCAL: c_int = 4;
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+        fn dlerror() -> *const c_char;
+    }
+
+    type SandboxInitialize = unsafe extern "C" fn(c_int, *mut *mut c_char) -> *mut c_void;
+    type SandboxDestroy = unsafe extern "C" fn(*mut c_void);
+
+    pub struct MacSandbox {
+        library: *mut c_void,
+        context: *mut c_void,
+        destroy: SandboxDestroy,
+    }
+
+    fn last_dl_error() -> String {
+        let pointer = unsafe { dlerror() };
+        if pointer.is_null() {
+            "unknown dynamic loader error".to_string()
+        } else {
+            unsafe { CStr::from_ptr(pointer) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    unsafe fn load_initialize(library: *mut c_void) -> Option<SandboxInitialize> {
+        let symbol = dlsym(library, b"cef_sandbox_initialize\0".as_ptr().cast());
+        if symbol.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, SandboxInitialize>(
+                symbol,
+            ))
+        }
+    }
+
+    unsafe fn load_destroy(library: *mut c_void) -> Option<SandboxDestroy> {
+        let symbol = dlsym(library, b"cef_sandbox_destroy\0".as_ptr().cast());
+        if symbol.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, SandboxDestroy>(symbol))
+        }
+    }
+
+    unsafe fn open_library(path: &Path) -> Result<*mut c_void, String> {
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            format!(
+                "CEF sandbox dylib path contains a NUL byte: {}",
+                path.display()
+            )
+        })?;
+        let library = dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_LOCAL);
+        if library.is_null() {
+            Err(format!(
+                "cannot load CEF sandbox dylib {}: {}",
+                path.display(),
+                last_dl_error()
+            ))
+        } else {
+            Ok(library)
+        }
+    }
+
+    fn open_with_symbols(
+        path: &Path,
+    ) -> Result<(*mut c_void, SandboxInitialize, SandboxDestroy), String> {
+        let library = unsafe { open_library(path) }?;
+        let init = match unsafe { load_initialize(library) } {
+            Some(init) => init,
+            None => {
+                let reason = last_dl_error();
+                unsafe {
+                    dlclose(library);
+                }
+                return Err(format!(
+                    "{} does not export cef_sandbox_initialize: {reason}",
+                    path.display()
+                ));
+            }
+        };
+        let destroy = match unsafe { load_destroy(library) } {
+            Some(destroy) => destroy,
+            None => {
+                let reason = last_dl_error();
+                unsafe {
+                    dlclose(library);
+                }
+                return Err(format!(
+                    "{} does not export cef_sandbox_destroy: {reason}",
+                    path.display()
+                ));
+            }
+        };
+        Ok((library, init, destroy))
+    }
+
+    /// Validate that the sandbox dylib is loadable and exports the sandbox
+    /// entry points without initializing the sandbox in the calling process.
+    pub fn validate(path: &Path) -> Result<(), String> {
+        let (library, _init, _destroy) = open_with_symbols(path)?;
+        unsafe {
+            dlclose(library);
+        }
+        Ok(())
+    }
+
+    impl MacSandbox {
+        pub fn initialize(path: &Path, args: &cef::MainArgs) -> Result<Self, String> {
+            let (library, init, destroy) = open_with_symbols(path)?;
+            let context = unsafe { init(args.argc, args.argv) };
+            if context.is_null() {
+                unsafe {
+                    dlclose(library);
+                }
+                return Err(format!(
+                    "cef_sandbox_initialize returned no context for {}",
+                    path.display()
+                ));
+            }
+            Ok(Self {
+                library,
+                context,
+                destroy,
+            })
+        }
+    }
+
+    impl Drop for MacSandbox {
+        fn drop(&mut self) {
+            unsafe {
+                (self.destroy)(self.context);
+                dlclose(self.library);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
 fn main() {
-    // ── 1. macOS: load CEF framework dynamic library FIRST ──────────────────
+    // ── 1. macOS: sandbox helpers before framework load; load CEF framework ──
     #[cfg(target_os = "macos")]
     let current_exe = std::env::current_exe().unwrap_or_default();
     #[cfg(target_os = "macos")]
-    let (_loader, framework_dir, running_from_bundle) = {
-        // A real .app bundle has <App>.app/Contents/MacOS/<exe> plus an
-        // Info.plist. Checking only for target/Frameworks is not enough: CEF's
-        // build script leaves that directory behind for dev builds too.
-        let bundle_contents = current_exe
-            .parent()
-            .and_then(|macos_dir| macos_dir.parent())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default();
-        let bundle_info_plist = bundle_contents.join("Info.plist");
-        let bundle_framework =
-            bundle_contents.join("Frameworks/Chromium Embedded Framework.framework");
-        let is_bundled = bundle_info_plist.exists() && bundle_framework.exists();
+    let is_helper_process = app::flags::is_helper_process_args(std::env::args().skip(1));
 
-        if is_bundled {
-            let loader = cef::library_loader::LibraryLoader::new(&current_exe, false);
-            let loaded = loader.load();
-            if !loaded {
-                eprintln!("[Kasumi Browser] FATAL: CEF framework library load failed");
-                std::process::exit(1);
-            }
-            (Some(loader), Some(bundle_framework), true)
-        } else {
-            let fallback_dir = resolve_dev_cef_framework_dir(
-                Path::new(env!("CARGO_MANIFEST_DIR")),
-                cef::sys::get_cef_dir(),
-            )
-            .map(|path| match std::fs::canonicalize(&path) {
-                Ok(canonical) => canonical,
-                Err(_) => path,
-            })
-            .unwrap_or_else(|| {
-                PathBuf::from(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/.cef/cef_macos_x86_64/Chromium Embedded Framework.framework"
-                ))
+    // Helper subprocesses initialize libcef_sandbox.dylib before loading the
+    // CEF framework. `Args::new()` only reads the process argv (no CEF calls),
+    // so it is safe to build before the sandbox and framework are loaded.
+    #[cfg(target_os = "macos")]
+    let mac_helper_args = if is_helper_process {
+        Some(cef::args::Args::new())
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "macos")]
+    let helper_sandbox = if let Some(ref helper_args) = mac_helper_args {
+        let dev_framework_dir = dev_staged_framework_dir(&current_exe)
+            .filter(|dir| dir.join("Libraries/libcef_sandbox.dylib").is_file())
+            .or_else(|| {
+                resolve_dev_cef_framework_dir(
+                    Path::new(env!("CARGO_MANIFEST_DIR")),
+                    cef::sys::get_cef_dir(),
+                )
+                .map(|path| match std::fs::canonicalize(&path) {
+                    Ok(canonical) => canonical,
+                    Err(_) => path,
+                })
             });
-            let framework_binary = fallback_dir.join("Chromium Embedded Framework");
-            use std::os::unix::ffi::OsStrExt;
-            let loaded = if let Ok(cpath) =
-                std::ffi::CString::new(framework_binary.as_os_str().as_bytes())
-            {
-                unsafe { cef::load_library(Some(&*cpath.as_ptr().cast())) == 1 }
-            } else {
-                false
+        let sandbox_dylib =
+            match resolve_macos_sandbox_dylib(&current_exe, true, dev_framework_dir.as_deref()) {
+                Ok(path) => path,
+                Err(error) => {
+                    eprintln!("[Kasumi Browser] FATAL: CEF helper sandbox unavailable: {error}");
+                    std::process::exit(1);
+                }
             };
-            if !loaded {
+        match macos_sandbox::MacSandbox::initialize(&sandbox_dylib, helper_args.as_main_args()) {
+            Ok(sandbox) => Some(sandbox),
+            Err(error) => {
                 eprintln!(
-                    "[Kasumi Browser] FATAL: dev fallback CEF framework load failed: {}",
-                    framework_binary.display()
+                    "[Kasumi Browser] FATAL: CEF helper sandbox initialization failed: {error}"
                 );
                 std::process::exit(1);
             }
-            (None, Some(fallback_dir), false)
+        }
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "macos")]
+    let (_loader, framework_dir, running_from_bundle) = {
+        match load_macos_cef_framework(&current_exe, is_helper_process) {
+            Ok(framework) => (
+                framework.loader,
+                Some(framework.framework_dir),
+                framework.running_from_bundle,
+            ),
+            Err(error) => {
+                eprintln!("[Kasumi Browser] FATAL: {error}");
+                // Destroy any helper sandbox context before exiting; process::exit
+                // does not run destructors.
+                drop(helper_sandbox);
+                std::process::exit(1);
+            }
         }
     };
 
@@ -3294,6 +3905,9 @@ fn main() {
     // ── 2. Subprocess fork trap ──────────────────────────────────────────────
     // Chromium re-executes the main binary for renderers/GPU/utility processes.
     // execute_process MUST run before winit / tokio / wgpu / rusqlite.
+    #[cfg(target_os = "macos")]
+    let args = mac_helper_args.unwrap_or_else(cef::args::Args::new);
+    #[cfg(not(target_os = "macos"))]
     let args = cef::args::Args::new();
     let mut app = KasumiBrowserApp::new();
 
@@ -3303,6 +3917,10 @@ fn main() {
         std::ptr::null_mut(),
     );
     if exit_code >= 0 {
+        // Destroy the helper sandbox context explicitly before exiting; CEF
+        // helpers do not return from execute_process into the UI shell.
+        #[cfg(target_os = "macos")]
+        drop(helper_sandbox);
         std::process::exit(exit_code);
     }
 
@@ -3337,10 +3955,9 @@ fn main() {
         settings.multi_threaded_message_loop = 0;
     }
     settings.windowless_rendering_enabled = 0; // native child window, never OSR
-                                               // CEF's sandbox bootstrap/library is not staged in this distribution, so the
-                                               // sandbox stays disabled on every platform (including Windows) until that
-                                               // support is added.
-    settings.no_sandbox = 1;
+                                               // INV-1: keep Chromium's sandbox enabled on every platform. No retry
+                                               // path may disable the sandbox or add sandbox-disabling switches.
+    app::flags::apply_sandbox_settings(&mut settings);
 
     // Resolve a writable, absolute cache directory at runtime. Development
     // builds running out of the repo `target/` keep caches there; installed
@@ -3381,9 +3998,6 @@ fn main() {
                     }
                 }
             }
-            if let Some(exe_str) = exe.to_str() {
-                settings.browser_subprocess_path = CefString::from(exe_str);
-            }
         }
     }
 
@@ -3407,6 +4021,20 @@ fn main() {
         if let Some(exe) = current_exe.to_str() {
             settings.browser_subprocess_path = CefString::from(exe);
             tracing::info!("Unbundled CEF subprocess path: {}", exe);
+        }
+    }
+
+    // macOS main process preflight: the sandbox dylib in the framework the
+    // process actually loaded must exist, load, and export its entry points
+    // before CEF initializes. Missing or corrupt artifacts fail closed here,
+    // before any UI loop.
+    #[cfg(target_os = "macos")]
+    {
+        let preflight = resolve_macos_sandbox_dylib(&current_exe, false, framework_dir.as_deref())
+            .and_then(|dylib| macos_sandbox::validate(&dylib));
+        if let Err(error) = preflight {
+            tracing::error!("FATAL: CEF sandbox preflight failed: {error}");
+            std::process::exit(1);
         }
     }
 
