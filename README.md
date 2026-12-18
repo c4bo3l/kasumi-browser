@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Roadmap](ROADMAP.md) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.21.0**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.21.1**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -279,10 +279,7 @@ signtool verify /pa /v "target\kasumi-browser-$version-setup.exe"
 
 ```bash
 cargo fmt --all -- --check
-cargo check --bins
-cargo check --lib
-cargo test --bins
-cargo test --lib
+cargo test --all-targets
 cargo build --release
 make bundle
 codesign --verify --deep --strict target/bundle/kasumi-browser.app
@@ -295,7 +292,7 @@ For the macOS sandbox HITL smoke, open the signed bundle and verify a page, a We
 
 For the Windows sandbox HITL smoke, install the packaged build and verify a page, a WebGL demo, and a video render; inspect helper command lines (for example with Task Manager or `wmic process`/PowerShell `Get-CimInstance Win32_Process`) to confirm they contain none of `--no-sandbox`, `--disable-gpu-sandbox`, or `--in-process-gpu`, and confirm `kasumi-browser.exe` is the CEF bootstrap loading `kasumi-browser.dll`. Removing or renaming `kasumi-browser.dll` and launching must log an error and exit nonzero before the UI loop with no unsandboxed retry. Local cross-build export verification: `llvm-readobj --coff-exports target/x86_64-pc-windows-msvc/release/kasumi-browser.dll | grep RunWinMain`.
 
-CI runs the same checks (including `cargo check --lib` and `cargo test --lib`) on macOS 15 Intel, Windows, and Linux, plus a Windows installer job that builds with the static CRT, copies `kasumi_browser_client.dll` to `kasumi-browser.dll`, runs `scripts/stage-windows.sh`, checks the staged bootstrap `kasumi-browser.exe` and `kasumi-browser.dll`, inspects the DLL for the `RunWinMain` export when a COFF export tool is available, verifies the DLL has no `VCRUNTIME` dependency, compiles the NSIS installer with `makensis`, and asserts the setup executable exists. A version-consistency step fails CI if `Cargo.toml`, `AGENTS.md`, `README.md`, `RELEASE_NOTES.md`, or the NSIS default version drift.
+CI runs the same checks, including a single `cargo test --all-targets` build, on macOS 15 Intel, Windows, and Linux. The Windows leg runs its tests in release mode for `x86_64-pc-windows-msvc` with the static CRT (`RUSTFLAGS: "-C target-feature=+crt-static"`), then builds the release from the same target directory and flags, copies `kasumi_browser_client.dll` to `kasumi-browser.dll`, runs `scripts/stage-windows.sh`, checks the staged bootstrap `kasumi-browser.exe` and `kasumi-browser.dll`, inspects the DLL for the `RunWinMain` export when a COFF export tool is available, verifies the DLL has no `VCRUNTIME` dependency, compiles the NSIS installer with `makensis`, and asserts the setup executable exists. A version-consistency step fails CI if `Cargo.toml`, `AGENTS.md`, `README.md`, `RELEASE_NOTES.md`, or the NSIS default version drift.
 
 ## Known issues
 

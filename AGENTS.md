@@ -72,7 +72,7 @@ Use these exact crate versions and release profile settings:
 ```toml
 [package]
 name = "kasumi-browser"
-version = "0.21.0"
+version = "0.21.1"
 edition = "2021"
 
 [lib]

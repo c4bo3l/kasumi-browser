@@ -173,8 +173,12 @@ fn windows_build_and_ci_wire_lib_tests_and_sandbox_staging() {
     assert!(makefile.contains("$(WINDOWS_STAGING_DIR)/kasumi-browser.dll"));
 
     let ci = repo_file(".github/workflows/pr.yml");
-    assert!(ci.contains("cargo check --lib"));
-    assert!(ci.contains("cargo test --lib"));
+    assert!(ci.contains("cargo test --all-targets"));
+    assert!(!ci.contains("cargo check"));
+    assert!(!ci.contains("windows-installer:"));
+    assert!(ci.contains("cargo test --release --all-targets --target x86_64-pc-windows-msvc"));
+    assert!(ci.contains("cargo build --release --target x86_64-pc-windows-msvc"));
+    assert!(ci.contains("RUSTFLAGS: \"-C target-feature=+crt-static\""));
     assert!(ci.contains(
         "cp \"$release_dir/kasumi_browser_client.dll\" \"$release_dir/kasumi-browser.dll\""
     ));

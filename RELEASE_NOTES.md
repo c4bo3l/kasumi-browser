@@ -4,6 +4,25 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.21.1 — Unreleased
+
+### Changed
+
+- Consolidated PR checks to a single `cargo test --all-targets` build per platform on macOS 15 Intel, Windows, and Linux, replacing the separate `cargo check --bins`, `cargo check --lib`, `cargo test --bins`, and `cargo test --lib` steps while still building the library, binaries, and test harnesses.
+- Folded the separate Windows installer job into the Windows matrix leg: the Windows leg runs tests in release mode for `x86_64-pc-windows-msvc` with the static CRT (`RUSTFLAGS: "-C target-feature=+crt-static"`), then builds, stages, and compiles the NSIS installer from the same target directory and flags.
+- Removed the duplicate `windows-installer-cef-*` CEF cache key; every platform now uses the shared per-OS `.cef` cache key.
+- Bumped the package, bundle, canonical spec, docs, and installer default version from `0.21.0` to `0.21.1`.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --all-targets`
+- `python3 -m unittest discover -s scripts -p 'test_update_filter_lists.py' -v`
+- `ruby -e "require 'yaml'; YAML.load_file('.github/workflows/pr.yml')"`
+- Re-ran the `pr.yml` version-consistency grep block with version `0.21.1`.
+
+---
+
 ## v0.21.0 — Unreleased
 
 ### Added
