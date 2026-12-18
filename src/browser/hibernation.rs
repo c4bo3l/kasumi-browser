@@ -30,9 +30,9 @@ use crate::browser::parallel_download::{
 use crate::browser::{adblocker, client, display_capture, print};
 use crate::config::{
     default_download_directory, BrowserPreferences, Workspace, WorkspaceColor, WorkspaceIcon,
-    WorkspaceStartupBehavior, PARALLEL_DOWNLOAD_SEGMENTS, RAM_CHECK_INTERVAL,
-    RAM_CRITICAL_PRESSURE_THRESHOLD, RAM_HIGH_PRESSURE_THRESHOLD, TAB_IDLE_TIMEOUT_PRESSURE,
-    TAB_WATCHDOG_TICK_INTERVAL,
+    WorkspaceStartupBehavior, DEVTOOLS_DEFAULT_HEIGHT, PARALLEL_DOWNLOAD_SEGMENTS,
+    RAM_CHECK_INTERVAL, RAM_CRITICAL_PRESSURE_THRESHOLD, RAM_HIGH_PRESSURE_THRESHOLD,
+    TAB_IDLE_TIMEOUT_PRESSURE, TAB_WATCHDOG_TICK_INTERVAL,
 };
 use crate::events::{
     normalize_permission_origin, sanitize_chrome_text, BrowserEvent, BrowserEventSender,
@@ -329,6 +329,49 @@ fn cef_window_bounds(rect: ContentRect) -> cef::Rect {
     }
 }
 
+/// How a requested DevTools browser should be hosted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevToolsMode {
+    Docked,
+    Windowed,
+}
+
+/// Per-tab DevTools lifecycle state. Docked means the embedded bottom panel;
+/// windowed tracks an external 960x720 DevTools window so F12 can bring it
+/// forward and pop-out can safely close-then-reopen. `pending_create` holds
+/// the requested mode until CEF's `DevToolsCreated` event confirms it.
+#[derive(Default)]
+pub struct TabDevTools {
+    pub docked: bool,
+    pub docked_browser: Option<cef::Browser>,
+    pub windowed: bool,
+    pub pending_create: Option<(DevToolsMode, Instant)>,
+    pub detach_after_close: bool,
+}
+
+impl std::fmt::Debug for TabDevTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TabDevTools")
+            .field("docked", &self.docked)
+            .field("has_docked_browser", &self.docked_browser.is_some())
+            .field("windowed", &self.windowed)
+            .field("pending_create", &self.pending_create.map(|(mode, _)| mode))
+            .field("detach_after_close", &self.detach_after_close)
+            .finish()
+    }
+}
+
+impl TabDevTools {
+    /// Clear handles/flags while preserving the mode requested by a still
+    /// in-flight creation if `keep_pending` is true.
+    pub fn reset_closed(&mut self) {
+        self.docked = false;
+        self.docked_browser = None;
+        self.windowed = false;
+        self.detach_after_close = false;
+    }
+}
+
 pub struct Tab {
     pub id: u64,
     pub workspace_id: u64,
@@ -342,6 +385,7 @@ pub struct Tab {
     pub state: TabState,
     pub browser: Option<cef::Browser>,
     pub favicon: Option<Favicon>,
+    pub devtools: TabDevTools,
 }
 
 impl std::fmt::Debug for Tab {
@@ -359,6 +403,7 @@ impl std::fmt::Debug for Tab {
             .field("state", &self.state)
             .field("has_browser", &self.browser.is_some())
             .field("has_favicon", &self.favicon.is_some())
+            .field("devtools", &self.devtools)
             .finish()
     }
 }
@@ -726,6 +771,8 @@ pub struct TabManager {
     // Native window embedding coordinates
     parent_window_view: *mut std::ffi::c_void,
     content_rect: ContentRect,
+    devtools_rect: ContentRect,
+    content_covered: bool,
 
     // System resource watchdog
     sys: Option<System>,
@@ -944,6 +991,16 @@ impl TabManager {
         let mut workspaces = workspaces;
         // A private workspace must never be restored from SQLite, even if an
         // older database somehow contains one.
+        let devtools_rect = ContentRect {
+            x: content_rect.x,
+            y: content_rect
+                .y
+                .saturating_add(content_rect.height)
+                .saturating_sub(DEVTOOLS_DEFAULT_HEIGHT as u32),
+            width: content_rect.width,
+            height: DEVTOOLS_DEFAULT_HEIGHT as u32,
+            scale_factor: content_rect.scale_factor,
+        };
         workspaces.retain(|workspace| !Workspace::is_private_id(workspace.id));
         let mut bookmarks = bookmarks;
         bookmarks.retain(|bookmark| !Workspace::is_private_id(bookmark.workspace_id));
@@ -977,6 +1034,8 @@ impl TabManager {
             event_receiver,
             parent_window_view,
             content_rect,
+            devtools_rect,
+            content_covered: false,
             sys,
             last_ram_check: Instant::now() - RAM_CHECK_INTERVAL,
             last_tick: Instant::now(),
@@ -2609,6 +2668,7 @@ impl TabManager {
                 state: TabState::Hibernated,
                 browser: None,
                 favicon: None,
+                devtools: TabDevTools::default(),
             };
 
             self.tabs.push(tab);
@@ -2755,6 +2815,21 @@ impl TabManager {
         }
     }
 
+    fn close_tracked_browser(pending: &mut HashSet<i32>, browser: cef::Browser) {
+        if let Some(host) = browser.host() {
+            let view_handle = host.window_handle();
+            if !platform_view::cef_handle_is_null(view_handle) {
+                unsafe {
+                    platform_view::undock_devtools_window(platform_view::cef_handle_as_ptr(
+                        view_handle,
+                    ));
+                }
+            }
+            pending.insert(browser.identifier());
+            host.close_browser(1);
+        }
+    }
+
     /// Close every live browser while preserving tab metadata for session restore.
     pub fn close_all_browsers(&mut self) {
         self.shutting_down = true;
@@ -2762,6 +2837,12 @@ impl TabManager {
         self.pending_navigation_checks.clear();
         self.discard_all_media_permissions();
         for tab in &mut self.tabs {
+            if let Some(devtools_browser) = tab.devtools.docked_browser.take() {
+                Self::hide_devtools_browser_view(&devtools_browser);
+                Self::close_tracked_browser(&mut self.pending_browser_closes, devtools_browser);
+            }
+            tab.devtools.reset_closed();
+            tab.devtools.pending_create = None;
             if let Some(browser) = tab.browser.take() {
                 if let Some(host) = browser.host() {
                     self.pending_browser_closes.insert(browser.identifier());
@@ -2865,6 +2946,7 @@ impl TabManager {
             },
             browser: None,
             favicon: None,
+            devtools: TabDevTools::default(),
         };
 
         self.tabs.insert(at, tab);
@@ -2978,6 +3060,9 @@ impl TabManager {
                         }
                     }
                 }
+                if let Some(ref devtools_browser) = old_tab.devtools.docked_browser {
+                    Self::hide_devtools_browser_view(devtools_browser);
+                }
                 old_tab.state = TabState::Background {
                     since: Instant::now(),
                 };
@@ -3045,6 +3130,11 @@ impl TabManager {
         self.last_favicon_urls.remove(&id);
         self.favicon_preferences.remove(&id);
 
+        if let Some(devtools_browser) = tab.devtools.docked_browser.take() {
+            Self::hide_devtools_browser_view(&devtools_browser);
+            Self::close_tracked_browser(&mut self.pending_browser_closes, devtools_browser);
+        }
+        tab.devtools.reset_closed();
         if let Some(browser) = tab.browser.take() {
             if let Some(host) = browser.host() {
                 self.pending_browser_closes.insert(browser.identifier());
@@ -3119,6 +3209,12 @@ impl TabManager {
         self.discard_media_permissions_for_tab(id);
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             tracing::info!("Hibernating tab {} ({})", id, tab.title);
+            if let Some(devtools_browser) = tab.devtools.docked_browser.take() {
+                Self::hide_devtools_browser_view(&devtools_browser);
+                Self::close_tracked_browser(&mut self.pending_browser_closes, devtools_browser);
+            }
+            tab.devtools.reset_closed();
+            tab.devtools.pending_create = None;
             if let Some(browser) = tab.browser.take() {
                 if let Some(host) = browser.host() {
                     self.pending_browser_closes.insert(browser.identifier());
@@ -3516,10 +3612,48 @@ impl TabManager {
         self.create_tab(Some(url), true);
     }
 
-    /// Resize outer bounds and adjust CEF child view.
+    /// Resize the page content rect and adjust the active page view.
     pub fn resize(&mut self, rect: ContentRect) {
+        if self.content_rect == rect {
+            return;
+        }
         self.content_rect = rect;
         self.resize_active_tab_view();
+    }
+
+    /// Store the docked DevTools view rect and align the active docked view.
+    pub fn set_devtools_rect(&mut self, rect: ContentRect) {
+        if self.devtools_rect == rect {
+            return;
+        }
+        self.devtools_rect = rect;
+        self.resize_active_devtools_view();
+    }
+
+    /// True when the active tab has a docked (embedded) DevTools panel open.
+    pub fn active_devtools_docked(&self) -> bool {
+        self.active_tab_id
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .is_some_and(|tab| tab.devtools.docked)
+    }
+
+    pub fn content_covered(&self) -> bool {
+        self.content_covered
+    }
+
+    /// Hide native page/DevTools views while the opaque Settings page owns the
+    /// content area, and restore the active view pair when it closes.
+    pub fn set_content_covered(&mut self, covered: bool) {
+        if self.content_covered == covered {
+            return;
+        }
+        self.content_covered = covered;
+        if covered {
+            self.hide_active_tab_view();
+            self.hide_active_devtools_view();
+        } else {
+            self.show_active_tab_view();
+        }
     }
 
     /// Drop any not-yet-spawned browser and navigation watchdog for a tab that
@@ -3574,7 +3708,11 @@ impl TabManager {
                     attempt: 0,
                 },
             );
-            let created = self.spawn_browser(tab_id, &url, mode == BrowserSpawnMode::Background);
+            let created = self.spawn_browser(
+                tab_id,
+                &url,
+                mode == BrowserSpawnMode::Background || self.content_covered,
+            );
             spawned |= created;
         }
         spawned
@@ -3751,21 +3889,67 @@ impl TabManager {
         }
     }
 
-    /// Open or focus DevTools for a tab.
-    ///
-    /// CEF focuses an existing DevTools window when `show_dev_tools` is called
-    /// again, so the `has_dev_tools` result is only used for logging. Returning
-    /// early when it is true leaves a resized/reordered DevTools window stuck
-    /// behind the main window with no way to bring it forward.
-    fn show_dev_tools(&self, tab_id: u64) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+    /// Open or focus DevTools for a tab. New DevTools start docked in the
+    /// bottom HUD; an already windowed instance is focused by calling
+    /// `show_dev_tools` again.
+    fn show_dev_tools(&mut self, tab_id: u64) {
+        if self.shutting_down {
+            return;
+        }
+        let Some((browser, docked, windowed, pending)) =
+            self.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| {
+                (
+                    tab.browser.clone(),
+                    tab.devtools.docked,
+                    tab.devtools.windowed,
+                    tab.devtools.pending_create.is_some(),
+                )
+            })
+        else {
             return;
         };
-        let Some(host) = tab.browser.as_ref().and_then(|browser| browser.host()) else {
+        let Some(host) = browser.and_then(|browser| browser.host()) else {
             return;
         };
+        if pending {
+            tracing::info!("DevTools creation already pending for tab {tab_id}");
+            return;
+        }
+        if docked {
+            tracing::info!("DevTools already docked for tab {tab_id}");
+            return;
+        }
+        if windowed {
+            let window_info = Self::windowed_devtools_window_info();
+            host.show_dev_tools(Some(&window_info), None, None, None);
+            tracing::info!("Focused DevTools window for tab {tab_id}");
+            return;
+        }
 
-        let was_open = host.has_dev_tools() != 0;
+        if !platform_view::supports_docked_devtools() {
+            // CEF 158 DevTools popups are Chrome-style only and cannot be
+            // reparented as CEF child views. Platforms without a native
+            // child-window dock backend open DevTools in its own window.
+            self.request_windowed_dev_tools(tab_id);
+            return;
+        }
+        // DevTools must be Chrome style: never set ALLOY or a CEF parent
+        // handle here (macOS CEF logs "Alloy style is not supported" and
+        // crashes). Create its normal top-level window, then dock that
+        // NSWindow under the bottom HUD once CEF reports DevToolsCreated.
+        let window_info = Self::windowed_devtools_window_info();
+        let mut client = client::create_dev_tools_client(tab_id, self.event_sender.clone());
+        host.show_dev_tools(Some(&window_info), Some(&mut client), None, None);
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.devtools.docked = false;
+            tab.devtools.windowed = false;
+            tab.devtools.detach_after_close = false;
+            tab.devtools.pending_create = Some((DevToolsMode::Docked, Instant::now()));
+        }
+        tracing::info!("Requested docked DevTools for tab {tab_id}");
+    }
+
+    fn windowed_devtools_window_info() -> cef::WindowInfo {
         let mut window_info = cef::WindowInfo::default();
         window_info.windowless_rendering_enabled = 0;
         window_info.bounds = cef::Rect {
@@ -3774,23 +3958,206 @@ impl TabManager {
             width: 960,
             height: 720,
         };
-        host.show_dev_tools(Some(&window_info), None, None, None);
-        tracing::info!(
-            "{} DevTools for tab {}",
-            if was_open { "Focused" } else { "Opened" },
-            tab_id
-        );
+        window_info
     }
 
-    /// Position and show the active tab's native view.
-    pub fn show_active_tab_view(&self) {
+    /// Reopen a tab's DevTools in its own 960x720 window. Used by pop-out
+    /// after the docked browser has fully closed (CEF ignores WindowInfo while
+    /// DevTools is still open).
+    fn request_windowed_dev_tools(&mut self, tab_id: u64) {
+        if self.shutting_down {
+            return;
+        }
+        let Some(browser) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.browser.clone())
+        else {
+            return;
+        };
+        let Some(host) = browser.host() else {
+            return;
+        };
+        let window_info = Self::windowed_devtools_window_info();
+        let mut client = client::create_dev_tools_client(tab_id, self.event_sender.clone());
+        host.show_dev_tools(Some(&window_info), Some(&mut client), None, None);
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.devtools.docked = false;
+            tab.devtools.windowed = false;
+            tab.devtools.detach_after_close = false;
+            tab.devtools.pending_create = Some((DevToolsMode::Windowed, Instant::now()));
+        }
+        tracing::info!("Requested DevTools window for tab {tab_id}");
+    }
+
+    /// Close DevTools for a tab (docked or external).
+    fn close_dev_tools(&mut self, tab_id: u64) {
+        let Some((browser, docked, windowed)) =
+            self.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| {
+                (
+                    tab.browser.clone(),
+                    tab.devtools.docked,
+                    tab.devtools.windowed,
+                )
+            })
+        else {
+            return;
+        };
+        if !docked && !windowed {
+            return;
+        }
+        if docked {
+            if let Some(docked_browser) = self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .and_then(|tab| tab.devtools.docked_browser.as_ref())
+            {
+                Self::hide_devtools_browser_view(docked_browser);
+            }
+        }
+        if let Some(host) = browser.and_then(|browser| browser.host()) {
+            if host.has_dev_tools() != 0 {
+                host.close_dev_tools();
+            }
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.devtools.docked = false;
+            tab.devtools.windowed = false;
+            tab.devtools.detach_after_close = false;
+            if matches!(tab.devtools.pending_create, Some((DevToolsMode::Docked, _))) {
+                // A pending creation is closed when its late event arrives.
+                tab.devtools.pending_create = None;
+            }
+        }
+        tracing::info!("Closed DevTools for tab {tab_id}");
+    }
+
+    /// Pop the docked DevTools panel out into its own window. The close must
+    /// complete before reopening because CEF ignores a new WindowInfo while
+    /// DevTools is still open.
+    fn detach_dev_tools(&mut self, tab_id: u64) {
+        let Some((browser, docked, docked_browser)) =
+            self.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| {
+                (
+                    tab.browser.clone(),
+                    tab.devtools.docked,
+                    tab.devtools.docked_browser.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        if !docked {
+            return;
+        }
+        if let Some(docked_browser) = docked_browser.as_ref() {
+            Self::hide_devtools_browser_view(docked_browser);
+        }
+        if let Some(host) = browser.and_then(|browser| browser.host()) {
+            if host.has_dev_tools() != 0 {
+                host.close_dev_tools();
+            }
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.devtools.docked = false;
+            tab.devtools.windowed = false;
+            tab.devtools.detach_after_close = true;
+        }
+        tracing::info!("Detaching DevTools for tab {tab_id}");
+    }
+
+    fn hide_devtools_browser_view(browser: &cef::Browser) {
+        let Some(host) = browser.host() else {
+            return;
+        };
+        let view_handle = host.window_handle();
+        if platform_view::cef_handle_is_null(view_handle) {
+            return;
+        }
+        let view_ptr = platform_view::cef_handle_as_ptr(view_handle);
+        if let Err(e) = unsafe { platform_view::hide_docked_devtools(view_ptr) } {
+            tracing::warn!("Could not hide DevTools view: {e}");
+        }
+    }
+
+    fn hide_active_tab_view(&self) {
         let Some(id) = self.active_tab_id else {
             return;
         };
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
             return;
         };
-        let Some(host) = tab.browser.as_ref().and_then(|browser| browser.host()) else {
+        let Some(browser) = tab.browser.as_ref() else {
+            return;
+        };
+        Self::hide_devtools_browser_view(browser);
+    }
+
+    fn hide_active_devtools_view(&self) {
+        let Some(id) = self.active_tab_id else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if let Some(browser) = tab.devtools.docked_browser.as_ref() {
+            Self::hide_devtools_browser_view(browser);
+        }
+    }
+
+    /// Position and show the active tab's native page view and, when present,
+    /// its docked DevTools view. Covered content (Settings) keeps both hidden.
+    pub fn show_active_tab_view(&self) {
+        if self.content_covered {
+            return;
+        }
+        let Some(id) = self.active_tab_id else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if let Some(browser) = tab.browser.as_ref() {
+            if let Some(host) = browser.host() {
+                let view_handle = host.window_handle();
+                if !platform_view::cef_handle_is_null(view_handle)
+                    && !self.parent_window_view.is_null()
+                {
+                    let view_ptr = platform_view::cef_handle_as_ptr(view_handle);
+                    if let Err(e) = unsafe {
+                        platform_view::show_view(
+                            self.parent_window_view.cast(),
+                            view_ptr,
+                            self.content_rect,
+                        )
+                    } {
+                        tracing::warn!("Could not show active tab view: {e}");
+                    }
+                }
+            }
+        }
+        self.show_active_devtools_view();
+    }
+
+    fn show_active_devtools_view(&self) {
+        if self.content_covered {
+            return;
+        }
+        let Some(id) = self.active_tab_id else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if !tab.devtools.docked {
+            return;
+        }
+        let Some(browser) = tab.devtools.docked_browser.as_ref() else {
+            return;
+        };
+        let Some(host) = browser.host() else {
             return;
         };
         let view_handle = host.window_handle();
@@ -3799,13 +4166,17 @@ impl TabManager {
         }
         let view_ptr = platform_view::cef_handle_as_ptr(view_handle);
         if let Err(e) = unsafe {
-            platform_view::show_view(self.parent_window_view.cast(), view_ptr, self.content_rect)
+            platform_view::show_docked_devtools(
+                self.parent_window_view.cast(),
+                view_ptr,
+                self.devtools_rect,
+            )
         } {
-            tracing::warn!("Could not show active tab view: {e}");
+            tracing::warn!("Could not show active DevTools view: {e}");
         }
     }
 
-    /// Resize the active tab's native view.
+    /// Resize the active tab's native page view.
     pub fn resize_active_tab_view(&self) {
         let Some(id) = self.active_tab_id else {
             return;
@@ -3826,6 +4197,39 @@ impl TabManager {
         }
     }
 
+    /// Resize the active tab's docked DevTools view when one is open.
+    pub fn resize_active_devtools_view(&self) {
+        let Some(id) = self.active_tab_id else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if !tab.devtools.docked {
+            return;
+        }
+        let Some(browser) = tab.devtools.docked_browser.as_ref() else {
+            return;
+        };
+        let Some(host) = browser.host() else {
+            return;
+        };
+        let view_handle = host.window_handle();
+        if platform_view::cef_handle_is_null(view_handle) {
+            return;
+        }
+        let view_ptr = platform_view::cef_handle_as_ptr(view_handle);
+        if let Err(e) = unsafe {
+            platform_view::resize_docked_devtools(
+                self.parent_window_view.cast(),
+                view_ptr,
+                self.devtools_rect,
+            )
+        } {
+            tracing::warn!("Could not resize active DevTools view: {e}");
+        }
+    }
+
     /// Drain incoming CEF callbacks and update tab states. Returns `true` if
     /// any browser event was handled.
     pub fn pump_events(&mut self) -> bool {
@@ -3837,7 +4241,10 @@ impl TabManager {
             if self.shutting_down
                 && !matches!(
                     event,
-                    BrowserEvent::BrowserClosed { .. } | BrowserEvent::BrowserCreated { .. }
+                    BrowserEvent::BrowserClosed { .. }
+                        | BrowserEvent::BrowserCreated { .. }
+                        | BrowserEvent::DevToolsCreated { .. }
+                        | BrowserEvent::DevToolsClosed { .. }
                 )
             {
                 continue;
@@ -4279,6 +4686,110 @@ impl TabManager {
                     self.closed_web_notifications.push(id);
                 }
             }
+            BrowserEvent::DevToolsCreated { tab_id, browser } => {
+                if self.shutting_down {
+                    Self::close_tracked_browser(&mut self.pending_browser_closes, browser);
+                    return;
+                }
+                let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+                    Self::close_tracked_browser(&mut self.pending_browser_closes, browser);
+                    return;
+                };
+                let Some((mode, _)) = self.tabs[tab_index].devtools.pending_create.take() else {
+                    tracing::warn!(
+                        "Closing unexpected DevTools browser for tab {tab_id} (no pending request)"
+                    );
+                    Self::close_tracked_browser(&mut self.pending_browser_closes, browser);
+                    return;
+                };
+                let mut docked = false;
+                match mode {
+                    DevToolsMode::Docked => {
+                        let parent_view = self.parent_window_view;
+                        let rect = self.devtools_rect;
+                        let view_handle = browser.host().map(|host| host.window_handle());
+                        if let Some(view_handle) = view_handle {
+                            if !platform_view::cef_handle_is_null(view_handle) {
+                                let view_ptr = platform_view::cef_handle_as_ptr(view_handle);
+                                match unsafe {
+                                    platform_view::dock_devtools_window(
+                                        parent_view.cast(),
+                                        view_ptr,
+                                        rect,
+                                    )
+                                } {
+                                    Ok(()) => docked = true,
+                                    Err(e) => tracing::warn!(
+                                        "Could not dock DevTools window for tab {tab_id}: {e}"
+                                    ),
+                                }
+                            }
+                        }
+                        let tab = &mut self.tabs[tab_index];
+                        if docked {
+                            tab.devtools.docked = true;
+                            tab.devtools.windowed = false;
+                            tab.devtools.docked_browser = Some(browser);
+                            tracing::info!("Docked DevTools created for tab {tab_id}");
+                        } else {
+                            // Keep the browser's own window as the fallback
+                            // presentation so DevTools remains usable.
+                            tab.devtools.docked = false;
+                            tab.devtools.windowed = true;
+                            tab.devtools.docked_browser = None;
+                            tracing::warn!("DevTools for tab {tab_id} opened as a separate window");
+                        }
+                    }
+                    DevToolsMode::Windowed => {
+                        let tab = &mut self.tabs[tab_index];
+                        tab.devtools.docked = false;
+                        tab.devtools.windowed = true;
+                        tab.devtools.docked_browser = None;
+                        tracing::info!("Windowed DevTools created for tab {tab_id}");
+                    }
+                }
+                if docked {
+                    if self.active_tab_id == Some(tab_id) && !self.content_covered {
+                        self.show_active_tab_view();
+                        self.resize_active_devtools_view();
+                    } else if let Some(devtools_browser) =
+                        self.tabs[tab_index].devtools.docked_browser.as_ref()
+                    {
+                        Self::hide_devtools_browser_view(devtools_browser);
+                    }
+                }
+            }
+            BrowserEvent::DevToolsClosed { tab_id, browser_id } => {
+                if let Some(id) = browser_id {
+                    self.pending_browser_closes.remove(&id);
+                }
+                let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+                    return;
+                };
+                let current_id = tab
+                    .devtools
+                    .docked_browser
+                    .as_ref()
+                    .map(|browser| browser.identifier());
+                if browser_id.is_some() && current_id.is_some() && browser_id != current_id {
+                    tracing::warn!(
+                        "Ignoring stale DevToolsClosed for tab {tab_id}: live browser {current_id:?} differs from {browser_id:?}"
+                    );
+                    return;
+                }
+                tab.devtools.docked_browser = None;
+                tab.devtools.docked = false;
+                tab.devtools.windowed = false;
+                let reopen = std::mem::take(&mut tab.devtools.detach_after_close);
+                tracing::info!(
+                    "DevTools closed for tab {tab_id} (browser {:?}, reopen_windowed={})",
+                    browser_id,
+                    reopen
+                );
+                if reopen {
+                    self.request_windowed_dev_tools(tab_id);
+                }
+            }
             BrowserEvent::BrowserCreated { tab_id, browser } => {
                 self.pending_browser_creates = self.pending_browser_creates.saturating_sub(1);
                 tracing::info!("CEF browser created for tab {tab_id}");
@@ -4312,7 +4823,25 @@ impl TabManager {
                     tab.browser = Some(browser);
                 }
                 if self.active_tab_id == Some(tab_id) {
-                    self.show_active_tab_view();
+                    if self.content_covered {
+                        let view_handle = self
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|tab| tab.browser.as_ref())
+                            .and_then(|browser| browser.host())
+                            .map(|host| host.window_handle());
+                        if let Some(view_handle) = view_handle {
+                            if !platform_view::cef_handle_is_null(view_handle) {
+                                let view_ptr = platform_view::cef_handle_as_ptr(view_handle);
+                                if let Err(e) = unsafe { platform_view::hide_view(view_ptr) } {
+                                    tracing::warn!("Could not hide covered tab view: {e}");
+                                }
+                            }
+                        }
+                    } else {
+                        self.show_active_tab_view();
+                    }
                 } else {
                     // A middle-clicked tab loads in the background. Hide its
                     // native view until `focus_tab` makes it active.
@@ -4561,6 +5090,15 @@ impl TabManager {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if browser_identity_matches(current_id, browser_id) {
                         tab.browser = None;
+                        if let Some(devtools_browser) = tab.devtools.docked_browser.take() {
+                            Self::hide_devtools_browser_view(&devtools_browser);
+                            Self::close_tracked_browser(
+                                &mut self.pending_browser_closes,
+                                devtools_browser,
+                            );
+                        }
+                        tab.devtools.reset_closed();
+                        tab.devtools.pending_create = None;
                     }
                 }
             }
@@ -5574,6 +6112,12 @@ impl TabManager {
             UiAction::OpenDevTools { tab_id } => {
                 self.show_dev_tools(tab_id);
             }
+            UiAction::CloseDevTools { tab_id } => {
+                self.close_dev_tools(tab_id);
+            }
+            UiAction::DetachDevTools { tab_id } => {
+                self.detach_dev_tools(tab_id);
+            }
             UiAction::OpenDownloads => {
                 // The shell opens the native downloads bubble; TabManager only
                 // owns the download runtime state.
@@ -5856,6 +6400,25 @@ impl TabManager {
         let now = Instant::now();
         let mut changed = false;
 
+        // Expire DevTools requests that never produced a CEF browser so the
+        // bottom HUD never stays stuck and the page keeps its full height.
+        const DEVTOOLS_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
+        for tab in &mut self.tabs {
+            let expired = tab.devtools.pending_create.is_some_and(|(_, since)| {
+                now.saturating_duration_since(since) >= DEVTOOLS_CREATE_TIMEOUT
+            });
+            if expired {
+                let mode = tab.devtools.pending_create.take().map(|(mode, _)| mode);
+                tab.devtools.docked = false;
+                tab.devtools.windowed = false;
+                tab.devtools.detach_after_close = false;
+                tracing::error!(
+                    "Timed out waiting for CEF DevTools ({mode:?}) for tab {}; restoring page layout",
+                    tab.id
+                );
+            }
+        }
+
         // Create browsers only from `about_to_wait`, never from a window event.
         if self.drain_browser_spawns() {
             changed = true;
@@ -6082,6 +6645,7 @@ impl TabManager {
             })
             .collect();
         state.sync_workspace_draft();
+        state.devtools_open = self.active_devtools_docked();
         state.ram_mb = self.ram_process_mb;
         state.can_reopen_tab = self.can_reopen_closed_tab();
 

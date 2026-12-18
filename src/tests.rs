@@ -1,13 +1,13 @@
 use super::{
-    cached_runtime_data_dir, download_open_launch, effective_scale_factor, is_copy_url_shortcut,
-    is_history_shortcut, is_new_private_window_shortcut, is_primary_shortcut_modifier,
-    is_print_shortcut, is_quit_shortcut, is_reopen_tab_shortcut, is_software_adapter,
-    next_loop_deadline, overlay_screen_position, pointer_is_past_rail, prepare_runtime_data_dir,
-    reload_shortcut, resolve_runtime_data_dir, runtime_data_dir, shutdown_poll_deadline,
-    valid_windows_system_root, web_notification_physical_size, windows_explorer_program,
-    BrowserShortcut, RuntimePlatform,
+    cached_runtime_data_dir, compute_layout, download_open_launch, effective_scale_factor,
+    is_copy_url_shortcut, is_history_shortcut, is_new_private_window_shortcut,
+    is_primary_shortcut_modifier, is_print_shortcut, is_quit_shortcut, is_reopen_tab_shortcut,
+    is_software_adapter, next_loop_deadline, overlay_screen_position, pointer_is_over_page,
+    pointer_is_past_rail, prepare_runtime_data_dir, reload_shortcut, resolve_runtime_data_dir,
+    runtime_data_dir, shutdown_poll_deadline, valid_windows_system_root,
+    web_notification_physical_size, windows_explorer_program, BrowserShortcut, RuntimePlatform,
 };
-use crate::config::{rail_width, BrowserPreferences};
+use crate::config::{rail_width, BrowserPreferences, DEVTOOLS_DEFAULT_HEIGHT, TOP_HUD_HEIGHT};
 use std::time::{Duration, Instant};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::keyboard::{Key, ModifiersState};
@@ -222,6 +222,68 @@ fn quit_shortcut_requires_primary_modifier_without_other_modifiers() {
         ModifiersState::CONTROL,
         &Key::Character("w".into())
     ));
+}
+
+#[test]
+fn pointer_over_page_requires_content_below_the_top_hud() {
+    assert!(pointer_is_over_page(300.0, 50.0, 1.0, true));
+    assert!(!pointer_is_over_page(
+        300.0,
+        TOP_HUD_HEIGHT as f64 - 1.0,
+        1.0,
+        true
+    ));
+    assert!(!pointer_is_over_page(100.0, 50.0, 1.0, true));
+    assert!(pointer_is_over_page(100.0, 50.0, 1.0, false));
+    assert!(pointer_is_over_page(600.0, 100.0, 2.0, true));
+    assert!(!pointer_is_over_page(400.0, 100.0, 2.0, true));
+    assert!(!pointer_is_over_page(300.0, 50.0, 0.0, true));
+    assert!(!pointer_is_over_page(300.0, 50.0, f64::NAN, true));
+}
+
+#[test]
+fn layout_derives_page_and_docked_devtools_rects() {
+    let (page, devtools) = compute_layout(2560, 1600, 2.0, true, DEVTOOLS_DEFAULT_HEIGHT, false);
+    assert_eq!(page.x, 208);
+    assert_eq!(page.y, TOP_HUD_HEIGHT as u32);
+    assert_eq!(page.width, 1280 - 208);
+    assert_eq!(page.height, 800 - TOP_HUD_HEIGHT as u32);
+    assert_eq!(devtools.x, 208);
+    assert_eq!(devtools.y, 800 - DEVTOOLS_DEFAULT_HEIGHT as u32 + 32);
+    assert_eq!(devtools.width, 1280 - 208);
+    assert_eq!(devtools.height, DEVTOOLS_DEFAULT_HEIGHT as u32 - 32);
+    assert_eq!(devtools.scale_factor, 2.0);
+
+    let (open_page, open_devtools) =
+        compute_layout(2560, 1600, 2.0, true, DEVTOOLS_DEFAULT_HEIGHT, true);
+    assert_eq!(
+        open_page.height,
+        800 - TOP_HUD_HEIGHT as u32 - DEVTOOLS_DEFAULT_HEIGHT as u32
+    );
+    assert_eq!(open_devtools, devtools);
+
+    let (collapsed, _) = compute_layout(1280, 800, 1.0, false, DEVTOOLS_DEFAULT_HEIGHT, false);
+    assert_eq!(collapsed.x, 44);
+    assert_eq!(collapsed.width, 1280 - 44);
+    assert_eq!(collapsed.height, 800 - TOP_HUD_HEIGHT as u32);
+}
+
+#[test]
+fn layout_saturates_in_small_windows() {
+    let (page, devtools) = compute_layout(200, 100, 1.0, true, 500.0, true);
+    assert_eq!(page.x, 200);
+    assert_eq!(page.width, 0);
+    assert_eq!(page.y, TOP_HUD_HEIGHT as u32);
+    assert_eq!(page.height, 0);
+    let (_, closed_devtools) = compute_layout(200, 100, 1.0, true, 500.0, false);
+    assert_eq!(closed_devtools.width, 0);
+    assert!(closed_devtools.y <= 100);
+    assert!(closed_devtools.height <= 100);
+
+    let (_, short) = compute_layout(1280, 40, 1.0, true, 500.0, false);
+    assert_eq!(short.y, 40);
+    assert_eq!(short.height, 0);
+    assert_eq!(devtools.scale_factor, 1.0);
 }
 
 #[test]

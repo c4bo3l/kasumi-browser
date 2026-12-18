@@ -357,7 +357,6 @@ fn preferences_save_and_load_with_fallback() {
 
     let downloads = std::env::temp_dir().join("downloads");
     let prefs = BrowserPreferences {
-        theme: crate::config::ThemePreference::Dark,
         rail_expanded: false,
         adblock_enabled: false,
         idle_timeout_minutes: 15,

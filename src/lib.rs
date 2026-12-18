@@ -20,14 +20,14 @@ use app::KasumiBrowserApp;
 use browser::hibernation::TabManager;
 use cef::CefString;
 use config::{
-    create_private_dir_all, create_private_temp_dir, rail_width, BrowserPreferences,
-    PAGE_HUD_HEIGHT, PAGE_HUD_MARGIN, SHUTDOWN_MAX_WAIT_TICKS,
+    clamp_devtools_height, create_private_dir_all, create_private_temp_dir, rail_width,
+    BrowserPreferences, DEVTOOLS_HEADER_HEIGHT, SHUTDOWN_MAX_WAIT_TICKS, TOP_HUD_HEIGHT,
 };
 use events::{BrowserEventSender, BrowserShortcut, UiAction};
 use storage::db::{StorageHandle, StorageManager};
 use ui::chrome::{
-    ChromeOverlayRenderer, ChromeRenderer, ChromeState, ChromeTheme, PageHudRenderer,
-    TooltipRenderer, WebNotificationRenderer, WEB_NOTIFICATION_HEIGHT, WEB_NOTIFICATION_WIDTH,
+    ChromeOverlayRenderer, ChromeRenderer, ChromeState, ChromeTheme, TooltipRenderer,
+    WebNotificationRenderer, WEB_NOTIFICATION_HEIGHT, WEB_NOTIFICATION_WIDTH,
 };
 use ui::platform_view::ContentRect;
 use winit::application::ApplicationHandler;
@@ -906,15 +906,6 @@ struct KasumiBrowserHandler {
     tooltip_visible: bool,
     tooltip_size: Option<(u32, u32)>,
 
-    // Always-visible transparent HUD bar above the CEF page. A separate native
-    // window is required because the native child view covers the main wgpu
-    // surface; the bar spans the content area and stays only as tall as its
-    // icon controls so the rest of the page keeps receiving pointer input.
-    page_hud_window: Option<Arc<Window>>,
-    page_hud_window_id: Option<WindowId>,
-    page_hud: Option<PageHudRenderer>,
-    page_hud_visible: bool,
-
     // Small always-on-top window for one clickable website notification. It is
     // separate from the shared modal overlay so clicks land on the card and the
     // rest of the page keeps receiving input.
@@ -987,10 +978,6 @@ impl KasumiBrowserHandler {
             tooltip: None,
             tooltip_visible: false,
             tooltip_size: None,
-            page_hud_window: None,
-            page_hud_window_id: None,
-            page_hud: None,
-            page_hud_visible: false,
             notification_window: None,
             notification_window_id: None,
             notification: None,
@@ -1021,7 +1008,6 @@ impl KasumiBrowserHandler {
         self.chrome_state.promote_pending_toast();
         if self.shutdown_requested {
             self.hide_chrome_overlay();
-            self.hide_page_huds();
             return;
         }
         if self.chrome_state.has_overlay() {
@@ -1210,61 +1196,6 @@ impl KasumiBrowserHandler {
                 window.focus_window();
                 window.request_redraw();
             }
-        }
-    }
-
-    /// Create the two small, always-visible native windows that paint the page
-    /// HUD above the CEF child view.
-    fn position_page_huds(&self) {
-        let (Some(main), Some(hud)) = (self.window.as_ref(), self.page_hud_window.as_ref()) else {
-            return;
-        };
-        let scale = main.scale_factor();
-        let size = main.inner_size();
-        let logical_width = size.width as f64 / scale;
-        let logical_height = size.height as f64 / scale;
-        let content_left = rail_width(self.chrome_state.rail_expanded) as f64;
-        let margin = PAGE_HUD_MARGIN as f64;
-        let height = PAGE_HUD_HEIGHT as f64;
-        let width = (logical_width - content_left - margin * 2.0).max(120.0);
-        let x = content_left + margin;
-        let y = (logical_height - height - margin).max(0.0);
-
-        let content_origin = match main.inner_position().or_else(|_| main.outer_position()) {
-            Ok(origin) => origin,
-            Err(_) => return,
-        };
-        hud.set_outer_position(overlay_screen_position(
-            content_origin,
-            (x as f32, y as f32),
-            scale,
-        ));
-
-        let physical_size = |width: f32| {
-            winit::dpi::PhysicalSize::new(
-                (width as f64 * scale).round().max(1.0) as u32,
-                (height * scale).round().max(1.0) as u32,
-            )
-        };
-        let _ = hud.request_inner_size(physical_size(width as f32));
-    }
-
-    fn hide_page_huds(&mut self) {
-        if !self.page_hud_visible {
-            return;
-        }
-        if let Some(window) = self.page_hud_window.as_ref() {
-            let _ = window.set_visible(false);
-        }
-        self.page_hud_visible = false;
-    }
-
-    fn request_page_hud_redraw(&self) {
-        if !self.page_hud_visible {
-            return;
-        }
-        if let Some(window) = self.page_hud_window.as_ref() {
-            window.request_redraw();
         }
     }
 
@@ -1618,6 +1549,7 @@ impl KasumiBrowserHandler {
         if self.shutdown_requested {
             return;
         }
+        self.needs_redraw = true;
         match shortcut {
             BrowserShortcut::NewTab => {
                 if let Some(tm) = self.tab_manager.as_mut() {
@@ -1690,6 +1622,7 @@ impl KasumiBrowserHandler {
             }
             BrowserShortcut::Quit => self.request_shutdown(),
         }
+        self.apply_layout();
     }
 
     /// Persist and apply a preference document emitted by the Settings UI.
@@ -1699,10 +1632,9 @@ impl KasumiBrowserHandler {
             self.chrome_state.preferences.rail_expanded != preferences.rail_expanded;
         self.chrome_state.set_preferences(preferences.clone());
         tracing::info!(
-            "Applied preferences: search={}, home={}, theme={:?}, adblock={}, idle={}m",
+            "Applied preferences: search={}, home={}, adblock={}, idle={}m",
             preferences.search_engine.label(),
             preferences.home_url(),
-            preferences.theme,
             preferences.adblock_enabled,
             preferences.idle_timeout_minutes
         );
@@ -1713,32 +1645,37 @@ impl KasumiBrowserHandler {
 
         if rail_default_changed {
             self.chrome_state.rail_expanded = preferences.rail_expanded;
-            self.resize_content_to_rail();
         }
+        self.apply_layout();
         self.needs_redraw = true;
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
     }
 
-    /// Recompute the CEF child-view rect after a rail width change.
-    fn resize_content_to_rail(&mut self) {
-        let (Some(window), Some(tm)) = (self.window.as_ref(), self.tab_manager.as_mut()) else {
+    /// Recompute the single source of truth for native layout: page content
+    /// below the top HUD right of the rail (and above docked DevTools), plus
+    /// the docked DevTools view rect below its header. Settings coverage hides
+    /// both native views without disturbing the rects.
+    fn apply_layout(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let Some(tm) = self.tab_manager.as_mut() else {
             return;
         };
         let size = window.inner_size();
-        let scale = window.scale_factor();
-        let mut rect = ContentRect::from_window(
+        let devtools_open = tm.active_devtools_docked();
+        let (page, devtools) = compute_layout(
             size.width,
             size.height,
-            scale,
-            rail_width(self.chrome_state.rail_expanded),
+            window.scale_factor(),
+            self.chrome_state.rail_expanded,
+            self.chrome_state.devtools_height,
+            devtools_open,
         );
-        rect.height = rect
-            .height
-            .saturating_sub((PAGE_HUD_HEIGHT + PAGE_HUD_MARGIN * 2.0) as u32);
-        tracing::info!("Workspace rail width changed; CEF content rect: {:?}", rect);
-        tm.resize(rect);
+        tm.resize(page);
+        tm.set_devtools_rect(devtools);
     }
 
     /// Dispatch UI actions once, including preference persistence, so both the
@@ -1789,8 +1726,53 @@ impl KasumiBrowserHandler {
             if let Some(tm) = self.tab_manager.as_mut() {
                 tm.handle_ui_action(action);
             }
+            self.apply_layout();
         }
     }
+}
+
+/// Derive the native page and docked DevTools view rects from the window,
+/// rail, top HUD, and docked panel state. The DevTools rect is always computed
+/// from the preferred panel height so a pending `show_dev_tools` request can
+/// host its child view in the correct bottom band.
+fn compute_layout(
+    physical_width: u32,
+    physical_height: u32,
+    scale_factor: f64,
+    rail_expanded: bool,
+    devtools_height: f32,
+    devtools_open: bool,
+) -> (ContentRect, ContentRect) {
+    let scale = effective_scale_factor(scale_factor);
+    let logical_width = (physical_width as f64 / scale).round() as u32;
+    let logical_height = (physical_height as f64 / scale).round() as u32;
+    let panel = clamp_devtools_height(devtools_height, logical_height as f32);
+    let bottom = if devtools_open { panel } else { 0.0 };
+    let page = ContentRect::from_window(
+        physical_width,
+        physical_height,
+        scale,
+        rail_width(rail_expanded),
+        TOP_HUD_HEIGHT,
+        bottom,
+    );
+    let rail = rail_width(rail_expanded);
+    let x = (rail.round().max(0.0) as u32).min(logical_width);
+    let panel_rounded = panel.round().max(0.0) as u32;
+    let header = (DEVTOOLS_HEADER_HEIGHT.min(panel)).round().max(0.0) as u32;
+    let panel_top = logical_height.saturating_sub(panel_rounded);
+    let view_y = panel_top.saturating_add(header).min(logical_height);
+    let view_height = panel_rounded
+        .saturating_sub(header)
+        .min(logical_height.saturating_sub(view_y));
+    let devtools = ContentRect {
+        x,
+        y: view_y,
+        width: logical_width.saturating_sub(x),
+        height: view_height,
+        scale_factor: scale,
+    };
+    (page, devtools)
 }
 
 /// True when a main-window pointer position is over the CEF content area
@@ -1798,6 +1780,21 @@ impl KasumiBrowserHandler {
 /// cursor crosses into the child view, where egui receives no hover updates.
 fn pointer_is_past_rail(physical_x: f64, scale_factor: f64, rail_expanded: bool) -> bool {
     scale_factor > 0.0 && physical_x / scale_factor >= rail_width(rail_expanded) as f64
+}
+
+/// True when the pointer sits over the page region (right of the rail and
+/// below the top HUD). Top HUD hover can keep its tooltip while page entry
+/// clears stale native tooltip state.
+fn pointer_is_over_page(
+    physical_x: f64,
+    physical_y: f64,
+    scale_factor: f64,
+    rail_expanded: bool,
+) -> bool {
+    scale_factor.is_finite()
+        && scale_factor > 0.0
+        && pointer_is_past_rail(physical_x, scale_factor, rail_expanded)
+        && physical_y / scale_factor >= TOP_HUD_HEIGHT as f64
 }
 
 /// Read the current pointer position in winit's flipped content-view points.
@@ -2351,16 +2348,16 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             );
         }
 
-        // Follow the OS appearance and stored preferences from the very first
-        // frame, not only after the first `ThemeChanged` event arrives.
-        self.chrome_state.set_system_theme(ChromeTheme::from_winit(
+        // Choose the default palette polarity once from the OS light/dark
+        // appearance. Later OS theme changes are intentionally ignored: the
+        // active workspace colour themes the entire app.
+        self.chrome_state.set_initial_theme(ChromeTheme::from_winit(
             event_loop.system_theme().or_else(|| window.theme()),
         ));
         self.chrome_state.set_preferences(preferences.clone());
         self.chrome_state.rail_expanded = preferences.rail_expanded;
         tracing::info!(
-            "System theme: {:?}, chrome theme: {:?}",
-            self.chrome_state.system_theme,
+            "Initial OS-based palette polarity: {:?}",
             self.chrome_state.theme
         );
 
@@ -2384,15 +2381,14 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
 
         let size = window.inner_size();
         let scale = window.scale_factor();
-        let mut rect = ContentRect::from_window(
+        let (rect, _devtools_rect) = compute_layout(
             size.width,
             size.height,
             scale,
-            rail_width(self.chrome_state.rail_expanded),
+            self.chrome_state.rail_expanded,
+            self.chrome_state.devtools_height,
+            false,
         );
-        rect.height = rect
-            .height
-            .saturating_sub((PAGE_HUD_HEIGHT + PAGE_HUD_MARGIN * 2.0) as u32);
         tracing::info!("CEF content rect (logical): {:?}", rect);
 
         let storage_mgr = StorageManager::new(db_path.clone());
@@ -2433,11 +2429,8 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         self.tab_manager = Some(tab_manager);
         self.storage_handle = Some(storage_handle);
         self.needs_redraw = true;
+        self.apply_layout();
         window.request_redraw();
-
-        // The bottom page HUD is drawn by the main chrome renderer in the
-        // reserved strip below the CEF child view, so no separate native
-        // window is needed.
 
         // Capture shell shortcuts before AppKit can hand them to the CEF child
         // view. The monitor is owned by this handler and removed on shutdown.
@@ -2499,75 +2492,41 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    let workspace_menu_before = (
+                        self.chrome_state.workspace_menu_open,
+                        self.chrome_state.workspace_menu_creating,
+                        self.chrome_state.workspace_new_name_draft.clone(),
+                        self.chrome_state.workspace_new_icon_draft,
+                        self.chrome_state.workspace_new_color_draft,
+                    );
                     let mut actions = Vec::new();
                     if let (Some(window), Some(overlay)) =
                         (self.overlay_window.as_ref(), self.overlay.as_mut())
                     {
                         actions = overlay.render(window, &mut self.chrome_state);
                     }
+                    let workspace_menu_changed = workspace_menu_before
+                        != (
+                            self.chrome_state.workspace_menu_open,
+                            self.chrome_state.workspace_menu_creating,
+                            self.chrome_state.workspace_new_name_draft.clone(),
+                            self.chrome_state.workspace_new_icon_draft,
+                            self.chrome_state.workspace_new_color_draft,
+                        );
                     let had_actions = !actions.is_empty();
                     self.handle_ui_actions(actions);
+                    let overlay_repaint = had_actions || workspace_menu_changed;
                     #[cfg(windows)]
                     {
-                        self.overlay_dirty = had_actions;
+                        self.overlay_dirty = overlay_repaint;
                     }
                     #[cfg(not(windows))]
-                    let _ = had_actions;
+                    let _ = overlay_repaint;
                     self.sync_chrome_overlay(event_loop);
                 }
                 _ => {}
             }
-            return;
-        }
-
-        // Page HUD events stay in their small native strips. The main window
-        // never sees them, so page controls work even while the CEF child view
-        // owns keyboard focus.
-        let page_hud_window = Some(window_id) == self.page_hud_window_id;
-        if page_hud_window {
-            let _consumed = if let (Some(window), Some(renderer)) =
-                (self.page_hud_window.as_ref(), self.page_hud.as_mut())
-            {
-                renderer.on_window_event(window, &event)
-            } else {
-                false
-            };
-
-            match event {
-                WindowEvent::Resized(new_size) => {
-                    if let Some(renderer) = self.page_hud.as_mut() {
-                        renderer.resize(new_size);
-                    }
-                }
-                WindowEvent::ScaleFactorChanged { .. } => self.position_page_huds(),
-                WindowEvent::MouseInput {
-                    state: ElementState::Pressed,
-                    ..
-                } => {
-                    if let Some(main) = self.window.as_ref() {
-                        main.focus_window();
-                    }
-                }
-                WindowEvent::RedrawRequested => {
-                    let actions = if let (Some(window), Some(renderer)) =
-                        (self.page_hud_window.as_ref(), self.page_hud.as_mut())
-                    {
-                        renderer.render(window, &mut self.chrome_state)
-                    } else {
-                        Vec::new()
-                    };
-                    let had_actions = !actions.is_empty();
-                    self.handle_ui_actions(actions);
-                    if had_actions {
-                        if self.chrome_state.has_modal_overlay() {
-                            self.sync_chrome_overlay(event_loop);
-                        } else if let Some(main) = self.window.as_ref() {
-                            main.focus_window();
-                        }
-                    }
-                }
-                _ => {}
-            }
+            self.apply_layout();
             return;
         }
 
@@ -2694,22 +2653,6 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
             }
-            WindowEvent::ThemeChanged(theme) => {
-                let next = ChromeTheme::from_winit(Some(*theme));
-                let before = self.chrome_state.theme;
-                self.chrome_state.set_system_theme(next);
-                if before != self.chrome_state.theme {
-                    tracing::info!(
-                        "System theme changed to {:?}; chrome theme is {:?}",
-                        next,
-                        self.chrome_state.theme
-                    );
-                    if let Some(window) = self.window.as_ref() {
-                        window.request_redraw();
-                    }
-                    self.request_page_hud_redraw();
-                }
-            }
             WindowEvent::Focused(focused) => {
                 // Tooltips are only meaningful while Kasumi is the active app;
                 // hide the always-on-top overlay as soon as focus leaves.
@@ -2719,13 +2662,6 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                     self.chrome_state.tooltip = None;
                     self.hide_tooltip_overlay();
                 }
-                // Keep the helper bar above the browser window in every focus
-                // state; demoting it on blur made macOS hide it behind the
-                // main window.
-                if let Some(window) = self.page_hud_window.as_ref() {
-                    window.set_window_level(WindowLevel::AlwaysOnTop);
-                }
-                self.request_page_hud_redraw();
             }
             WindowEvent::CursorLeft { .. } => {
                 // The pointer may leave the rail without egui receiving a
@@ -2736,17 +2672,12 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(window) = self.window.as_ref() {
                     let scale = window.scale_factor();
-                    let logical_y = if scale > 0.0 { position.y / scale } else { 0.0 };
-                    let logical_height = if scale > 0.0 {
-                        window.inner_size().height as f64 / scale
-                    } else {
-                        0.0
-                    };
-                    let hud_top = logical_height - (PAGE_HUD_HEIGHT + PAGE_HUD_MARGIN * 2.0) as f64;
-                    let over_page =
-                        pointer_is_past_rail(position.x, scale, self.chrome_state.rail_expanded)
-                            && logical_y < hud_top;
-                    if over_page {
+                    if pointer_is_over_page(
+                        position.x,
+                        position.y,
+                        scale,
+                        self.chrome_state.rail_expanded,
+                    ) {
                         self.chrome_state.tooltip = None;
                     }
                 }
@@ -2839,59 +2770,29 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                 // Keep helper windows on the same display as the browser when
                 // the user drags the main window between monitors.
                 self.position_chrome_overlay();
-                self.position_page_huds();
                 self.notification_size = None;
                 self.chrome_state.tooltip = None;
                 self.hide_tooltip_overlay();
             }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+            WindowEvent::ScaleFactorChanged { .. } => {
                 // A display change alters the backing size of every native
                 // surface. Recompute the CEF rect and force the notification
                 // card to be sized again for the new DPI.
                 self.position_chrome_overlay();
-                self.position_page_huds();
                 self.notification_size = None;
                 if let (Some(window), Some(chrome)) = (self.window.as_ref(), self.chrome.as_mut()) {
                     chrome.resize(window.inner_size());
                 }
-                if let (Some(window), Some(tm)) = (self.window.as_ref(), self.tab_manager.as_mut())
-                {
-                    let size = window.inner_size();
-                    let mut rect = ContentRect::from_window(
-                        size.width,
-                        size.height,
-                        *scale_factor,
-                        rail_width(self.chrome_state.rail_expanded),
-                    );
-                    rect.height = rect
-                        .height
-                        .saturating_sub((PAGE_HUD_HEIGHT + PAGE_HUD_MARGIN * 2.0) as u32);
-                    tm.resize(rect);
-                }
+                self.apply_layout();
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(chrome) = self.chrome.as_mut() {
                     chrome.resize(*new_size);
                 }
                 self.position_chrome_overlay();
-                self.position_page_huds();
-                if let (Some(window), Some(tm)) = (self.window.as_ref(), self.tab_manager.as_mut())
-                {
-                    let scale = window.scale_factor();
-                    let mut rect = ContentRect::from_window(
-                        new_size.width,
-                        new_size.height,
-                        scale,
-                        rail_width(self.chrome_state.rail_expanded),
-                    );
-                    rect.height = rect
-                        .height
-                        .saturating_sub((PAGE_HUD_HEIGHT + PAGE_HUD_MARGIN * 2.0) as u32);
-                    tm.resize(rect);
-                }
+                self.apply_layout();
             }
             WindowEvent::RedrawRequested => {
-                let rail_before = self.chrome_state.rail_expanded;
                 if let (Some(window), Some(chrome)) = (self.window.as_ref(), self.chrome.as_mut()) {
                     // CEF events and the watchdog are processed once per loop
                     // iteration in `about_to_wait`, never here. This keeps all
@@ -2900,31 +2801,14 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                     let actions = chrome.render(window, &mut self.chrome_state);
                     self.handle_ui_actions(actions);
                 }
-
-                if rail_before != self.chrome_state.rail_expanded {
-                    if let (Some(window), Some(tm)) =
-                        (self.window.as_ref(), self.tab_manager.as_mut())
-                    {
-                        let size = window.inner_size();
-                        let scale = window.scale_factor();
-                        let mut rect = ContentRect::from_window(
-                            size.width,
-                            size.height,
-                            scale,
-                            rail_width(self.chrome_state.rail_expanded),
-                        );
-                        rect.height = rect
-                            .height
-                            .saturating_sub((PAGE_HUD_HEIGHT + PAGE_HUD_MARGIN * 2.0) as u32);
-                        tracing::info!("Workspace rail toggled; CEF content rect: {:?}", rect);
-                        tm.resize(rect);
-                    }
-                    self.position_page_huds();
-                }
+                // Settings open/close, rail toggles, and DevTools resizing can
+                // change state directly during render; align native views now.
+                self.apply_layout();
             }
             _ => {}
         }
 
+        self.apply_layout();
         self.sync_chrome_overlay(event_loop);
         self.sync_tooltip_overlay(event_loop);
         self.sync_web_notification_overlay(event_loop);
@@ -3020,6 +2904,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             if let Some(active_id) = self.chrome_state.active_tab_id {
                 self.chrome_state.sync_find_result(active_id);
             }
+            self.apply_layout();
         }
 
         // macOS pumps from a CFRunLoop timer and Windows uses CEF's own
@@ -3035,7 +2920,6 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             redraw_needed = true;
         }
 
-        self.request_page_hud_redraw();
         self.sync_chrome_overlay(event_loop);
         self.sync_tooltip_overlay(event_loop);
         self.sync_web_notification_overlay(event_loop);

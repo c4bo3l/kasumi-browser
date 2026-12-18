@@ -27,10 +27,10 @@ use egui::{
 use egui_wgpu::ScreenDescriptor;
 
 use crate::config::{
-    rail_width, BrowserPreferences, SearchEngine, ThemePreference, Workspace, WorkspaceColor,
+    clamp_devtools_height, rail_width, BrowserPreferences, SearchEngine, Workspace, WorkspaceColor,
     WorkspaceIcon, WorkspaceStartupBehavior, COMMAND_PALETTE_TOP_OFFSET, COMMAND_PALETTE_WIDTH,
-    DEFAULT_SEARCH_URL_PREFIX, HISTORY_VISIBLE_PAGE_SIZE, MAX_IDLE_TIMEOUT_MINUTES,
-    MIN_IDLE_TIMEOUT_MINUTES, PAGE_HUD_HEIGHT, PAGE_HUD_MARGIN,
+    DEFAULT_SEARCH_URL_PREFIX, DEVTOOLS_DEFAULT_HEIGHT, DEVTOOLS_HEADER_HEIGHT,
+    HISTORY_VISIBLE_PAGE_SIZE, MAX_IDLE_TIMEOUT_MINUTES, MIN_IDLE_TIMEOUT_MINUTES, TOP_HUD_HEIGHT,
 };
 use crate::events::{
     sanitize_chrome_text, DownloadEngine, DownloadInfo, DownloadNotification,
@@ -40,8 +40,9 @@ use crate::events::{
 use crate::storage::db::HistoryItem;
 use crate::storage::import::{BrowserProfile, BrowserSource, ImportReport};
 
-/// Light or dark chrome appearance. The OS theme decides the default, and
-/// `ChromeTheme::from_winit` maps live `ThemeChanged` events into this enum.
+/// Light or dark base palette polarity. The workspace colour drives the whole
+/// chrome palette; the OS light/dark appearance is only read once at startup
+/// to choose the default polarity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChromeTheme {
     #[default]
@@ -147,28 +148,55 @@ impl ChromePalette {
         tooltip_text: Color32::from_rgba_premultiplied(25, 28, 33, 245),
     };
 
-    /// Return a copy tinted by the active workspace accent. This keeps global
-    /// theme constants immutable while letting workspaces recolour native
-    /// chrome without ever touching CEF page content.
+    /// Convert the workspace-tinted rail background into a wgpu clear color.
+    pub fn clear_color(self) -> wgpu::Color {
+        let [r, g, b, a] = self.rail_bg.to_array();
+        wgpu::Color {
+            r: r as f64 / 255.0,
+            g: g as f64 / 255.0,
+            b: b as f64 / 255.0,
+            a: a as f64 / 255.0,
+        }
+    }
+
+    /// Return a copy themed by the active workspace colour. The selected
+    /// workspace colour tints every native chrome surface (rail, top HUD,
+    /// menus, settings page, overlays and tooltips), not only borders, while
+    /// preserving readable contrast against text.
     pub fn with_workspace_accent(self, accent: Color32, light: bool) -> Self {
         let muted = if light {
             mix_color(accent, Color32::from_rgb(20, 28, 42), 0.32)
         } else {
             accent
         };
+        let surface_weight = if light { 0.16 } else { 0.22 };
+        let menu_weight = if light { 0.12 } else { 0.18 };
         Self {
+            rail_bg: mix_color(self.rail_bg, accent, surface_weight),
+            rail_surface: mix_color(self.rail_surface, accent, if light { 0.22 } else { 0.28 }),
             rail_row_active: mix_color(
                 self.rail_row_active,
                 accent,
-                if light { 0.38 } else { 0.32 },
+                if light { 0.42 } else { 0.40 },
             ),
+            rail_row_hover: mix_color(self.rail_row_hover, accent, if light { 0.20 } else { 0.22 }),
             rail_accent: muted,
             brand: muted,
-            palette_border: mix_color(self.palette_border, accent, 0.45),
-            palette_row_selected: mix_color(self.palette_row_selected, accent, 0.35),
+            palette_bg: mix_color(self.palette_bg, accent, menu_weight),
+            palette_border: mix_color(self.palette_border, accent, 0.50),
+            palette_row_selected: mix_color(self.palette_row_selected, accent, 0.38),
+            palette_row_hover: mix_color(
+                self.palette_row_hover,
+                accent,
+                if light { 0.18 } else { 0.20 },
+            ),
+            menu_bg: mix_color(self.menu_bg, accent, menu_weight),
+            menu_border: mix_color(self.menu_border, accent, 0.48),
+            close_bg: mix_color(self.close_bg, accent, if light { 0.18 } else { 0.28 }),
             tab_border: muted,
             loading: muted,
-            tooltip_border: mix_color(self.tooltip_border, accent, 0.4),
+            tooltip_bg: mix_color(self.tooltip_bg, accent, if light { 0.12 } else { 0.22 }),
+            tooltip_border: mix_color(self.tooltip_border, accent, 0.45),
             ..self
         }
     }
@@ -234,16 +262,6 @@ impl ChromeTheme {
                 a: 1.0,
             },
         }
-    }
-}
-
-/// Resolve the user's appearance preference against the current OS theme.
-/// Keeping this pure makes the Settings override easy to test.
-pub fn effective_theme(preference: ThemePreference, system: ChromeTheme) -> ChromeTheme {
-    match preference {
-        ThemePreference::System => system,
-        ThemePreference::Light => ChromeTheme::Light,
-        ThemePreference::Dark => ChromeTheme::Dark,
     }
 }
 
@@ -424,7 +442,8 @@ fn workspace_form_actions(
     edit_name: &str,
     edit_icon: WorkspaceIcon,
     edit_color: WorkspaceColor,
-    save_clicked: bool,
+    name_committed: bool,
+    appearance_committed: bool,
     new_name: &str,
     new_icon: WorkspaceIcon,
     new_color: WorkspaceColor,
@@ -433,20 +452,23 @@ fn workspace_form_actions(
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
 
-    if save_clicked {
-        if let Some(workspace) = selected_workspace {
-            let name = Workspace::normalize_name(edit_name);
-            if name != workspace.name
-                || edit_icon != workspace.icon
-                || edit_color != workspace.color
-            {
-                actions.push(UiAction::UpdateWorkspace {
-                    workspace_id: workspace.id,
-                    name,
-                    icon: edit_icon,
-                    color: edit_color,
-                });
-            }
+    if let Some(workspace) = selected_workspace {
+        let normalized = Workspace::normalize_name(edit_name);
+        let name_changed = normalized != workspace.name;
+        let appearance_changed = edit_icon != workspace.icon || edit_color != workspace.color;
+        let commit_name = name_committed && name_changed;
+        let commit_appearance = appearance_committed && appearance_changed;
+        if commit_name || commit_appearance {
+            actions.push(UiAction::UpdateWorkspace {
+                workspace_id: workspace.id,
+                name: if commit_name {
+                    normalized
+                } else {
+                    workspace.name.clone()
+                },
+                icon: edit_icon,
+                color: edit_color,
+            });
         }
     }
 
@@ -469,6 +491,142 @@ fn workspace_form_actions(
     actions
 }
 
+/// Editable workspace icon picker. Every choice shows its actual Material
+/// glyph beside the label so workspace types are visually distinguishable.
+fn workspace_icon_choice(
+    ui: &mut Ui,
+    selected: &mut WorkspaceIcon,
+    palette: &ChromePalette,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for icon in WorkspaceIcon::ALL {
+            let is_selected = *selected == icon;
+            let (rect, response) = ui.allocate_exact_size(vec2(88.0, 28.0), Sense::click());
+            let fill = if is_selected {
+                palette.palette_row_selected
+            } else if response.hovered() {
+                palette.palette_row_hover
+            } else {
+                palette.rail_surface
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(
+                    1.0_f32,
+                    if is_selected {
+                        palette.rail_accent
+                    } else {
+                        palette.palette_border
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            paint_rail_icon(
+                ui,
+                egui::Rect::from_center_size(
+                    pos2(rect.min.x + 14.0, rect.center().y),
+                    vec2(15.0, 15.0),
+                ),
+                icon.into(),
+                if is_selected {
+                    palette.text_strong
+                } else {
+                    palette.text
+                },
+            );
+            ui.painter().text(
+                pos2(rect.min.x + 26.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                icon.label(),
+                FontId::new(10.5, FontFamily::Proportional),
+                if is_selected {
+                    palette.text_strong
+                } else {
+                    palette.text
+                },
+            );
+            if response.clicked() && *selected != icon {
+                *selected = icon;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// Editable workspace colour picker. Colour swatches are painted natively
+/// instead of relying on a unicode bullet glyph, so every choice stays visible
+/// on every platform font stack.
+fn workspace_color_choice(
+    ui: &mut Ui,
+    selected: &mut WorkspaceColor,
+    palette: &ChromePalette,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for color in WorkspaceColor::ALL {
+            let is_selected = *selected == color;
+            let (rect, response) = ui.allocate_exact_size(vec2(82.0, 28.0), Sense::click());
+            let fill = if is_selected {
+                palette.palette_row_selected
+            } else if response.hovered() {
+                palette.palette_row_hover
+            } else {
+                palette.rail_surface
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(
+                    1.0_f32,
+                    if is_selected {
+                        palette.rail_accent
+                    } else {
+                        palette.palette_border
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            let (r, g, b) = color.rgb();
+            let swatch = Color32::from_rgb(r, g, b);
+            let center = pos2(rect.min.x + 14.0, rect.center().y);
+            ui.painter().circle_filled(center, 6.0, swatch);
+            ui.painter()
+                .circle_stroke(center, 6.0, Stroke::new(1.0_f32, palette.palette_border));
+            if is_selected {
+                paint_rail_icon(
+                    ui,
+                    egui::Rect::from_center_size(center, vec2(9.0, 9.0)),
+                    RailIcon::Check,
+                    Color32::from_rgb(17, 20, 24),
+                );
+            }
+            ui.painter().text(
+                pos2(rect.min.x + 25.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                color.label(),
+                FontId::new(10.5, FontFamily::Proportional),
+                if is_selected {
+                    palette.text_strong
+                } else {
+                    palette.text
+                },
+            );
+            if response.clicked() && *selected != color {
+                *selected = color;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
 /// Tooltips wrap inside this maximum card width; short labels get a narrower
 /// card sized from the laid-out text.
 const TOOLTIP_MAX_WIDTH: f32 = 280.0;
@@ -482,14 +640,13 @@ const TOOLTIP_HEIGHT_COLLAPSED: f32 = 38.0;
 const RAIL_MENU_WIDTH: f32 = 224.0;
 const RAIL_MENU_ROW_HEIGHT: f32 = 28.0;
 const RAIL_MENU_PADDING: f32 = 7.0;
-const RAIL_STATUS_HEIGHT: f32 = 144.0;
+const RAIL_STATUS_HEIGHT: f32 = 112.0;
 const RAIL_STATUS_ICON_EXPANDED: f32 = 15.0;
 const RAIL_STATUS_ICON_COLLAPSED: f32 = 20.0;
 const RAIL_STATUS_BADGE_HEIGHT: f32 = 24.0;
-/// Compact bottom-HUD controls sized to fit `PAGE_HUD_HEIGHT` without clipping.
-const PAGE_HUD_BUTTON_SIZE: f32 = 18.0;
-const PAGE_HUD_ICON_INSET: f32 = 2.0;
-const PAGE_HUD_VERTICAL_MARGIN: i8 = 2;
+const TOP_HUD_BUTTON_SIZE: f32 = 28.0;
+const TOP_HUD_ICON_INSET: f32 = 5.0;
+const WORKSPACE_MENU_WIDTH: f32 = 280.0;
 const SETTINGS_WIDTH: f32 = 660.0;
 const SETTINGS_MAX_CONTENT_HEIGHT: f32 = 560.0;
 const DOWNLOADS_WIDTH: f32 = 460.0;
@@ -528,6 +685,10 @@ enum RailIcon {
     Plus,
     Search,
     Code,
+    ArrowBack,
+    ArrowForward,
+    ChevronDown,
+    DragHandle,
     ChevronLeft,
     ChevronRight,
     Moon,
@@ -589,6 +750,61 @@ enum MaterialButtonStyle {
     Tonal,
     Outlined,
     Text,
+}
+
+/// Navigation controls hosted by the top HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopHudNav {
+    Back,
+    Forward,
+    Reload,
+}
+
+/// Actions hosted by the docked DevTools header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevToolsHudAction {
+    Close,
+    Detach,
+}
+
+/// Ordered rows rendered in the workspace rail. Both the expanded and
+/// collapsed rails use this order so New tab always follows the last tab row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailEntry {
+    Tab(u64),
+    PinnedDivider,
+    NewTab,
+}
+
+/// Build the rail row order for the active workspace: pinned tabs, a divider
+/// when pinned tabs exist, remaining tabs, then New tab. An empty workspace
+/// therefore starts with New tab.
+pub fn workspace_rail_entries(state: &ChromeState) -> Vec<RailEntry> {
+    let active_workspace = state.active_workspace_id;
+    let pinned: Vec<u64> = state
+        .tabs
+        .iter()
+        .filter(|tab| tab.workspace_id == active_workspace && tab.is_pinned)
+        .map(|tab| tab.id)
+        .collect();
+    let unpinned: Vec<u64> = state
+        .tabs
+        .iter()
+        .filter(|tab| tab.workspace_id == active_workspace && !tab.is_pinned)
+        .map(|tab| tab.id)
+        .collect();
+    let mut entries = Vec::with_capacity(pinned.len() + unpinned.len() + 3);
+    for id in pinned.iter().copied() {
+        entries.push(RailEntry::Tab(id));
+    }
+    if !pinned.is_empty() {
+        entries.push(RailEntry::PinnedDivider);
+    }
+    for id in unpinned {
+        entries.push(RailEntry::Tab(id));
+    }
+    entries.push(RailEntry::NewTab);
+    entries
 }
 
 // ---------------------------------------------------------------------------
@@ -905,6 +1121,9 @@ pub struct ChromeState {
     pub menu_selection: usize,
     /// True while the native downloads bubble is visible in the overlay.
     pub downloads_open: bool,
+    /// Main-window rect of the top HUD Downloads button, used to anchor its
+    /// bubble directly beneath the button.
+    pub downloads_button_rect: Option<egui::Rect>,
     /// Highest-priority modal: a CEF WebRTC permission request awaiting a reply.
     pub permission_prompt: Option<PermissionPrompt>,
     /// Native display/window picker for a `getDisplayMedia` request.
@@ -915,9 +1134,7 @@ pub struct ChromeState {
     pub display_media_selection: usize,
     /// True when at least one closed tab can be restored with Cmd/Ctrl+Z.
     pub can_reopen_tab: bool,
-    /// Current OS light/dark appearance. The user preference may override it.
-    pub system_theme: ChromeTheme,
-    /// Effective appearance used by every native chrome surface.
+    /// Chrome palette polarity chosen once at startup from OS light/dark.
     pub theme: ChromeTheme,
     /// Persisted user preferences mirrored into the chrome state.
     pub preferences: BrowserPreferences,
@@ -954,6 +1171,14 @@ pub struct ChromeState {
     pub find_filter_query: String,
     /// True while the native Settings overlay is visible.
     pub settings_open: bool,
+    /// True while the active tab's docked DevTools bottom HUD is open.
+    pub devtools_open: bool,
+    /// Docked DevTools panel height in logical points, including its header.
+    pub devtools_height: f32,
+    /// True while the top HUD workspace dropdown is open in the shared overlay.
+    pub workspace_menu_open: bool,
+    /// Inline create form state inside the top HUD workspace dropdown.
+    pub workspace_menu_creating: bool,
     /// Page currently shown in the Settings overlay.
     pub settings_tab: SettingsTab,
     /// True while the standalone bookmark manager dialog owns the overlay.
@@ -1034,6 +1259,7 @@ impl Default for ChromeState {
             menu: None,
             menu_selection: 0,
             downloads_open: false,
+            downloads_button_rect: None,
             permission_prompt: None,
             display_media_picker: None,
             print_dialog: None,
@@ -1055,10 +1281,13 @@ impl Default for ChromeState {
             find_error: String::new(),
             find_filter_enabled: false,
             find_filter_query: String::new(),
-            system_theme: ChromeTheme::default(),
             theme: ChromeTheme::default(),
             preferences: BrowserPreferences::default(),
             settings_open: false,
+            devtools_open: false,
+            devtools_height: DEVTOOLS_DEFAULT_HEIGHT,
+            workspace_menu_open: false,
+            workspace_menu_creating: false,
             settings_tab: SettingsTab::General,
             bookmark_manager_open: false,
             settings_draft: BrowserPreferences::default(),
@@ -1274,6 +1503,7 @@ impl ChromeState {
             || self.command_palette_open
             || self.menu.is_some()
             || self.settings_open
+            || self.workspace_menu_open
             || self.bookmark_manager_open
             || self.history_open
             || self.downloads_open
@@ -1300,6 +1530,7 @@ impl ChromeState {
         // Find and the modal palette never share the overlay at once.
         self.close_command_palette();
         self.close_tab_menu();
+        self.close_workspace_menu();
         self.settings_open = false;
         self.bookmark_manager_open = false;
         self.history_open = false;
@@ -1363,6 +1594,7 @@ impl ChromeState {
         }
         self.command_palette_open = true;
         self.close_tab_menu();
+        self.close_workspace_menu();
         self.settings_open = false;
         self.bookmark_manager_open = false;
         self.history_open = false;
@@ -1385,6 +1617,51 @@ impl ChromeState {
         actions.push(UiAction::SetRailExpanded(self.rail_expanded));
     }
 
+    /// Open the top HUD workspace dropdown in the shared transparent overlay.
+    pub fn open_workspace_menu(&mut self) {
+        self.dismiss_find_for_overlay();
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.command_selection = 0;
+        self.command_palette_focus_requested = false;
+        self.command_palette_select_all_requested = false;
+        self.close_tab_menu();
+        self.tooltip = None;
+        self.bookmark_manager_open = false;
+        self.history_open = false;
+        self.downloads_open = false;
+        self.workspace_menu_creating = false;
+        self.reset_workspace_create_draft();
+        self.workspace_menu_open = true;
+    }
+
+    pub fn toggle_workspace_menu(&mut self) {
+        if self.workspace_menu_open {
+            self.close_workspace_menu();
+        } else {
+            self.open_workspace_menu();
+        }
+    }
+
+    pub fn close_workspace_menu(&mut self) {
+        self.workspace_menu_open = false;
+        self.workspace_menu_creating = false;
+        self.reset_workspace_create_draft();
+        self.tooltip = None;
+    }
+
+    /// Enter the inline create form inside the workspace dropdown, reusing the
+    /// existing workspace creation drafts.
+    pub fn begin_workspace_menu_create(&mut self) {
+        self.reset_workspace_create_draft();
+        self.workspace_menu_creating = true;
+    }
+
+    pub fn cancel_workspace_menu_create(&mut self) {
+        self.workspace_menu_creating = false;
+        self.reset_workspace_create_draft();
+    }
+
     pub fn open_tab_menu(&mut self, tab_id: u64, anchor: egui::Pos2) {
         self.dismiss_find_for_overlay();
         // The palette and menu share one transparent overlay window and must
@@ -1396,6 +1673,7 @@ impl ChromeState {
         self.command_palette_focus_requested = false;
         self.command_palette_select_all_requested = false;
         self.bookmark_manager_open = false;
+        self.close_workspace_menu();
 
         let (width, height) = rail_menu_metrics(self, tab_id);
         self.menu = Some(RailMenu {
@@ -1470,6 +1748,7 @@ impl ChromeState {
         self.command_palette_focus_requested = false;
         self.command_palette_select_all_requested = false;
         self.close_tab_menu();
+        self.close_workspace_menu();
         self.tooltip = None;
         self.settings_open = false;
         self.bookmark_manager_open = false;
@@ -1535,6 +1814,7 @@ impl ChromeState {
         self.command_palette_focus_requested = false;
         self.command_palette_select_all_requested = false;
         self.close_tab_menu();
+        self.close_workspace_menu();
         self.tooltip = None;
         self.bookmark_manager_open = false;
         self.history_open = false;
@@ -1597,6 +1877,7 @@ impl ChromeState {
         self.command_palette_focus_requested = false;
         self.command_palette_select_all_requested = false;
         self.close_tab_menu();
+        self.close_workspace_menu();
         self.tooltip = None;
         self.settings_open = false;
         self.history_open = false;
@@ -1621,6 +1902,7 @@ impl ChromeState {
         self.command_palette_focus_requested = false;
         self.command_palette_select_all_requested = false;
         self.close_tab_menu();
+        self.close_workspace_menu();
         self.tooltip = None;
         self.settings_open = false;
         self.bookmark_manager_open = false;
@@ -1658,7 +1940,9 @@ impl ChromeState {
 
     /// Close whichever shared overlay is currently visible.
     pub fn close_active_overlay(&mut self) {
-        if self.settings_open {
+        if self.workspace_menu_open {
+            self.close_workspace_menu();
+        } else if self.settings_open {
             self.close_settings();
         } else if self.bookmark_manager_open {
             self.close_bookmark_manager();
@@ -1679,10 +1963,11 @@ impl ChromeState {
         self.has_modal_overlay() || self.toast.is_some()
     }
 
-    /// Update the OS appearance and recompute the effective chrome theme.
-    pub fn set_system_theme(&mut self, system: ChromeTheme) {
-        self.system_theme = system;
-        self.refresh_theme();
+    /// Choose the initial palette polarity once from the OS light/dark state.
+    /// The app never tracks later OS theme changes; workspace colours drive the
+    /// full chrome palette instead.
+    pub fn set_initial_theme(&mut self, theme: ChromeTheme) {
+        self.theme = theme;
     }
 
     /// Install preference changes and immediately update derived UI state.
@@ -1695,14 +1980,9 @@ impl ChromeState {
         let preferences = preferences.normalized();
         self.preferences = preferences.clone();
         self.settings_draft = preferences;
-        self.refresh_theme();
     }
 
-    fn refresh_theme(&mut self) {
-        self.theme = effective_theme(self.preferences.theme, self.system_theme);
-    }
-
-    /// Palette for this frame, tinted by the active workspace's accent colour.
+    /// Palette for this frame, themed by the active workspace colour.
     pub fn palette(&self) -> ChromePalette {
         let accent = self
             .active_workspace()
@@ -1716,20 +1996,19 @@ impl ChromeState {
 
     /// Apply chrome visuals plus the live workspace accent to egui widgets.
     pub fn apply_visuals(&self, ctx: &egui::Context) {
-        let base = self.theme.palette();
         let palette = self.palette();
         let mut visuals = match self.theme {
             ChromeTheme::Dark => egui::Visuals::dark(),
             ChromeTheme::Light => egui::Visuals::light(),
         };
-        visuals.panel_fill = base.rail_bg;
-        visuals.window_fill = base.palette_bg;
-        visuals.extreme_bg_color = base.rail_bg;
-        visuals.faint_bg_color = base.palette_row_hover;
+        visuals.panel_fill = palette.rail_bg;
+        visuals.window_fill = palette.palette_bg;
+        visuals.extreme_bg_color = palette.rail_bg;
+        visuals.faint_bg_color = palette.palette_row_hover;
         visuals.selection.bg_fill = palette.palette_row_selected;
         visuals.selection.stroke = Stroke::new(1.0_f32, palette.rail_accent);
         visuals.hyperlink_color = palette.rail_accent;
-        visuals.override_text_color = Some(base.text);
+        visuals.override_text_color = Some(palette.text);
         ctx.set_visuals(visuals);
     }
 
@@ -2725,7 +3004,7 @@ impl ChromeRenderer {
                         resolve_target: None,
                         depth_slice: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(state.theme.clear_color()),
+                            load: wgpu::LoadOp::Clear(state.palette().clear_color()),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -2794,10 +3073,14 @@ impl ChromeRenderer {
         let ctx = ui.ctx().clone();
         Self::serve_copy_url_request(&ctx, state);
         self.build_rail(ui, state, actions);
-        Self::build_page_hud(&ctx, state, actions);
+        Self::build_top_hud(&ctx, state, actions);
+        if state.devtools_open {
+            Self::build_devtools_hud(&ctx, state, actions);
+        }
 
-        // The CEF view occupies everything to the right of the rail. The
-        // central panel is transparent so it never paints over page content.
+        // The CEF view occupies everything right of the rail below the top HUD
+        // (and above the docked DevTools panel). The central panel stays
+        // transparent so it never paints over page content.
         egui::CentralPanel::no_frame()
             .frame(Frame::NONE.fill(Color32::TRANSPARENT))
             .show(ui, |_ui| {});
@@ -2819,418 +3102,379 @@ impl ChromeRenderer {
         state.show_toast(ToastKind::Success, "Copied", "Link copied to clipboard");
     }
 
-    /// Draw the workspace strip at the top of the rail. Workspaces switch the
-    /// visible tab set and accent colour; the plus button opens Settings where
-    /// a new workspace can be named and customised.
-    fn build_workspace_switcher(
-        ui: &mut Ui,
-        state: &mut ChromeState,
-        actions: &mut Vec<UiAction>,
-        tooltip_slot: &mut Option<RailTooltip>,
-        palette: &ChromePalette,
-        width: f32,
-        expanded: bool,
-    ) {
-        let workspaces = state.workspaces.clone();
-        if workspaces.is_empty() {
-            return;
-        }
+    /// Logical bounds of the native top HUD strip right of the rail.
+    pub fn top_hud_rect(screen: egui::Rect, rail_expanded: bool) -> egui::Rect {
+        let left = (screen.left() + rail_width(rail_expanded)).min(screen.right());
+        egui::Rect::from_min_max(
+            pos2(left, screen.top()),
+            pos2(screen.right(), screen.top() + TOP_HUD_HEIGHT),
+        )
+    }
 
-        if !expanded {
-            // The collapsed rail is the primary workspace switcher, so each
-            // space gets a large, high-contrast target with an explicit accent
-            // border and a name tooltip instead of a tiny colour dot.
-            ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                for (index, workspace) in workspaces.iter().enumerate() {
-                    if index > 0 {
-                        ui.add_space(6.0);
-                    }
-                    let active = workspace.id == state.active_workspace_id;
-                    let (rect, response) =
-                        ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::click());
-                    let (r, g, b) = workspace.color.rgb();
-                    let accent = Color32::from_rgb(r, g, b);
-                    let fill = if active {
-                        mix_color(palette.rail_surface, accent, 0.42)
-                    } else if response.hovered() {
-                        palette.rail_row_hover
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
-                    ui.painter().rect_stroke(
-                        rect.shrink(0.5),
-                        CornerRadius::same(9),
-                        Stroke::new(
-                            if active { 2.0_f32 } else { 1.0_f32 },
-                            if active {
-                                accent
-                            } else {
-                                palette.palette_border
-                            },
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                    let icon = if Workspace::is_private_id(workspace.id) {
-                        RailIcon::Private
-                    } else {
-                        workspace.icon.into()
-                    };
-                    paint_rail_icon(
-                        ui,
-                        rect.shrink(9.0),
-                        icon,
-                        if active {
-                            palette.text_strong
-                        } else {
-                            palette.text
-                        },
-                    );
-                    if active {
-                        ui.painter().circle_filled(
-                            pos2(rect.center().x, rect.max.y - 4.0),
-                            2.0,
-                            accent,
-                        );
-                    }
-                    let tooltip = if Workspace::is_private_id(workspace.id) {
-                        "Incognito — private space, never saved".to_string()
-                    } else if active {
-                        format!("{} — current space", workspace.name)
-                    } else if workspace.is_default {
-                        format!("Switch to {} (default)", workspace.name)
-                    } else {
-                        format!("Switch to {}", workspace.name)
-                    };
-                    Self::chrome_tooltip(tooltip_slot, ui, &response, tooltip, false);
-                    if response.clicked() {
-                        actions.push(UiAction::SwitchWorkspace {
-                            workspace_id: workspace.id,
-                        });
-                    }
-                }
-            });
-            return;
-        }
+    pub fn blocked_tooltip(blocked: u32) -> String {
+        format!("{blocked} ads blocked")
+    }
 
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("SPACES")
-                    .size(9.0)
-                    .color(palette.section_label),
-            );
-        });
-        ui.add_space(2.0);
-        for workspace in &workspaces {
-            let active = workspace.id == state.active_workspace_id;
-            let (rect, response) =
-                ui.allocate_exact_size(vec2(width - 12.0, 26.0), egui::Sense::click());
-            let (r, g, b) = workspace.color.rgb();
-            let color = Color32::from_rgb(r, g, b);
-            let fill = if active {
-                mix_color(palette.rail_surface, color, 0.34)
-            } else if response.hovered() {
-                palette.rail_row_hover
-            } else {
-                Color32::TRANSPARENT
-            };
-            ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
-            if active {
-                ui.painter().rect_stroke(
-                    rect.shrink(0.5),
-                    CornerRadius::same(7),
-                    Stroke::new(1.0_f32, color),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            let icon_rect = egui::Rect::from_center_size(
-                pos2(rect.min.x + 16.0, rect.center().y),
-                vec2(16.0, 16.0),
-            );
-            let icon = if Workspace::is_private_id(workspace.id) {
-                RailIcon::Private
-            } else {
-                workspace.icon.into()
-            };
-            paint_rail_icon(ui, icon_rect, icon, color);
-            ui.painter().text(
-                pos2(rect.min.x + 30.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                truncate_title(&workspace.name, 14),
-                FontId::new(11.0, FontFamily::Proportional),
-                if active {
-                    palette.text_strong
-                } else {
-                    palette.text
-                },
-            );
-            if response.clicked() {
-                actions.push(UiAction::SwitchWorkspace {
-                    workspace_id: workspace.id,
-                });
-            }
-            ui.add_space(3.0);
+    /// Map a top HUD navigation click to its tab action. Disabled controls
+    /// (no history or no active tab) emit nothing.
+    pub fn top_hud_nav_action(
+        nav: TopHudNav,
+        enabled: bool,
+        active_tab_id: Option<u64>,
+    ) -> Option<UiAction> {
+        if !enabled {
+            return None;
         }
+        let tab_id = active_tab_id?;
+        Some(match nav {
+            TopHudNav::Back => UiAction::GoBack { tab_id },
+            TopHudNav::Forward => UiAction::GoForward { tab_id },
+            TopHudNav::Reload => UiAction::Reload {
+                tab_id,
+                ignore_cache: false,
+            },
+        })
+    }
 
-        let add = Self::rail_action_button(
-            ui,
-            width - 12.0,
-            26.0,
-            RailIcon::Plus,
-            "New workspace",
-            palette,
-        );
-        if add.clicked() {
-            // Open the dedicated create form instead of mixing creation into
-            // the list of existing workspaces.
-            state.open_workspace_creator();
+    /// Map a DevTools bottom-HUD header click to its tab action.
+    pub fn devtools_hud_action(
+        action: DevToolsHudAction,
+        active_tab_id: Option<u64>,
+    ) -> Option<UiAction> {
+        let tab_id = active_tab_id?;
+        Some(match action {
+            DevToolsHudAction::Close => UiAction::CloseDevTools { tab_id },
+            DevToolsHudAction::Detach => UiAction::DetachDevTools { tab_id },
+        })
+    }
+
+    /// Normalized action emitted by the top HUD workspace dropdown.
+    pub fn workspace_switch_ui_action(workspace_id: u64) -> UiAction {
+        UiAction::SwitchWorkspace { workspace_id }
+    }
+
+    pub fn workspace_create_ui_action(
+        name: &str,
+        icon: WorkspaceIcon,
+        color: WorkspaceColor,
+    ) -> UiAction {
+        UiAction::CreateWorkspace {
+            name: Workspace::normalize_name(name),
+            icon,
+            color,
         }
     }
 
-    /// Draw the framed URL field in the expanded rail.
-    ///
-    /// `TextEdit` allocates hidden space for long single-line text, so it is
-    /// wrapped in a width-clamped scroll area. Explicit spacing and a zero text
-    /// margin keep the surrounding frame inside the rail with even side gaps.
-    fn build_rail_address_field(
+    fn top_hud_button(
         ui: &mut Ui,
-        ctx: &egui::Context,
-        state: &mut ChromeState,
-        actions: &mut Vec<UiAction>,
+        icon: RailIcon,
+        enabled: bool,
         palette: &ChromePalette,
     ) -> Response {
-        Frame::NONE
-            .fill(palette.rail_surface)
-            .stroke(Stroke::new(1.0_f32, palette.palette_border))
-            .corner_radius(CornerRadius::same(9))
-            .outer_margin(egui::Margin::symmetric(6, 0))
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Explicit spaces below define the gaps; egui's implicit
-                    // item spacing would otherwise add 8 px between each glyph.
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                    paint_rail_icon(ui, icon_rect, RailIcon::Globe, palette.rail_accent);
-                    ui.add_space(4.0);
-
-                    // Each 22 px action slot includes its 4 px trailing gap.
-                    // The scroll area keeps TextEdit's hidden-text allocation
-                    // from expanding the frame, even for very long URLs.
-                    let action_slot_width = 22.0;
-                    let input_width = (ui.available_width() - action_slot_width * 2.0).max(24.0);
-                    let url_input = egui::ScrollArea::horizontal()
-                        .id_salt("kasumi_rail_url_scroll")
-                        .max_width(input_width)
-                        .scroll_bar_visibility(
-                            egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                        )
-                        .show(ui, |ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut state.omnibox_text)
-                                    .id(egui::Id::new("kasumi_rail_url"))
-                                    .hint_text("Address or search")
-                                    .text_color(palette.text_strong)
-                                    .font(egui::TextStyle::Body)
-                                    .desired_width(input_width)
-                                    .clip_text(true)
-                                    .margin(egui::Margin::ZERO)
-                                    .frame(Frame::NONE),
-                            )
-                        })
-                        .inner;
-                    if url_input.has_focus() {
-                        state.omnibox_focused = true;
-                    } else if state.omnibox_focused && !state.command_palette_open {
-                        state.omnibox_focused = false;
-                    }
-                    if url_input.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        if let Some(tab_id) = state.active_tab_id {
-                            let url = resolve_omnibox_with_search(
-                                &state.omnibox_text,
-                                state.preferences.search_url_prefix(),
-                            );
-                            actions.push(UiAction::Navigate { tab_id, url });
-                        }
-                    }
-
-                    let (bookmark_rect, bookmark_response) =
-                        ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::click());
-                    let bookmark_key = active_bookmark_key(state);
-                    let is_bookmarked = bookmark_key.is_some();
-                    paint_bookmark_toggle(
-                        ui,
-                        egui::Rect::from_center_size(bookmark_rect.center(), vec2(12.0, 12.0)),
-                        is_bookmarked,
-                        if is_bookmarked {
-                            palette.rail_accent
-                        } else {
-                            palette.text
-                        },
-                    );
-                    let private_active = active_tab_is_private(state);
-                    if bookmark_response.clicked() {
-                        if private_active {
-                            state.show_toast(
-                                ToastKind::Error,
-                                "Incognito",
-                                "Bookmarks are unavailable in a private space",
-                            );
-                        } else if let Some((workspace_id, url)) = bookmark_key.clone() {
-                            actions.push(UiAction::DeleteBookmark { workspace_id, url });
-                            state.show_toast(
-                                ToastKind::Success,
-                                "Bookmark removed",
-                                "Removed from this workspace",
-                            );
-                        } else if let Some(tab_id) = state.active_tab_id {
-                            actions.push(UiAction::AddBookmark { tab_id });
-                            state.show_toast(
-                                ToastKind::Success,
-                                "Bookmark saved",
-                                "Added to this workspace",
-                            );
-                        }
-                    }
-                    bookmark_response.on_hover_text(if private_active {
-                        "Bookmarks are unavailable in Incognito"
-                    } else if is_bookmarked {
-                        "Remove bookmark"
-                    } else {
-                        "Bookmark this page"
-                    });
-
-                    let (copy_rect, copy_response) =
-                        ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::click());
-                    paint_rail_icon(
-                        ui,
-                        egui::Rect::from_center_size(copy_rect.center(), vec2(12.0, 12.0)),
-                        RailIcon::Copy,
-                        palette.text,
-                    );
-                    if copy_response.clicked() {
-                        ctx.copy_text(state.omnibox_text.clone());
-                        state.show_toast(ToastKind::Success, "Copied", "Link copied to clipboard");
-                    }
-                    copy_response.on_hover_text("Copy URL");
-                });
-            })
-            .response
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(TOP_HUD_BUTTON_SIZE, TOP_HUD_BUTTON_SIZE),
+            Sense::click(),
+        );
+        let hovered = enabled && response.hovered();
+        if hovered {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(8), palette.rail_surface);
+        }
+        let color = if !enabled {
+            palette.menu_disabled
+        } else if hovered {
+            palette.text_strong
+        } else {
+            palette.text
+        };
+        paint_rail_icon(ui, rect.shrink(TOP_HUD_ICON_INSET), icon, color);
+        response
     }
 
-    /// Draw the bottom page HUD inside the strip reserved below the CEF view.
-    /// Hover tooltips are handed to the native overlay window so the page can
-    /// never cover them.
-    pub fn build_page_hud(
+    fn set_hud_tooltip(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        state: &mut ChromeState,
+        response: &Response,
+        text: String,
+    ) {
+        if !response.hovered() {
+            return;
+        }
+        let (width, height) = tooltip_size_for_text(ctx, &text, state.rail_expanded);
+        state.tooltip = Some(RailTooltip {
+            text,
+            anchor: top_hud_tooltip_anchor(response.rect, screen, width, height),
+            width,
+            height,
+        });
+    }
+
+    /// Draw the top HUD right of the rail: workspace dropdown, navigation,
+    /// framed URL field with bookmark/copy, numeric ad-block badge, and RAM.
+    pub fn build_top_hud(
         ctx: &egui::Context,
         state: &mut ChromeState,
         actions: &mut Vec<UiAction>,
     ) {
-        let rail = rail_width(state.rail_expanded);
         let screen = ctx.viewport_rect();
-        let height = PAGE_HUD_HEIGHT;
-        let margin = PAGE_HUD_MARGIN;
-        let rect = egui::Rect::from_min_max(
-            pos2(rail + margin, screen.bottom() - height - margin),
-            pos2(screen.right() - margin, screen.bottom() - margin),
-        );
-        let active_tab_id = state.active_tab_id;
-        let blocked_requests = state
-            .tabs
-            .iter()
-            .find(|tab| Some(tab.id) == active_tab_id)
-            .map_or(0, |tab| tab.blocked_requests);
-        let ram_mb = state.ram_mb;
+        let rect = Self::top_hud_rect(screen, state.rail_expanded);
+        if rect.width() <= 1.0 {
+            return;
+        }
         let palette = state.palette();
-        let set_tooltip = |state: &mut ChromeState, response: &Response, text: String| {
-            if response.hovered() {
-                let (width, height) = tooltip_size_for_text(ctx, &text, false);
-                state.tooltip = Some(RailTooltip {
-                    text,
-                    anchor: bottom_hud_tooltip_anchor(response.rect, screen, width, height),
-                    width,
-                    height,
-                });
-            }
-        };
+        let palette = &palette;
+        let active_tab_id = state.active_tab_id;
+        let active_tab = active_tab_id.and_then(|id| state.tabs.iter().find(|tab| tab.id == id));
+        let can_go_back = active_tab.is_some_and(|tab| tab.can_go_back);
+        let can_go_forward = active_tab.is_some_and(|tab| tab.can_go_forward);
+        let has_active = active_tab.is_some();
+        let blocked = active_tab.map_or(0, |tab| tab.blocked_requests);
+        let ram_mb = state.ram_mb;
+        let download_badge = download_rail_badge(&state.downloads);
+        let workspace = state.active_workspace().cloned();
+        let workspace_name = workspace
+            .as_ref()
+            .map(|workspace| truncate_title(&workspace.name, 16))
+            .unwrap_or_else(|| "Workspace".to_string());
+        let workspace_icon = workspace
+            .as_ref()
+            .map(|workspace| {
+                if Workspace::is_private_id(workspace.id) {
+                    RailIcon::Private
+                } else {
+                    workspace.icon.into()
+                }
+            })
+            .unwrap_or(RailIcon::WorkspaceWork);
+        let workspace_accent = workspace
+            .as_ref()
+            .map(|workspace| {
+                let (r, g, b) = workspace.color.rgb();
+                Color32::from_rgb(r, g, b)
+            })
+            .unwrap_or(palette.rail_accent);
 
-        egui::Area::new(egui::Id::new("kasumi_page_hud"))
-            .order(egui::Order::Middle)
+        egui::Area::new(egui::Id::new("kasumi_top_hud"))
+            .order(Order::Middle)
             .fixed_pos(rect.min)
-            // Seed the sizing pass with the real strip height. Without this,
-            // egui constrains the first frame using its 600x400 default area
-            // size and briefly clamps the HUD toward the middle of the window.
-            .default_size(vec2(rect.width(), height))
+            .default_size(rect.size())
+            .movable(false)
             .show(ctx, |ui| {
                 ui.set_width(rect.width());
+                ui.set_height(TOP_HUD_HEIGHT);
                 Frame::NONE
                     .fill(palette.menu_bg)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(8, PAGE_HUD_VERTICAL_MARGIN))
+                    .inner_margin(egui::Margin::symmetric(8, 0))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let command = Self::rail_icon_button_with_inset(
-                                ui,
-                                vec2(PAGE_HUD_BUTTON_SIZE, PAGE_HUD_BUTTON_SIZE),
-                                RailIcon::Search,
-                                &palette,
-                                PAGE_HUD_ICON_INSET,
-                            );
-                            if command.clicked() {
-                                state.open_command_palette();
-                            }
-                            set_tooltip(
-                                state,
-                                &command,
-                                "Command palette (Cmd/Ctrl+K)".to_string(),
-                            );
+                        ui.set_height(TOP_HUD_HEIGHT);
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
 
-                            let devtools = Self::rail_icon_button_with_inset(
-                                ui,
-                                vec2(PAGE_HUD_BUTTON_SIZE, PAGE_HUD_BUTTON_SIZE),
-                                RailIcon::Code,
-                                &palette,
-                                PAGE_HUD_ICON_INSET,
+                            let workspace_width = if rect.width() >= 620.0 { 148.0 } else { 108.0 };
+                            let (ws_rect, ws_response) = ui.allocate_exact_size(
+                                vec2(workspace_width, TOP_HUD_BUTTON_SIZE),
+                                Sense::click(),
                             );
-                            if devtools.clicked() {
-                                if let Some(tab_id) = active_tab_id {
-                                    actions.push(UiAction::OpenDevTools { tab_id });
+                            let ws_fill = if ws_response.hovered() {
+                                palette.rail_surface
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter()
+                                .rect_filled(ws_rect, CornerRadius::same(8), ws_fill);
+                            let icon_rect = egui::Rect::from_center_size(
+                                pos2(ws_rect.min.x + 15.0, ws_rect.center().y),
+                                vec2(16.0, 16.0),
+                            );
+                            paint_rail_icon(ui, icon_rect, workspace_icon, workspace_accent);
+                            ui.painter().text(
+                                pos2(ws_rect.min.x + 28.0, ws_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &workspace_name,
+                                FontId::new(12.0, FontFamily::Proportional),
+                                if ws_response.hovered() {
+                                    palette.text_strong
+                                } else {
+                                    palette.text
+                                },
+                            );
+                            let chevron_rect = egui::Rect::from_center_size(
+                                pos2(ws_rect.max.x - 12.0, ws_rect.center().y),
+                                vec2(12.0, 12.0),
+                            );
+                            paint_rail_icon(
+                                ui,
+                                chevron_rect,
+                                RailIcon::ChevronDown,
+                                palette.text_dim,
+                            );
+                            if ws_response.clicked() {
+                                state.toggle_workspace_menu();
+                            }
+                            let ws_tooltip = workspace
+                                .as_ref()
+                                .map(|workspace| {
+                                    format!("Workspace: {} (click to switch)", workspace.name)
+                                })
+                                .unwrap_or_else(|| "Switch workspace".to_string());
+                            Self::set_hud_tooltip(ctx, screen, state, &ws_response, ws_tooltip);
+
+                            let back =
+                                Self::top_hud_button(ui, RailIcon::ArrowBack, can_go_back, palette);
+                            if back.clicked() {
+                                if let Some(action) = Self::top_hud_nav_action(
+                                    TopHudNav::Back,
+                                    can_go_back,
+                                    active_tab_id,
+                                ) {
+                                    actions.push(action);
                                 }
                             }
-                            set_tooltip(state, &devtools, "DevTools (F12)".to_string());
+                            Self::set_hud_tooltip(ctx, screen, state, &back, "Back".to_string());
+
+                            let forward = Self::top_hud_button(
+                                ui,
+                                RailIcon::ArrowForward,
+                                can_go_forward,
+                                palette,
+                            );
+                            if forward.clicked() {
+                                if let Some(action) = Self::top_hud_nav_action(
+                                    TopHudNav::Forward,
+                                    can_go_forward,
+                                    active_tab_id,
+                                ) {
+                                    actions.push(action);
+                                }
+                            }
+                            Self::set_hud_tooltip(
+                                ctx,
+                                screen,
+                                state,
+                                &forward,
+                                "Forward".to_string(),
+                            );
+
+                            let refresh =
+                                Self::top_hud_button(ui, RailIcon::Retry, has_active, palette);
+                            if refresh.clicked() {
+                                if let Some(action) = Self::top_hud_nav_action(
+                                    TopHudNav::Reload,
+                                    has_active,
+                                    active_tab_id,
+                                ) {
+                                    actions.push(action);
+                                }
+                            }
+                            Self::set_hud_tooltip(
+                                ctx,
+                                screen,
+                                state,
+                                &refresh,
+                                "Reload".to_string(),
+                            );
+
+                            let right_reserve = 208.0;
+                            let url_width = (ui.available_width() - right_reserve).max(72.0);
+                            Self::build_top_url_field(ui, ctx, state, actions, palette, url_width);
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let ram = Self::rail_icon_button_with_inset(
-                                    ui,
-                                    vec2(PAGE_HUD_BUTTON_SIZE, PAGE_HUD_BUTTON_SIZE),
-                                    RailIcon::Chip,
-                                    &palette,
-                                    PAGE_HUD_ICON_INSET,
-                                );
-                                set_tooltip(state, &ram, format!("RAM {ram_mb} MB"));
-                                ui.label(
-                                    RichText::new(format!("{ram_mb}"))
-                                        .size(9.0)
-                                        .color(palette.text_dim),
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                // Settings is allocated first in this right-to-left
+                                // layout so it stays the rightmost top HUD button.
+                                let settings =
+                                    Self::top_hud_button(ui, RailIcon::Settings, true, palette);
+                                if settings.clicked() {
+                                    state.open_settings();
+                                }
+                                Self::set_hud_tooltip(
+                                    ctx,
+                                    screen,
+                                    state,
+                                    &settings,
+                                    "Settings (Cmd/Ctrl+,)".to_string(),
                                 );
 
-                                let shield = Self::rail_icon_button_with_inset(
+                                let (ram_rect, ram_response) = ui.allocate_exact_size(
+                                    vec2(TOP_HUD_BUTTON_SIZE, TOP_HUD_BUTTON_SIZE),
+                                    Sense::hover(),
+                                );
+                                paint_rail_icon(
                                     ui,
-                                    vec2(PAGE_HUD_BUTTON_SIZE, PAGE_HUD_BUTTON_SIZE),
-                                    RailIcon::Shield,
-                                    &palette,
-                                    PAGE_HUD_ICON_INSET,
+                                    egui::Rect::from_center_size(
+                                        ram_rect.center(),
+                                        vec2(16.0, 16.0),
+                                    ),
+                                    RailIcon::Chip,
+                                    palette.text_dim,
                                 );
-                                set_tooltip(
+                                Self::set_hud_tooltip(
+                                    ctx,
+                                    screen,
                                     state,
-                                    &shield,
-                                    format!("{blocked_requests} ads blocked"),
+                                    &ram_response,
+                                    format!("RAM {ram_mb} MB"),
                                 );
-                                ui.label(
-                                    RichText::new(blocked_requests.to_string())
-                                        .size(9.0)
-                                        .color(palette.shield_ok),
+
+                                let (shield_rect, shield_response) = ui.allocate_exact_size(
+                                    vec2(TOP_HUD_BUTTON_SIZE, TOP_HUD_BUTTON_SIZE),
+                                    Sense::hover(),
+                                );
+                                let shield_color = if blocked > 0 {
+                                    palette.shield_ok
+                                } else {
+                                    palette.text_dim
+                                };
+                                paint_rail_icon(
+                                    ui,
+                                    egui::Rect::from_center_size(
+                                        shield_rect.center(),
+                                        vec2(16.0, 16.0),
+                                    ),
+                                    RailIcon::Shield,
+                                    shield_color,
+                                );
+                                Self::set_hud_tooltip(
+                                    ctx,
+                                    screen,
+                                    state,
+                                    &shield_response,
+                                    Self::blocked_tooltip(blocked),
+                                );
+
+                                let hibernate =
+                                    Self::top_hud_button(ui, RailIcon::Moon, true, palette);
+                                if hibernate.clicked() {
+                                    actions.push(UiAction::HibernateAllBackground);
+                                }
+                                Self::set_hud_tooltip(
+                                    ctx,
+                                    screen,
+                                    state,
+                                    &hibernate,
+                                    "Hibernate tabs (Alt+H)".to_string(),
+                                );
+
+                                let downloads =
+                                    Self::top_hud_button(ui, RailIcon::Download, true, palette);
+                                state.downloads_button_rect = Some(downloads.rect);
+                                paint_download_badge(
+                                    ui,
+                                    downloads.rect,
+                                    download_badge,
+                                    palette,
+                                    true,
+                                );
+                                if downloads.clicked() {
+                                    actions.push(UiAction::OpenDownloads);
+                                }
+                                Self::set_hud_tooltip(
+                                    ctx,
+                                    screen,
+                                    state,
+                                    &downloads,
+                                    "Downloads (Cmd/Ctrl+J)".to_string(),
                                 );
                             });
                         });
@@ -3238,7 +3482,304 @@ impl ChromeRenderer {
             });
     }
 
-    /// Draw the collapsible left workspace rail.
+    /// Draw the framed URL field in the top HUD with bookmark and copy
+    /// controls. A fixed-height centered row keeps the globe, URL text, and
+    /// action icons vertically aligned on every font scale.
+    fn build_top_url_field(
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        state: &mut ChromeState,
+        actions: &mut Vec<UiAction>,
+        palette: &ChromePalette,
+        width: f32,
+    ) {
+        let width = width.max(72.0);
+        let screen = ctx.viewport_rect();
+        let field_height = 32.0;
+        let content_height = 20.0;
+        let inner_width = (width - 16.0).max(24.0);
+        ui.allocate_ui_with_layout(
+            vec2(width, field_height),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_width(width);
+                Frame::NONE
+                    .fill(palette.rail_surface)
+                    .stroke(Stroke::new(1.0_f32, palette.palette_border))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(egui::Margin::symmetric(8, 0))
+                    .show(ui, |ui| {
+                        ui.set_width(inner_width);
+                        ui.set_min_height(field_height);
+                        ui.set_max_height(field_height);
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            paint_rail_icon(ui, icon_rect, RailIcon::Globe, palette.rail_accent);
+                            ui.add_space(5.0);
+
+                            // Two 20px action slots fill the remaining width so
+                            // bookmark/copy icons are centered in their hit areas
+                            // and the copy button sits flush against the right pad.
+                            let action_slot_width = 20.0;
+                            let input_width =
+                                (ui.available_width() - action_slot_width * 2.0).max(24.0);
+                            let url_input = ui.add(
+                                TextEdit::singleline(&mut state.omnibox_text)
+                                    .id(egui::Id::new("kasumi_top_url"))
+                                    .hint_text("Search or enter address")
+                                    .text_color(palette.text_strong)
+                                    .font(egui::TextStyle::Body)
+                                    .desired_width(input_width)
+                                    .min_size(vec2(input_width, content_height))
+                                    .align(Align2::LEFT_CENTER)
+                                    .clip_text(true)
+                                    .margin(egui::Margin::ZERO)
+                                    .frame(Frame::NONE),
+                            );
+                            if url_input.has_focus() {
+                                state.omnibox_focused = true;
+                            } else if state.omnibox_focused && !state.command_palette_open {
+                                state.omnibox_focused = false;
+                            }
+                            if url_input.lost_focus()
+                                && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                if let Some(tab_id) = state.active_tab_id {
+                                    let url = resolve_omnibox_with_search(
+                                        &state.omnibox_text,
+                                        state.preferences.search_url_prefix(),
+                                    );
+                                    actions.push(UiAction::Navigate { tab_id, url });
+                                }
+                            }
+
+                            let (bookmark_rect, bookmark_response) = ui.allocate_exact_size(
+                                vec2(action_slot_width, content_height),
+                                Sense::click(),
+                            );
+                            let bookmark_key = active_bookmark_key(state);
+                            let is_bookmarked = bookmark_key.is_some();
+                            paint_bookmark_toggle(
+                                ui,
+                                egui::Rect::from_center_size(
+                                    bookmark_rect.center(),
+                                    vec2(12.0, 12.0),
+                                ),
+                                is_bookmarked,
+                                if is_bookmarked {
+                                    palette.rail_accent
+                                } else {
+                                    palette.text
+                                },
+                            );
+                            let private_active = active_tab_is_private(state);
+                            if bookmark_response.clicked() {
+                                if private_active {
+                                    state.show_toast(
+                                        ToastKind::Error,
+                                        "Incognito",
+                                        "Bookmarks are unavailable in a private space",
+                                    );
+                                } else if let Some((workspace_id, url)) = bookmark_key.clone() {
+                                    actions.push(UiAction::DeleteBookmark { workspace_id, url });
+                                    state.show_toast(
+                                        ToastKind::Success,
+                                        "Bookmark removed",
+                                        "Removed from this workspace",
+                                    );
+                                } else if let Some(tab_id) = state.active_tab_id {
+                                    actions.push(UiAction::AddBookmark { tab_id });
+                                    state.show_toast(
+                                        ToastKind::Success,
+                                        "Bookmark saved",
+                                        "Added to this workspace",
+                                    );
+                                }
+                            }
+                            let bookmark_tooltip = if private_active {
+                                "Bookmarks are unavailable in Incognito".to_string()
+                            } else if is_bookmarked {
+                                "Remove bookmark".to_string()
+                            } else {
+                                "Bookmark this page".to_string()
+                            };
+                            Self::set_hud_tooltip(
+                                ctx,
+                                screen,
+                                state,
+                                &bookmark_response,
+                                bookmark_tooltip,
+                            );
+
+                            let (copy_rect, copy_response) = ui.allocate_exact_size(
+                                vec2(action_slot_width, content_height),
+                                Sense::click(),
+                            );
+                            paint_rail_icon(
+                                ui,
+                                egui::Rect::from_center_size(copy_rect.center(), vec2(12.0, 12.0)),
+                                RailIcon::Copy,
+                                palette.text,
+                            );
+                            if copy_response.clicked() {
+                                ctx.copy_text(state.omnibox_text.clone());
+                                state.show_toast(
+                                    ToastKind::Success,
+                                    "Copied",
+                                    "Link copied to clipboard",
+                                );
+                            }
+                            Self::set_hud_tooltip(
+                                ctx,
+                                screen,
+                                state,
+                                &copy_response,
+                                "Copy URL".to_string(),
+                            );
+                        });
+                    });
+            },
+        );
+    }
+
+    /// Logical header strip of the docked DevTools panel.
+    pub fn devtools_header_rect(
+        screen: egui::Rect,
+        rail_expanded: bool,
+        devtools_height: f32,
+    ) -> egui::Rect {
+        let height = clamp_devtools_height(devtools_height, screen.height());
+        let left = (screen.left() + rail_width(rail_expanded)).min(screen.right());
+        let top = (screen.bottom() - height).max(screen.top());
+        let header_height = DEVTOOLS_HEADER_HEIGHT.min(screen.bottom() - top);
+        egui::Rect::from_min_size(pos2(left, top), vec2(screen.right() - left, header_height))
+    }
+
+    /// Draw the docked DevTools bottom HUD header (resize handle, title, close,
+    /// and pop-out). The embedded DevTools child view sits below this strip.
+    pub fn build_devtools_hud(
+        ctx: &egui::Context,
+        state: &mut ChromeState,
+        actions: &mut Vec<UiAction>,
+    ) {
+        if !state.devtools_open || state.settings_open {
+            return;
+        }
+        let screen = ctx.viewport_rect();
+        let header_rect =
+            Self::devtools_header_rect(screen, state.rail_expanded, state.devtools_height);
+        if header_rect.width() <= 1.0 || header_rect.height() <= 0.0 {
+            return;
+        }
+        let palette = state.palette();
+        let palette = &palette;
+        let active_tab_id = state.active_tab_id;
+        egui::Area::new(egui::Id::new("kasumi_devtools_hud"))
+            .order(Order::Middle)
+            .fixed_pos(header_rect.min)
+            .default_size(header_rect.size())
+            .movable(false)
+            .show(ctx, |ui| {
+                ui.set_width(header_rect.width());
+                ui.set_height(header_rect.height());
+                Frame::NONE
+                    .fill(palette.menu_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.palette_border))
+                    .inner_margin(egui::Margin::symmetric(8, 0))
+                    .show(ui, |ui| {
+                        ui.set_height(header_rect.height());
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (handle_rect, handle_response) = ui.allocate_exact_size(
+                                vec2(22.0, header_rect.height().max(16.0)),
+                                Sense::drag(),
+                            );
+                            handle_response
+                                .clone()
+                                .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                            paint_rail_icon(
+                                ui,
+                                egui::Rect::from_center_size(
+                                    handle_rect.center(),
+                                    vec2(16.0, 16.0),
+                                ),
+                                RailIcon::DragHandle,
+                                palette.text_dim,
+                            );
+                            if handle_response.dragged() {
+                                let delta = ctx.input(|i| i.pointer.delta().y);
+                                if delta != 0.0 {
+                                    state.devtools_height = clamp_devtools_height(
+                                        state.devtools_height - delta,
+                                        screen.height(),
+                                    );
+                                }
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  DevTools",
+                                    rail_icon_glyph(RailIcon::Code)
+                                ))
+                                .size(11.5)
+                                .color(palette.text),
+                            );
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let close = Self::top_hud_button(
+                                    ui,
+                                    RailIcon::Close,
+                                    active_tab_id.is_some(),
+                                    palette,
+                                );
+                                if close.clicked() {
+                                    if let Some(action) = Self::devtools_hud_action(
+                                        DevToolsHudAction::Close,
+                                        active_tab_id,
+                                    ) {
+                                        actions.push(action);
+                                    }
+                                }
+                                Self::set_hud_tooltip(
+                                    ctx,
+                                    screen,
+                                    state,
+                                    &close,
+                                    "Close DevTools".to_string(),
+                                );
+
+                                let popout = Self::top_hud_button(
+                                    ui,
+                                    RailIcon::OpenInNew,
+                                    active_tab_id.is_some(),
+                                    palette,
+                                );
+                                if popout.clicked() {
+                                    if let Some(action) = Self::devtools_hud_action(
+                                        DevToolsHudAction::Detach,
+                                        active_tab_id,
+                                    ) {
+                                        actions.push(action);
+                                    }
+                                }
+                                Self::set_hud_tooltip(
+                                    ctx,
+                                    screen,
+                                    state,
+                                    &popout,
+                                    "Move DevTools to a window".to_string(),
+                                );
+                            });
+                        });
+                    });
+            });
+    }
+
+    /// Draw the collapsible left workspace rail with the sidebar toggle in its
+    /// top header and New tab after the last tab row in both rail modes.
     fn build_rail(&self, root_ui: &mut Ui, state: &mut ChromeState, actions: &mut Vec<UiAction>) {
         // Tooltips are rendered in a transparent overlay above the page, so
         // collect the hovered row for this frame instead of painting in-rail.
@@ -3247,127 +3788,47 @@ impl ChromeRenderer {
         // Pass a borrow into the panel closure so the collected tooltip can be
         // read again after the closure finishes.
         let tooltip_slot = &mut rail_tooltip;
-        let ctx = root_ui.ctx().clone();
         let width = rail_width(state.rail_expanded);
         let palette = state.palette();
         let palette = &palette;
-        // Computed once so both rail modes show the same active-download state.
-        let download_badge = download_rail_badge(&state.downloads);
-        let rail = egui::Panel::left("workspace_rail")
-            .exact_size(width)
-            .resizable(false)
-            .frame(Frame::NONE.fill(palette.rail_bg))
-            .show(root_ui, |ui| {
-                if !state.rail_expanded {
-                    // Favicon-only mode: show pinned tabs, then a new-tab
-                    // button, then the remaining tabs. Command and DevTools
-                    // live in the page's bottom-left HUD.
-                    ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                        let rail_rect = ui.clip_rect();
-                        ui.add_space(5.0);
-
-                        Self::build_workspace_switcher(
-                            ui,
-                            state,
-                            actions,
-                            tooltip_slot,
-                            &palette,
-                            width,
-                            false,
-                        );
-                        ui.add_space(4.0);
-
-                        ui.add_space(3.0);
-                        ui.separator();
-                        ui.add_space(5.0);
-
-                        let tab_area_height =
-                            (ui.available_height() - RAIL_STATUS_HEIGHT - 6.0).max(44.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("favicon_rail_tabs")
-                            .max_height(tab_area_height)
-                            .show(ui, |ui| {
-                                for tab in state.tabs.iter().filter(|tab| {
-                                    tab.workspace_id == state.active_workspace_id && tab.is_pinned
-                                }) {
-                                    self.rail_tab_row(
-                                        ui,
-                                        tab,
-                                        state,
-                                        actions,
-                                        tooltip_slot,
-                                        &mut menu_request,
-                                        rail_rect,
-                                        palette,
-                                        width,
-                                        false,
-                                    );
-                                }
-                                if state.tabs.iter().any(|tab| {
-                                    tab.workspace_id == state.active_workspace_id && tab.is_pinned
-                                }) {
-                                    ui.add_space(2.0);
-                                    ui.separator();
-                                    ui.add_space(2.0);
-                                }
-                                let new_tab = Self::rail_icon_button(
+        let rail =
+            egui::Panel::left("workspace_rail")
+                .exact_size(width)
+                .resizable(false)
+                .frame(Frame::NONE.fill(palette.rail_bg))
+                .show(root_ui, |ui| {
+                    // Rail header aligned to the top HUD height. The sidebar
+                    // toggle always lives here, in both expanded and collapsed
+                    // modes.
+                    ui.allocate_ui_with_layout(
+                        vec2(width, TOP_HUD_HEIGHT),
+                        if state.rail_expanded {
+                            Layout::left_to_right(Align::Center)
+                        } else {
+                            Layout::top_down(Align::Center)
+                        },
+                        |ui| {
+                            if state.rail_expanded {
+                                ui.add_space(6.0);
+                                let collapse = Self::rail_action_button(
                                     ui,
-                                    vec2(34.0, 30.0),
-                                    RailIcon::Plus,
+                                    width - 12.0,
+                                    30.0,
+                                    RailIcon::Sidebar,
+                                    "Collapse rail",
                                     palette,
                                 );
-                                if new_tab.clicked() {
-                                    actions.push(UiAction::NewTab { url: None });
+                                if collapse.clicked() {
+                                    state.toggle_rail(actions);
                                 }
                                 Self::chrome_tooltip(
                                     tooltip_slot,
                                     ui,
-                                    &new_tab,
-                                    "New tab (Cmd/Ctrl+T)",
+                                    &collapse,
+                                    "Collapse workspace rail",
                                     state.rail_expanded,
                                 );
-                                let incognito = Self::rail_icon_button(
-                                    ui,
-                                    vec2(34.0, 30.0),
-                                    RailIcon::Private,
-                                    palette,
-                                );
-                                if incognito.clicked() {
-                                    actions.push(UiAction::NewPrivateWindow);
-                                }
-                                Self::chrome_tooltip(
-                                    tooltip_slot,
-                                    ui,
-                                    &incognito,
-                                    "New Incognito Window (Cmd/Ctrl+Shift+N)",
-                                    state.rail_expanded,
-                                );
-                                for tab in state.tabs.iter().filter(|tab| {
-                                    tab.workspace_id == state.active_workspace_id && !tab.is_pinned
-                                }) {
-                                    self.rail_tab_row(
-                                        ui,
-                                        tab,
-                                        state,
-                                        actions,
-                                        tooltip_slot,
-                                        &mut menu_request,
-                                        rail_rect,
-                                        palette,
-                                        width,
-                                        false,
-                                    );
-                                }
-                            });
-
-                        // The collapsed rail keeps the same bottom action
-                        // block as the expanded rail, using icon-only buttons.
-                        let status_rect = egui::Rect::from_min_max(
-                            pos2(0.0, ui.clip_rect().bottom() - RAIL_STATUS_HEIGHT),
-                            pos2(width, ui.clip_rect().bottom()),
-                        );
-                        ui.scope_builder(UiBuilder::new().max_rect(status_rect), |ui| {
-                            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                            } else {
                                 ui.add_space(5.0);
                                 let expand = Self::rail_icon_button(
                                     ui,
@@ -3385,285 +3846,156 @@ impl ChromeRenderer {
                                     "Expand workspace rail",
                                     state.rail_expanded,
                                 );
-
-                                ui.add_space(4.0);
-                                let hibernate = Self::rail_icon_button(
-                                    ui,
-                                    vec2(34.0, 30.0),
-                                    RailIcon::Moon,
-                                    palette,
-                                );
-                                if hibernate.clicked() {
-                                    actions.push(UiAction::HibernateAllBackground);
-                                }
-                                Self::chrome_tooltip(
-                                    tooltip_slot,
-                                    ui,
-                                    &hibernate,
-                                    "Hibernate tabs (Alt+H)",
-                                    state.rail_expanded,
-                                );
-
-                                ui.add_space(4.0);
-                                let settings = Self::rail_icon_button(
-                                    ui,
-                                    vec2(34.0, 30.0),
-                                    RailIcon::Settings,
-                                    palette,
-                                );
-                                if settings.clicked() {
-                                    state.open_settings();
-                                }
-                                Self::chrome_tooltip(
-                                    tooltip_slot,
-                                    ui,
-                                    &settings,
-                                    "Settings (Cmd/Ctrl+,)",
-                                    state.rail_expanded,
-                                );
-
-                                ui.add_space(4.0);
-                                let downloads = Self::rail_icon_button(
-                                    ui,
-                                    vec2(34.0, 30.0),
-                                    RailIcon::Download,
-                                    palette,
-                                );
-                                if downloads.clicked() {
-                                    actions.push(UiAction::OpenDownloads);
-                                }
-                                paint_download_badge(
-                                    ui,
-                                    downloads.rect,
-                                    download_badge,
-                                    palette,
-                                    true,
-                                );
-                                Self::chrome_tooltip(
-                                    tooltip_slot,
-                                    ui,
-                                    &downloads,
-                                    "Downloads (Cmd/Ctrl+J)",
-                                    state.rail_expanded,
-                                );
-                            });
-                        });
-                    });
-                    return;
-                }
-
-                ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                    let rail_rect = ui.clip_rect();
-                    ui.add_space(7.0);
-
-                    // Framed omnibox: the helper reserves the fixed glyph slots
-                    // and uses a zero-margin TextEdit so the frame stays inside
-                    // the rail with even side margins.
-                    Self::build_rail_address_field(ui, &ctx, state, actions, &palette);
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    ui.add_space(4.0);
-                    Self::build_workspace_switcher(
-                        ui,
-                        state,
-                        actions,
-                        tooltip_slot,
-                        &palette,
-                        width,
-                        true,
+                            }
+                        },
                     );
-                    ui.add_space(6.0);
+                    ui.separator();
 
-                    if state
-                        .tabs
-                        .iter()
-                        .any(|tab| tab.workspace_id == state.active_workspace_id && tab.is_pinned)
-                    {
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("PINNED")
-                                    .size(9.0)
-                                    .color(palette.section_label),
-                            );
+                    if !state.rail_expanded {
+                        // Favicon-only mode: tabs in order, then New tab and
+                        // Incognito after the last tab row.
+                        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                            let rail_rect = ui.clip_rect();
+                            ui.add_space(5.0);
+
+                            let tab_area_height = (ui.available_height() - 6.0).max(44.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("favicon_rail_tabs")
+                                .max_height(tab_area_height)
+                                .show(ui, |ui| {
+                                    let divider_space = if state.rail_expanded { 3.0 } else { 2.0 };
+                                    for entry in workspace_rail_entries(state) {
+                                        match entry {
+                                            RailEntry::Tab(id) => {
+                                                if let Some(tab) =
+                                                    state.tabs.iter().find(|tab| tab.id == id)
+                                                {
+                                                    self.rail_tab_row(
+                                                        ui,
+                                                        tab,
+                                                        state,
+                                                        actions,
+                                                        tooltip_slot,
+                                                        &mut menu_request,
+                                                        rail_rect,
+                                                        palette,
+                                                        width,
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                            RailEntry::PinnedDivider => {
+                                                ui.add_space(divider_space);
+                                                ui.separator();
+                                                ui.add_space(divider_space);
+                                            }
+                                            RailEntry::NewTab => {
+                                                if state.tabs.iter().any(|tab| {
+                                                    tab.workspace_id == state.active_workspace_id
+                                                }) {
+                                                    ui.add_space(2.0);
+                                                }
+                                                let new_tab = Self::rail_icon_button(
+                                                    ui,
+                                                    vec2(34.0, 30.0),
+                                                    RailIcon::Plus,
+                                                    palette,
+                                                );
+                                                if new_tab.clicked() {
+                                                    actions.push(UiAction::NewTab { url: None });
+                                                }
+                                                Self::chrome_tooltip(
+                                                    tooltip_slot,
+                                                    ui,
+                                                    &new_tab,
+                                                    "New tab (Cmd/Ctrl+T)",
+                                                    state.rail_expanded,
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
                         });
-                        ui.add_space(1.0);
+                        return;
                     }
 
-                    egui::ScrollArea::vertical()
-                        .id_salt("rail_tabs")
-                        .show(ui, |ui| {
-                            for tab in state.tabs.iter().filter(|tab| {
-                                tab.workspace_id == state.active_workspace_id && tab.is_pinned
-                            }) {
-                                self.rail_tab_row(
-                                    ui,
-                                    tab,
-                                    state,
-                                    actions,
-                                    tooltip_slot,
-                                    &mut menu_request,
-                                    rail_rect,
-                                    palette,
-                                    width,
-                                    true,
+                    ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                        let rail_rect = ui.clip_rect();
+                        ui.add_space(4.0);
+
+                        if state.tabs.iter().any(|tab| {
+                            tab.workspace_id == state.active_workspace_id && tab.is_pinned
+                        }) {
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("PINNED")
+                                        .size(9.0)
+                                        .color(palette.section_label),
                                 );
-                            }
-                            if state.tabs.iter().any(|tab| {
-                                tab.workspace_id == state.active_workspace_id && tab.is_pinned
-                            }) {
-                                ui.add_space(3.0);
-                                ui.separator();
-                                ui.add_space(3.0);
-                            }
-                            let new_tab = Self::rail_action_button(
-                                ui,
-                                width - 12.0,
-                                30.0,
-                                RailIcon::Plus,
-                                "New tab",
-                                palette,
-                            );
-                            if new_tab.clicked() {
-                                actions.push(UiAction::NewTab { url: None });
-                            }
-                            Self::chrome_tooltip(
-                                tooltip_slot,
-                                ui,
-                                &new_tab,
-                                "New tab (Cmd/Ctrl+T)",
-                                state.rail_expanded,
-                            );
-                            let incognito = Self::rail_action_button(
-                                ui,
-                                width - 12.0,
-                                30.0,
-                                RailIcon::Private,
-                                "Incognito",
-                                palette,
-                            );
-                            if incognito.clicked() {
-                                actions.push(UiAction::NewPrivateWindow);
-                            }
-                            Self::chrome_tooltip(
-                                tooltip_slot,
-                                ui,
-                                &incognito,
-                                "New Incognito Window (Cmd/Ctrl+Shift+N)",
-                                state.rail_expanded,
-                            );
-                            for tab in state.tabs.iter().filter(|tab| {
-                                tab.workspace_id == state.active_workspace_id && !tab.is_pinned
-                            }) {
-                                self.rail_tab_row(
-                                    ui,
-                                    tab,
-                                    state,
-                                    actions,
-                                    tooltip_slot,
-                                    &mut menu_request,
-                                    rail_rect,
-                                    palette,
-                                    width,
-                                    true,
-                                );
-                            }
-                        });
-                });
-
-                // Status block stays at the bottom of the rail.
-                let status_rect = egui::Rect::from_min_max(
-                    pos2(0.0, ui.clip_rect().bottom() - RAIL_STATUS_HEIGHT),
-                    pos2(width, ui.clip_rect().bottom()),
-                );
-                ui.scope_builder(UiBuilder::new().max_rect(status_rect), |ui| {
-                    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                        ui.add_space(6.0);
-                        let collapse = Self::rail_action_button(
-                            ui,
-                            width - 12.0,
-                            30.0,
-                            RailIcon::Sidebar,
-                            "Collapse rail",
-                            palette,
-                        );
-                        if collapse.clicked() {
-                            state.toggle_rail(actions);
+                            });
+                            ui.add_space(1.0);
                         }
-                        Self::chrome_tooltip(
-                            tooltip_slot,
-                            ui,
-                            &collapse,
-                            "Collapse workspace rail",
-                            state.rail_expanded,
-                        );
 
-                        ui.add_space(4.0);
-                        let hibernate = Self::rail_action_button(
-                            ui,
-                            width - 12.0,
-                            30.0,
-                            RailIcon::Moon,
-                            "Hibernate",
-                            palette,
-                        );
-                        if hibernate.clicked() {
-                            actions.push(UiAction::HibernateAllBackground);
-                        }
-                        Self::chrome_tooltip(
-                            tooltip_slot,
-                            ui,
-                            &hibernate,
-                            "Hibernate tabs (Alt+H)",
-                            state.rail_expanded,
-                        );
-
-                        ui.add_space(4.0);
-                        let settings = Self::rail_action_button(
-                            ui,
-                            width - 12.0,
-                            30.0,
-                            RailIcon::Settings,
-                            "Settings",
-                            palette,
-                        );
-                        if settings.clicked() {
-                            state.open_settings();
-                        }
-                        Self::chrome_tooltip(
-                            tooltip_slot,
-                            ui,
-                            &settings,
-                            "Settings (Cmd/Ctrl+,)",
-                            state.rail_expanded,
-                        );
-
-                        ui.add_space(4.0);
-                        let downloads = Self::rail_action_button(
-                            ui,
-                            width - 12.0,
-                            30.0,
-                            RailIcon::Download,
-                            "Downloads",
-                            palette,
-                        );
-                        if downloads.clicked() {
-                            actions.push(UiAction::OpenDownloads);
-                        }
-                        paint_download_badge(ui, downloads.rect, download_badge, palette, false);
-                        Self::chrome_tooltip(
-                            tooltip_slot,
-                            ui,
-                            &downloads,
-                            "Downloads (Cmd/Ctrl+J)",
-                            state.rail_expanded,
-                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("rail_tabs")
+                            .show(ui, |ui| {
+                                let divider_space = 3.0;
+                                for entry in workspace_rail_entries(state) {
+                                    match entry {
+                                        RailEntry::Tab(id) => {
+                                            if let Some(tab) =
+                                                state.tabs.iter().find(|tab| tab.id == id)
+                                            {
+                                                self.rail_tab_row(
+                                                    ui,
+                                                    tab,
+                                                    state,
+                                                    actions,
+                                                    tooltip_slot,
+                                                    &mut menu_request,
+                                                    rail_rect,
+                                                    palette,
+                                                    width,
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                        RailEntry::PinnedDivider => {
+                                            ui.add_space(divider_space);
+                                            ui.separator();
+                                            ui.add_space(divider_space);
+                                        }
+                                        RailEntry::NewTab => {
+                                            if state.tabs.iter().any(|tab| {
+                                                tab.workspace_id == state.active_workspace_id
+                                            }) {
+                                                ui.add_space(2.0);
+                                            }
+                                            let new_tab = Self::rail_action_button(
+                                                ui,
+                                                width - 12.0,
+                                                30.0,
+                                                RailIcon::Plus,
+                                                "New tab",
+                                                palette,
+                                            );
+                                            if new_tab.clicked() {
+                                                actions.push(UiAction::NewTab { url: None });
+                                            }
+                                            Self::chrome_tooltip(
+                                                tooltip_slot,
+                                                ui,
+                                                &new_tab,
+                                                "New tab (Cmd/Ctrl+T)",
+                                                state.rail_expanded,
+                                            );
+                                        }
+                                    }
+                                }
+                            });
                     });
                 });
-            });
         // Applied after the panel closure releases its borrow of `state`.
         if let Some((tab_id, anchor)) = menu_request {
             state.open_tab_menu(tab_id, anchor);
@@ -4927,7 +5259,7 @@ impl ChromeRenderer {
         let palette = &palette;
         let screen = ctx.viewport_rect();
         let size = downloads_bubble_size(screen);
-        let anchor = downloads_bubble_anchor(screen, rail_width(state.rail_expanded));
+        let anchor = downloads_bubble_anchor(screen, state.downloads_button_rect);
         let mut card_rect = egui::Rect::from_min_size(anchor, size);
 
         egui::Area::new(egui::Id::new("kasumi_downloads_bubble"))
@@ -5008,19 +5340,11 @@ impl ChromeRenderer {
                                 );
                             });
                         });
-                        // Use a finite width: an infinite desired width would be
-                        // cached as the Area size and poison the next frame with
-                        // a NaN centering rect.
-                        ui.add(
-                            egui::ProgressBar::new(summary.percent() as f32 / 100.0)
-                                .text(format!("{}%", summary.percent()))
-                                .desired_width((size.x - 20.0).max(40.0)),
-                        );
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(5.0);
 
-                        let rows_height = (size.y - 118.0).max(70.0);
+                        let rows_height = (size.y - 94.0).max(70.0);
                         egui::ScrollArea::vertical()
                             .id_salt("kasumi_downloads_bubble_rows")
                             .max_height(rows_height)
@@ -5898,11 +6222,268 @@ impl ChromeRenderer {
         );
     }
 
-    /// Draw the native Settings card in the shared transparent overlay.
+    /// Place the top HUD workspace dropdown just below the top-left of the
+    /// content area, clamped inside the window.
+    pub fn workspace_menu_anchor(
+        screen: egui::Rect,
+        rail_expanded: bool,
+        width: f32,
+        height: f32,
+    ) -> egui::Pos2 {
+        let min_x = screen.left() + 6.0;
+        let max_x = (screen.right() - width - 6.0).max(min_x);
+        let x = (screen.left() + rail_width(rail_expanded) + 8.0).clamp(min_x, max_x);
+        let min_y = screen.top() + 6.0;
+        let max_y = (screen.bottom() - height - 6.0).max(min_y);
+        let y = (screen.top() + TOP_HUD_HEIGHT + 4.0).clamp(min_y, max_y);
+        pos2(x, y)
+    }
+
+    /// Draw the workspace dropdown in the shared transparent overlay above
+    /// the page, including its inline workspace creation form.
+    pub fn build_workspace_menu(
+        ctx: &egui::Context,
+        state: &mut ChromeState,
+        actions: &mut Vec<UiAction>,
+    ) {
+        if !state.workspace_menu_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.close_workspace_menu();
+            return;
+        }
+        let screen = ctx.viewport_rect();
+        let width = WORKSPACE_MENU_WIDTH.min((screen.width() - 16.0).max(220.0));
+        let palette = state.palette();
+        let palette = &palette;
+        let workspaces = state.workspaces.clone();
+        let active_workspace_id = state.active_workspace_id;
+        let creating = state.workspace_menu_creating;
+        let mut new_name = state.workspace_new_name_draft.clone();
+        let mut new_icon = state.workspace_new_icon_draft;
+        let mut new_color = state.workspace_new_color_draft;
+        let mut clicked_workspace: Option<u64> = None;
+        let mut begin_create = false;
+        let mut cancel_create = false;
+        let mut create_clicked = false;
+        let mut open_incognito = false;
+        let mut card_rect =
+            egui::Rect::from_min_size(pos2(screen.left(), screen.top()), vec2(width, 0.0));
+        let anchor = Self::workspace_menu_anchor(
+            screen,
+            state.rail_expanded,
+            width,
+            (workspaces.len() as f32 * 32.0 + 180.0).min(screen.height() - 12.0),
+        );
+        egui::Area::new(egui::Id::new("kasumi_workspace_menu"))
+            .order(Order::Foreground)
+            .fixed_pos(anchor)
+            .movable(false)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                let mut enter_create = false;
+                card_rect = Frame::NONE
+                    .fill(palette.menu_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.menu_border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 8))
+                    .show(ui, |ui| {
+                        ui.set_width((width - 16.0).max(160.0));
+                        ui.label(
+                            RichText::new("WORKSPACES")
+                                .size(9.0)
+                                .strong()
+                                .color(palette.section_label),
+                        );
+                        ui.add_space(4.0);
+                        for workspace in &workspaces {
+                            let active = workspace.id == active_workspace_id;
+                            let (rect, response) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 30.0),
+                                Sense::click(),
+                            );
+                            let fill = if active {
+                                palette.rail_row_active
+                            } else if response.hovered() {
+                                palette.rail_row_hover
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+                            let (r, g, b) = workspace.color.rgb();
+                            let accent = Color32::from_rgb(r, g, b);
+                            let icon = if Workspace::is_private_id(workspace.id) {
+                                RailIcon::Private
+                            } else {
+                                workspace.icon.into()
+                            };
+                            paint_rail_icon(
+                                ui,
+                                egui::Rect::from_center_size(
+                                    pos2(rect.min.x + 15.0, rect.center().y),
+                                    vec2(16.0, 16.0),
+                                ),
+                                icon,
+                                accent,
+                            );
+                            let badges = if workspace.is_default && workspace.is_active {
+                                " · Default · Active"
+                            } else if workspace.is_default {
+                                " · Default"
+                            } else if workspace.is_active {
+                                " · Active"
+                            } else {
+                                ""
+                            };
+                            let label =
+                                format!("{}{}", truncate_title(&workspace.name, 20), badges);
+                            ui.painter().text(
+                                pos2(rect.min.x + 30.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::new(12.0, FontFamily::Proportional),
+                                if active {
+                                    palette.text_strong
+                                } else {
+                                    palette.text
+                                },
+                            );
+                            if response.clicked() {
+                                clicked_workspace = Some(workspace.id);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        if creating {
+                            ui.label(
+                                RichText::new("NEW WORKSPACE")
+                                    .size(9.0)
+                                    .strong()
+                                    .color(palette.section_label),
+                            );
+                            ui.add_space(3.0);
+                            let name_input = ui.add(
+                                TextEdit::singleline(&mut new_name)
+                                    .id(egui::Id::new("kasumi_workspace_menu_name"))
+                                    .hint_text("Workspace name")
+                                    .desired_width(ui.available_width()),
+                            );
+                            if name_input.lost_focus()
+                                && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                enter_create = true;
+                            }
+                            ui.add_space(5.0);
+                            ui.label(RichText::new("ICON").size(9.0).color(palette.section_label));
+                            workspace_icon_choice(ui, &mut new_icon, palette);
+                            ui.add_space(5.0);
+                            ui.label(
+                                RichText::new("ACCENT")
+                                    .size(9.0)
+                                    .color(palette.section_label),
+                            );
+                            workspace_color_choice(ui, &mut new_color, palette);
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                create_clicked = material_button(
+                                    ui,
+                                    RailIcon::Plus,
+                                    "Create",
+                                    MaterialButtonStyle::Filled,
+                                    palette,
+                                    true,
+                                )
+                                .clicked();
+                                cancel_create = material_button(
+                                    ui,
+                                    RailIcon::ChevronLeft,
+                                    "Cancel",
+                                    MaterialButtonStyle::Outlined,
+                                    palette,
+                                    true,
+                                )
+                                .clicked();
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                begin_create = material_button(
+                                    ui,
+                                    RailIcon::Plus,
+                                    "New workspace",
+                                    MaterialButtonStyle::Tonal,
+                                    palette,
+                                    true,
+                                )
+                                .clicked();
+                                open_incognito = material_button(
+                                    ui,
+                                    RailIcon::Private,
+                                    "Incognito",
+                                    MaterialButtonStyle::Outlined,
+                                    palette,
+                                    true,
+                                )
+                                .clicked();
+                            });
+                        }
+                    })
+                    .response
+                    .rect
+                    .expand(4.0);
+                if enter_create {
+                    create_clicked = true;
+                }
+            });
+
+        state.workspace_menu_creating = creating;
+        state.workspace_new_name_draft = new_name.clone();
+        state.workspace_new_icon_draft = new_icon;
+        state.workspace_new_color_draft = new_color;
+        if create_clicked {
+            actions.push(Self::workspace_create_ui_action(
+                &new_name, new_icon, new_color,
+            ));
+            state.close_workspace_menu();
+            return;
+        }
+        if begin_create {
+            state.begin_workspace_menu_create();
+            ctx.request_repaint();
+            return;
+        }
+        if cancel_create {
+            state.cancel_workspace_menu_create();
+            ctx.request_repaint();
+            return;
+        }
+        if open_incognito {
+            actions.push(UiAction::NewPrivateWindow);
+            state.close_workspace_menu();
+            return;
+        }
+        if let Some(workspace_id) = clicked_workspace {
+            actions.push(Self::workspace_switch_ui_action(workspace_id));
+            state.close_workspace_menu();
+            return;
+        }
+        let outside_click = ctx.input(|i| {
+            command_palette_click_outside(
+                card_rect,
+                i.pointer.latest_pos(),
+                i.pointer.primary_clicked(),
+            )
+        });
+        if outside_click {
+            state.close_workspace_menu();
+        }
+    }
+
+    /// Draw the native Settings dialog card in the shared transparent overlay.
     ///
-    /// Controls commit immediately to `ChromeState` and emit one
-    /// `UiAction::ApplyPreferences`; the winit handler persists the document and
-    /// updates the CEF-backed runtime. No CEF thread is touched here.
+    /// Preferences and workspace appearance/name edits autosave immediately;
+    /// the dialog can be dismissed with Done, Escape, or a click outside it.
     pub fn build_settings(
         ctx: &egui::Context,
         state: &mut ChromeState,
@@ -5945,31 +6526,31 @@ impl ChromeRenderer {
                 edit_color = workspace.color;
             }
         }
-        let selected_workspace = selected_workspace_id.and_then(|id| {
+        let initial_selected_workspace = selected_workspace_id.and_then(|id| {
             workspaces
                 .iter()
                 .find(|workspace| workspace.id == id)
                 .cloned()
         });
         let workspace_create_mode = state.workspace_create_mode;
-        let mut save_clicked = false;
         let mut create_clicked = false;
         let mut cancel_create_clicked = false;
         let mut new_workspace_clicked = false;
         let mut delete_clicked = false;
         let mut make_default_clicked = false;
         let mut switch_clicked = false;
+        let mut done_clicked = false;
+        let mut appearance_committed = false;
+        let mut name_lost_focus = false;
+        let mut name_enter = false;
+        let mut row_switched = false;
         let palette = state.palette();
         let palette = &palette;
         let screen = ctx.viewport_rect();
         let width = SETTINGS_WIDTH.min((screen.width() - 24.0).max(280.0));
         let mut card_rect = egui::Rect::from_min_size(screen.center(), vec2(width, 0.0));
-        let mut done_clicked = false;
         let requested_close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
-        // Center the card inside the overlay, which is aligned to the main
-        // window. This makes Settings behave like a dialog on whichever display
-        // currently contains the browser, rather than near the primary screen.
         egui::Area::new(egui::Id::new("kasumi_settings"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
@@ -5983,10 +6564,36 @@ impl ChromeRenderer {
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(20, 18))
                     .show(ui, |ui| {
+                        // Settings is a focused dialog: use a larger type scale
+                        // and high-contrast foreground over the workspace-tinted
+                        // dialog surface so labels and controls stay readable.
+                        ui.style_mut().text_styles.insert(
+                            egui::TextStyle::Body,
+                            FontId::new(14.5, FontFamily::Proportional),
+                        );
+                        ui.style_mut().text_styles.insert(
+                            egui::TextStyle::Button,
+                            FontId::new(13.5, FontFamily::Proportional),
+                        );
+                        ui.style_mut().text_styles.insert(
+                            egui::TextStyle::Small,
+                            FontId::new(12.0, FontFamily::Proportional),
+                        );
+                        ui.style_mut().text_styles.insert(
+                            egui::TextStyle::Heading,
+                            FontId::new(18.0, FontFamily::Proportional),
+                        );
+                        ui.spacing_mut().interact_size.y = 26.0;
+                        let visuals = ui.visuals_mut();
+                        visuals.override_text_color = Some(palette.text_strong);
+                        visuals.widgets.inactive.fg_stroke.color = palette.text_strong;
+                        visuals.widgets.hovered.fg_stroke.color = palette.text_strong;
+                        visuals.widgets.active.fg_stroke.color = palette.text_strong;
+                        visuals.widgets.open.fg_stroke.color = palette.text_strong;
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Settings")
-                                    .size(16.0)
+                                    .size(20.0)
                                     .strong()
                                     .color(palette.text_strong),
                             );
@@ -6034,28 +6641,10 @@ impl ChromeRenderer {
                                 match settings_tab {
                                     SettingsTab::General => {
                                 ui.label(
-                                    RichText::new("APPEARANCE")
-                                        .size(10.0)
-                                        .strong()
-                                        .color(palette.section_label),
-                                );
-                                ui.add_space(3.0);
-                                ui.radio_value(
-                                    &mut draft.theme,
-                                    ThemePreference::System,
-                                    "Follow system appearance",
-                                );
-                                ui.radio_value(&mut draft.theme, ThemePreference::Light, "Light");
-                                ui.radio_value(&mut draft.theme, ThemePreference::Dark, "Dark");
-
-                                ui.add_space(10.0);
-                                ui.separator();
-                                ui.add_space(6.0);
-                                ui.label(
                                     RichText::new("SEARCH")
-                                        .size(10.0)
+                                        .size(12.5)
                                         .strong()
-                                        .color(palette.section_label),
+                                        .color(palette.rail_accent),
                                 );
                                 ui.add_space(3.0);
                                 ui.horizontal_wrapped(|ui| {
@@ -6069,8 +6658,8 @@ impl ChromeRenderer {
                                 });
                                 ui.label(
                                     RichText::new("Used for omnibox text that is not a URL.")
-                                        .size(10.0)
-                                        .color(palette.palette_hint),
+                                        .size(12.5)
+                                        .color(palette.text),
                                 );
 
                                 ui.add_space(10.0);
@@ -6078,9 +6667,9 @@ impl ChromeRenderer {
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new("PRIVACY")
-                                        .size(10.0)
+                                        .size(12.5)
                                         .strong()
-                                        .color(palette.section_label),
+                                        .color(palette.rail_accent),
                                 );
                                 ui.add_space(3.0);
                                 ui.checkbox(
@@ -6093,9 +6682,9 @@ impl ChromeRenderer {
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new("PERFORMANCE")
-                                        .size(10.0)
+                                        .size(12.5)
                                         .strong()
-                                        .color(palette.section_label),
+                                        .color(palette.rail_accent),
                                 );
                                 ui.add_space(3.0);
                                 ui.horizontal(|ui| {
@@ -6112,8 +6701,8 @@ impl ChromeRenderer {
                                     RichText::new(
                                         "Critical RAM pressure still hibernates immediately.",
                                     )
-                                    .size(10.0)
-                                    .color(palette.palette_hint),
+                                    .size(12.5)
+                                    .color(palette.text),
                                 );
 
                                 ui.add_space(10.0);
@@ -6121,9 +6710,9 @@ impl ChromeRenderer {
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new("STARTUP")
-                                        .size(10.0)
+                                        .size(12.5)
                                         .strong()
-                                        .color(palette.section_label),
+                                        .color(palette.rail_accent),
                                 );
                                 ui.add_space(3.0);
                                 ui.label("Open on launch:");
@@ -6140,8 +6729,8 @@ impl ChromeRenderer {
                                     RichText::new(
                                         "Last used space restores where you left off; Default space always opens the space selected in Workspaces.",
                                     )
-                                    .size(10.0)
-                                    .color(palette.palette_hint),
+                                    .size(12.5)
+                                    .color(palette.text),
                                 );
                                 ui.add_space(4.0);
                                 ui.checkbox(
@@ -6154,9 +6743,9 @@ impl ChromeRenderer {
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new("DOWNLOADS")
-                                        .size(10.0)
+                                        .size(12.5)
                                         .strong()
-                                        .color(palette.section_label),
+                                        .color(palette.rail_accent),
                                 );
                                 ui.add_space(3.0);
                                 ui.checkbox(
@@ -6180,24 +6769,24 @@ impl ChromeRenderer {
                                     } else {
                                         "Files are saved automatically to the folder above."
                                     })
-                                    .size(10.0)
-                                    .color(palette.palette_hint),
+                                    .size(12.5)
+                                    .color(palette.text),
                                 );
                                 }
                                 SettingsTab::Workspaces => {
                                     if workspace_create_mode {
                                         ui.label(
                                             RichText::new("CREATE A WORKSPACE")
-                                                .size(10.0)
+                                                .size(12.5)
                                                 .strong()
-                                                .color(palette.section_label),
+                                                .color(palette.rail_accent),
                                         );
                                         ui.label(
                                             RichText::new(
                                                 "Choose a name, icon, and accent. Your current workspace stays untouched until you create it.",
                                             )
-                                            .size(10.0)
-                                            .color(palette.palette_hint),
+                                            .size(12.5)
+                                            .color(palette.text),
                                         );
                                         ui.add_space(6.0);
                                         ui.horizontal(|ui| {
@@ -6210,39 +6799,17 @@ impl ChromeRenderer {
                                         ui.add_space(5.0);
                                         ui.label(
                                             RichText::new("ICON")
-                                                .size(9.0)
-                                                .color(palette.section_label),
+                                                .size(11.5)
+                                                .color(palette.rail_accent),
                                         );
-                                        ui.horizontal_wrapped(|ui| {
-                                            for icon in WorkspaceIcon::ALL {
-                                                if ui
-                                                    .selectable_label(new_icon == icon, icon.label())
-                                                    .clicked()
-                                                {
-                                                    new_icon = icon;
-                                                }
-                                            }
-                                        });
+                                        workspace_icon_choice(ui, &mut new_icon, palette);
                                         ui.add_space(5.0);
                                         ui.label(
                                             RichText::new("ACCENT")
-                                                .size(9.0)
-                                                .color(palette.section_label),
+                                                .size(11.5)
+                                                .color(palette.rail_accent),
                                         );
-                                        ui.horizontal_wrapped(|ui| {
-                                            for color in WorkspaceColor::ALL {
-                                                let (r, g, b) = color.rgb();
-                                                let swatch =
-                                                    RichText::new(format!("● {}", color.label()))
-                                                        .color(Color32::from_rgb(r, g, b));
-                                                if ui
-                                                    .selectable_label(new_color == color, swatch)
-                                                    .clicked()
-                                                {
-                                                    new_color = color;
-                                                }
-                                            }
-                                        });
+                                        workspace_color_choice(ui, &mut new_color, palette);
                                         ui.add_space(8.0);
                                         ui.horizontal(|ui| {
                                             create_clicked = material_button(
@@ -6268,9 +6835,9 @@ impl ChromeRenderer {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new("WORKSPACES")
-                                                    .size(10.0)
+                                                    .size(12.5)
                                                     .strong()
-                                                    .color(palette.section_label),
+                                                    .color(palette.rail_accent),
                                             );
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
@@ -6289,17 +6856,17 @@ impl ChromeRenderer {
                                         });
                                         ui.label(
                                             RichText::new(
-                                                "Pick a workspace to edit. Creation happens in its own form.",
+                                                "Pick a workspace to edit. Changes save automatically.",
                                             )
-                                            .size(10.0)
-                                            .color(palette.palette_hint),
+                                            .size(12.5)
+                                            .color(palette.text),
                                         );
                                         ui.add_space(6.0);
 
                                         ui.label(
                                             RichText::new("YOUR WORKSPACES")
-                                                .size(9.0)
-                                                .color(palette.section_label),
+                                                .size(11.5)
+                                                .color(palette.rail_accent),
                                         );
                                         for workspace in &workspaces {
                                             let is_selected = Some(workspace.id) == selected_workspace_id;
@@ -6352,29 +6919,50 @@ impl ChromeRenderer {
                                                 },
                                             );
                                             if response.clicked() {
+                                                // Leaving the name field commits any pending
+                                                // rename to the previously selected workspace,
+                                                // including clicking the same row to leave it.
+                                                if let Some(previous) = &initial_selected_workspace {
+                                                    let normalized =
+                                                        Workspace::normalize_name(&edit_name);
+                                                    if normalized != previous.name {
+                                                        workspace_actions.push(
+                                                            UiAction::UpdateWorkspace {
+                                                                workspace_id: previous.id,
+                                                                name: normalized,
+                                                                icon: edit_icon,
+                                                                color: edit_color,
+                                                            },
+                                                        );
+                                                    }
+                                                }
                                                 selected_workspace_id = Some(workspace.id);
                                                 edit_name = workspace.name.clone();
                                                 edit_icon = workspace.icon;
                                                 edit_color = workspace.color;
+                                                row_switched = true;
                                             }
                                         }
 
                                         ui.add_space(8.0);
                                         ui.separator();
                                         ui.add_space(6.0);
-                                        if let Some(workspace) = &selected_workspace {
+                                        let selected_workspace = selected_workspace_id.and_then(|id| {
+                                            workspaces.iter().find(|workspace| workspace.id == id)
+                                        });
+                                        if let Some(workspace) = selected_workspace {
                                             ui.label(
                                                 RichText::new(format!("EDIT “{}”", workspace.name))
-                                                    .size(10.0)
+                                                    .size(12.5)
                                                     .strong()
-                                                    .color(palette.palette_subtext),
+                                                    .color(palette.text),
                                             );
                                             ui.add_space(3.0);
                                             ui.horizontal(|ui| {
                                                 if workspace.is_default {
                                                     ui.label(
                                                         RichText::new("DEFAULT WORKSPACE")
-                                                            .size(9.0)
+                                                            .size(11.5)
                                                             .color(palette.rail_accent),
                                                     );
                                                 } else {
@@ -6404,64 +6992,48 @@ impl ChromeRenderer {
                                                 RichText::new(
                                                     "The default opens at startup; switching changes only the current session.",
                                                 )
-                                                .size(9.0)
-                                                .color(palette.palette_hint),
+                                                .size(11.5)
+                                                .color(palette.text),
                                             );
                                             ui.add_space(5.0);
                                             ui.horizontal(|ui| {
                                                 ui.label("Name");
-                                                ui.add(
+                                                let response = ui.add(
                                                     TextEdit::singleline(&mut edit_name)
+                                                        .id(egui::Id::new("kasumi_settings_workspace_name"))
                                                         .desired_width(240.0),
                                                 );
+                                                name_lost_focus = response.lost_focus();
+                                                if response.has_focus()
+                                                    && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                                                {
+                                                    name_enter = true;
+                                                }
                                             });
                                             ui.add_space(5.0);
                                             ui.label(
                                                 RichText::new("ICON")
-                                                    .size(9.0)
-                                                    .color(palette.section_label),
+                                                    .size(11.5)
+                                                    .color(palette.rail_accent),
                                             );
-                                            ui.horizontal_wrapped(|ui| {
-                                                for icon in WorkspaceIcon::ALL {
-                                                    if ui
-                                                        .selectable_label(edit_icon == icon, icon.label())
-                                                        .clicked()
-                                                    {
-                                                        edit_icon = icon;
-                                                    }
-                                                }
-                                            });
+                                            if workspace_icon_choice(ui, &mut edit_icon, palette) {
+                                                appearance_committed = true;
+                                            }
                                             ui.add_space(5.0);
                                             ui.label(
                                                 RichText::new("ACCENT")
-                                                    .size(9.0)
-                                                    .color(palette.section_label),
+                                                    .size(11.5)
+                                                    .color(palette.rail_accent),
                                             );
-                                            ui.horizontal_wrapped(|ui| {
-                                                for color in WorkspaceColor::ALL {
-                                                    let (r, g, b) = color.rgb();
-                                                    let swatch =
-                                                        RichText::new(format!("● {}", color.label()))
-                                                            .color(Color32::from_rgb(r, g, b));
-                                                    if ui
-                                                        .selectable_label(edit_color == color, swatch)
-                                                        .clicked()
-                                                    {
-                                                        edit_color = color;
-                                                    }
-                                                }
-                                            });
+                                            if workspace_color_choice(
+                                                ui,
+                                                &mut edit_color,
+                                                palette,
+                                            ) {
+                                                appearance_committed = true;
+                                            }
                                             ui.add_space(6.0);
                                             ui.horizontal(|ui| {
-                                                save_clicked = material_button(
-                                                    ui,
-                                                    RailIcon::Check,
-                                                    "Save changes",
-                                                    MaterialButtonStyle::Filled,
-                                                    palette,
-                                                    true,
-                                                )
-                                                .clicked();
                                                 delete_clicked = material_button(
                                                     ui,
                                                     RailIcon::Delete,
@@ -6474,10 +7046,10 @@ impl ChromeRenderer {
                                             });
                                             ui.label(
                                                 RichText::new(
-                                                    "Saving renames this workspace's bookmark folder. Deleting archives its bookmarks instead of removing them.",
+                                                    "Edits save automatically. Renaming moves this workspace's bookmark folder; deleting archives its bookmarks instead of removing them.",
                                                 )
-                                                .size(10.0)
-                                                .color(palette.palette_hint),
+                                                .size(12.5)
+                                                .color(palette.text),
                                             );
                                         }
                                     }
@@ -6496,8 +7068,8 @@ impl ChromeRenderer {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Changes save automatically")
-                                    .size(10.0)
-                                    .color(palette.palette_hint),
+                                    .size(12.5)
+                                    .color(palette.text),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if material_button(
@@ -6520,12 +7092,14 @@ impl ChromeRenderer {
                     .expand(8.0);
             });
 
-        if settings_tab != state.settings_tab && settings_tab != SettingsTab::Workspaces {
+        let tab_changed = settings_tab != state.settings_tab;
+        if tab_changed {
             state.workspace_create_mode = false;
             state.reset_workspace_create_draft();
+        } else {
+            state.workspace_create_mode = workspace_create_mode;
         }
         state.settings_tab = settings_tab;
-        state.workspace_create_mode = workspace_create_mode;
 
         let next = draft.normalized();
         state.settings_draft = next.clone();
@@ -6534,6 +7108,12 @@ impl ChromeRenderer {
             state.set_preferences(next);
         }
 
+        let final_selected_workspace = selected_workspace_id.and_then(|id| {
+            workspaces
+                .iter()
+                .find(|workspace| workspace.id == id)
+                .cloned()
+        });
         state.selected_workspace_id = selected_workspace_id;
         state.workspace_edit_name_draft = edit_name.clone();
         state.workspace_edit_icon_draft = edit_icon;
@@ -6543,25 +7123,30 @@ impl ChromeRenderer {
         state.workspace_new_color_draft = new_color;
 
         if make_default_clicked {
-            if let Some(workspace) = &selected_workspace {
+            if let Some(workspace) = &final_selected_workspace {
                 workspace_actions.push(UiAction::SetDefaultWorkspace {
                     workspace_id: workspace.id,
                 });
             }
         }
         if switch_clicked {
-            if let Some(workspace) = &selected_workspace {
+            if let Some(workspace) = &final_selected_workspace {
                 workspace_actions.push(UiAction::SwitchWorkspace {
                     workspace_id: workspace.id,
                 });
             }
         }
+
+        let closing = requested_close || done_clicked;
+        let commit_name =
+            !row_switched && (closing || tab_changed || name_lost_focus || name_enter);
         actions.extend(workspace_form_actions(
-            selected_workspace.as_ref(),
+            final_selected_workspace.as_ref(),
             &edit_name,
             edit_icon,
             edit_color,
-            save_clicked,
+            commit_name,
+            !row_switched && appearance_committed,
             &new_name,
             new_icon,
             new_color,
@@ -6590,7 +7175,11 @@ impl ChromeRenderer {
                 i.pointer.primary_clicked(),
             )
         });
-        if workspace_create_mode && requested_close && !create_clicked {
+        if workspace_create_mode
+            && settings_tab == SettingsTab::Workspaces
+            && requested_close
+            && !create_clicked
+        {
             // Escape in the create form goes back instead of closing Settings.
             state.close_workspace_creator();
         } else if requested_close || done_clicked || outside_click {
@@ -7479,35 +8068,45 @@ impl ChromeOverlayRenderer {
         }
         let find_open = state.find_bar_open && !modal_open;
         let settings_open = state.settings_open && !modal_open && !find_open;
-        let bookmark_manager_open =
-            state.bookmark_manager_open && !settings_open && !modal_open && !find_open;
+        let workspace_menu_open =
+            state.workspace_menu_open && !settings_open && !modal_open && !find_open;
+        let bookmark_manager_open = state.bookmark_manager_open
+            && !settings_open
+            && !workspace_menu_open
+            && !modal_open
+            && !find_open;
         let history_open = state.history_open
             && !settings_open
+            && !workspace_menu_open
             && !bookmark_manager_open
             && !modal_open
             && !find_open;
         let menu_open = state.menu.is_some()
             && !settings_open
+            && !workspace_menu_open
             && !bookmark_manager_open
             && !history_open
             && !modal_open
             && !find_open;
         let palette_open = state.command_palette_open
-            && !menu_open
             && !settings_open
+            && !workspace_menu_open
+            && !menu_open
             && !bookmark_manager_open
             && !history_open
             && !modal_open
             && !find_open;
         let downloads_open = state.downloads_open
+            && !settings_open
+            && !workspace_menu_open
             && !palette_open
             && !menu_open
-            && !settings_open
             && !bookmark_manager_open
             && !history_open
             && !modal_open;
         let toast_open = state.toast.is_some()
             && !settings_open
+            && !workspace_menu_open
             && !bookmark_manager_open
             && !history_open
             && !menu_open
@@ -7547,6 +8146,8 @@ impl ChromeOverlayRenderer {
                 ChromeRenderer::build_display_media_picker(&ctx, state, &mut actions);
             } else if settings_open {
                 ChromeRenderer::build_settings(&ctx, state, &mut actions);
+            } else if workspace_menu_open {
+                ChromeRenderer::build_workspace_menu(&ctx, state, &mut actions);
             } else if bookmark_manager_open {
                 ChromeRenderer::build_bookmark_manager(&ctx, state, &mut actions);
             } else if history_open {
@@ -7951,310 +8552,29 @@ impl WebNotificationRenderer {
     }
 }
 
-/// Which corner of the CEF content area a page HUD strip belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PageHudSide {
-    Left,
-    Right,
-}
-
-/// Transparent native window used for always-visible page controls and status.
-///
-/// The CEF child view sits above the main wgpu surface, so these small strips
-/// need their own top-level windows. They are sized to the controls rather than
-/// the whole page, leaving all other pointer input to the browser.
-pub struct PageHudRenderer {
-    surface: wgpu::Surface<'static>,
-    device: Arc<wgpu::Device>,
-    queue: Arc<wgpu::Queue>,
-    surface_config: wgpu::SurfaceConfiguration,
-    renderer: egui_wgpu::Renderer,
-    egui_ctx: egui::Context,
-    egui_state: egui_winit::State,
-    max_texture_dim: u32,
-}
-
-impl PageHudRenderer {
-    pub fn new(
-        window: Arc<winit::window::Window>,
-        instance: &wgpu::Instance,
-        adapter: &wgpu::Adapter,
-        device: Arc<wgpu::Device>,
-        queue: Arc<wgpu::Queue>,
-    ) -> Option<Self> {
-        let surface = match instance.create_surface(Arc::clone(&window)) {
-            Ok(surface) => surface,
-            Err(e) => {
-                tracing::error!("Failed to create page HUD surface: {e}");
-                return None;
-            }
-        };
-
-        let size = window.inner_size();
-        let caps = surface.get_capabilities(adapter);
-        let Some(format) = preferred_surface_format(&caps.formats) else {
-            tracing::error!("Page HUD adapter reported no surface formats");
-            return None;
-        };
-        let alpha_mode = caps
-            .alpha_modes
-            .iter()
-            .copied()
-            .find(|m| {
-                matches!(
-                    m,
-                    wgpu::CompositeAlphaMode::PreMultiplied
-                        | wgpu::CompositeAlphaMode::PostMultiplied
-                )
-            })
-            .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
-
-        let max_tex = adapter.limits().max_texture_dimension_2d;
-        let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1).min(max_tex),
-            height: size.height.max(1).min(max_tex),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &surface_config);
-
-        let renderer =
-            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        let egui_ctx = egui::Context::default();
-        register_material_icon_font(&egui_ctx);
-        let egui_state = egui_winit::State::new(
-            egui_ctx.clone(),
-            egui::ViewportId::ROOT,
-            &*window,
-            Some(window.scale_factor() as f32),
-            None,
-            Some(max_tex as usize),
-        );
-
-        Some(Self {
-            surface,
-            device,
-            queue,
-            surface_config,
-            renderer,
-            egui_ctx,
-            egui_state,
-            max_texture_dim: max_tex,
-        })
-    }
-
-    pub fn on_window_event(
-        &mut self,
-        window: &winit::window::Window,
-        event: &winit::event::WindowEvent,
-    ) -> bool {
-        self.egui_state.on_window_event(window, event).consumed
-    }
-
-    pub fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
-        if new_size.width == 0
-            || new_size.height == 0
-            || (new_size.width == self.surface_config.width
-                && new_size.height == self.surface_config.height)
-        {
-            return;
-        }
-        self.surface_config.width = new_size.width.min(self.max_texture_dim);
-        self.surface_config.height = new_size.height.min(self.max_texture_dim);
-        self.surface.configure(&self.device, &self.surface_config);
-    }
-
-    /// Paint the bottom-left controls or bottom-right status strip.
-    pub fn render(
-        &mut self,
-        window: &winit::window::Window,
-        state: &mut ChromeState,
-    ) -> Vec<UiAction> {
-        let mut actions = Vec::new();
-        self.resize(window.inner_size());
-        state.apply_visuals(&self.egui_ctx);
-        let palette = state.palette();
-        let raw_input = self.egui_state.take_egui_input(window);
-        let active_tab_id = state.active_tab_id;
-        let blocked_requests = state
-            .tabs
-            .iter()
-            .find(|tab| Some(tab.id) == active_tab_id)
-            .map_or(0, |tab| tab.blocked_requests);
-        let ram_mb = state.ram_mb;
-        let egui_ctx = self.egui_ctx.clone();
-        let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
-            egui::CentralPanel::no_frame()
-                .frame(Frame::NONE.fill(Color32::TRANSPARENT))
-                .show(ui, |ui| {
-                    ui.set_height(PAGE_HUD_HEIGHT);
-                    Frame::NONE
-                        .fill(palette.menu_bg)
-                        .stroke(Stroke::new(0.0_f32, Color32::TRANSPARENT))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(8, PAGE_HUD_VERTICAL_MARGIN))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let command = ChromeRenderer::rail_icon_button_with_inset(
-                                    ui,
-                                    vec2(PAGE_HUD_BUTTON_SIZE, PAGE_HUD_BUTTON_SIZE),
-                                    RailIcon::Search,
-                                    &palette,
-                                    PAGE_HUD_ICON_INSET,
-                                );
-                                if command.clicked() {
-                                    state.open_command_palette();
-                                }
-                                command.on_hover_text("Command palette (Cmd/Ctrl+K)");
-
-                                let devtools = ChromeRenderer::rail_icon_button_with_inset(
-                                    ui,
-                                    vec2(PAGE_HUD_BUTTON_SIZE, PAGE_HUD_BUTTON_SIZE),
-                                    RailIcon::Code,
-                                    &palette,
-                                    PAGE_HUD_ICON_INSET,
-                                );
-                                if devtools.clicked() && active_tab_id.is_some() {
-                                    if let Some(tab_id) = active_tab_id {
-                                        actions.push(UiAction::OpenDevTools { tab_id });
-                                    }
-                                }
-                                devtools.on_hover_text("DevTools (F12)");
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let ram = ChromeRenderer::rail_icon_button_with_inset(
-                                        ui,
-                                        vec2(PAGE_HUD_BUTTON_SIZE, PAGE_HUD_BUTTON_SIZE),
-                                        RailIcon::Chip,
-                                        &palette,
-                                        PAGE_HUD_ICON_INSET,
-                                    );
-                                    ram.on_hover_text(format!("RAM {ram_mb} MB"));
-                                    ui.label(
-                                        RichText::new(format!("{ram_mb}"))
-                                            .size(9.0)
-                                            .color(palette.text_dim),
-                                    );
-
-                                    let shield = ChromeRenderer::rail_icon_button_with_inset(
-                                        ui,
-                                        vec2(PAGE_HUD_BUTTON_SIZE, PAGE_HUD_BUTTON_SIZE),
-                                        RailIcon::Shield,
-                                        &palette,
-                                        PAGE_HUD_ICON_INSET,
-                                    );
-                                    shield.on_hover_text(format!("{blocked_requests} ads blocked"));
-                                    ui.label(
-                                        RichText::new(blocked_requests.to_string())
-                                            .size(9.0)
-                                            .color(palette.shield_ok),
-                                    );
-                                });
-                            });
-                        })
-                });
-        });
-
-        self.egui_state
-            .handle_platform_output(window, full_output.platform_output.clone());
-
-        for (id, deltas) in full_output.textures_delta.set.drain() {
-            for delta in deltas {
-                self.renderer
-                    .update_texture(&self.device, &self.queue, id, &delta);
-            }
-        }
-        for id in full_output.textures_delta.free.drain() {
-            self.renderer.free_texture(&id);
-        }
-        let Some(output_frame) = acquire_surface_frame(
-            &self.surface,
-            &self.device,
-            &self.surface_config,
-            "page HUD",
-        ) else {
-            return actions;
-        };
-        let view = output_frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let screen_descriptor = ScreenDescriptor {
-            size_in_pixels: [self.surface_config.width, self.surface_config.height],
-            pixels_per_point: window.scale_factor() as f32,
-        };
-        let tris = self
-            .egui_ctx
-            .tessellate(full_output.shapes, screen_descriptor.pixels_per_point);
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("page_hud_overlay"),
-            });
-        self.renderer.update_buffers(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &tris,
-            &screen_descriptor,
-        );
-
-        {
-            let mut rpass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("page_hud_overlay_rpass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.0,
-                                g: 0.0,
-                                b: 0.0,
-                                a: 0.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime();
-            self.renderer.render(&mut rpass, &tris, &screen_descriptor);
-        }
-
-        self.queue.submit(std::iter::once(encoder.finish()));
-        self.queue.present(output_frame);
-        actions
-    }
-}
-
 /// Draw one of the rail's icons inside `rect` using the registered Material
 /// Symbols font. Font glyphs stay crisp at any DPI and give the rail a
 /// consistent, familiar icon language.
 fn rail_icon_glyph(icon: RailIcon) -> &'static str {
     use egui_material_icons::icons::{
-        ICON_ADD, ICON_BEDTIME, ICON_BOOK, ICON_BOOKMARK_ADD, ICON_CHECK, ICON_CHEVRON_LEFT,
-        ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_CODE, ICON_CONTENT_COPY, ICON_DELETE,
-        ICON_DESKTOP_WINDOWS, ICON_DOWNLOAD, ICON_EDIT, ICON_FOLDER_OPEN, ICON_MEMORY,
-        ICON_MUSIC_NOTE, ICON_NEW_WINDOW, ICON_NOTIFICATIONS, ICON_OPEN_IN_NEW, ICON_PALETTE,
-        ICON_PAUSE, ICON_PIN, ICON_PLAY_ARROW, ICON_PRINT, ICON_PUBLIC, ICON_PUSH_PIN,
-        ICON_REFRESH, ICON_ROCKET, ICON_SCHOOL, ICON_SEARCH, ICON_SETTINGS, ICON_SHIELD, ICON_STAR,
-        ICON_UPLOAD, ICON_VIEW_SIDEBAR, ICON_VISIBILITY_OFF, ICON_WORK,
+        ICON_ADD, ICON_ARROW_BACK, ICON_ARROW_FORWARD, ICON_BEDTIME, ICON_BOOK, ICON_BOOKMARK_ADD,
+        ICON_CHECK, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_CODE,
+        ICON_CONTENT_COPY, ICON_DELETE, ICON_DESKTOP_WINDOWS, ICON_DOWNLOAD, ICON_DRAG_HANDLE,
+        ICON_EDIT, ICON_EXPAND_MORE, ICON_FOLDER_OPEN, ICON_MEMORY, ICON_MENU, ICON_MUSIC_NOTE,
+        ICON_NEW_WINDOW, ICON_NOTIFICATIONS, ICON_OPEN_IN_NEW, ICON_PALETTE, ICON_PAUSE, ICON_PIN,
+        ICON_PLAY_ARROW, ICON_PRINT, ICON_PUBLIC, ICON_PUSH_PIN, ICON_REFRESH, ICON_ROCKET,
+        ICON_SCHOOL, ICON_SEARCH, ICON_SETTINGS, ICON_SHIELD, ICON_STAR, ICON_UPLOAD,
+        ICON_VISIBILITY_OFF, ICON_WORK,
     };
 
     match icon {
         RailIcon::Plus => ICON_ADD.into(),
         RailIcon::Search => ICON_SEARCH.into(),
         RailIcon::Code => ICON_CODE.into(),
+        RailIcon::ArrowBack => ICON_ARROW_BACK.into(),
+        RailIcon::ArrowForward => ICON_ARROW_FORWARD.into(),
+        RailIcon::ChevronDown => ICON_EXPAND_MORE.into(),
+        RailIcon::DragHandle => ICON_DRAG_HANDLE.into(),
         RailIcon::ChevronLeft => ICON_CHEVRON_LEFT.into(),
         RailIcon::ChevronRight => ICON_CHEVRON_RIGHT.into(),
         RailIcon::Moon => ICON_BEDTIME.into(),
@@ -8268,7 +8588,7 @@ fn rail_icon_glyph(icon: RailIcon) -> &'static str {
         RailIcon::Pin => ICON_PUSH_PIN.into(),
         RailIcon::PinOff => ICON_PIN.into(),
         RailIcon::Copy => ICON_CONTENT_COPY.into(),
-        RailIcon::Sidebar => ICON_VIEW_SIDEBAR.into(),
+        RailIcon::Sidebar => ICON_MENU.into(),
         RailIcon::Settings => ICON_SETTINGS.into(),
         RailIcon::Download => ICON_DOWNLOAD.into(),
         RailIcon::Upload => ICON_UPLOAD.into(),
@@ -8714,14 +9034,27 @@ pub fn downloads_bubble_size(screen: egui::Rect) -> egui::Vec2 {
 /// Anchor the downloads bubble beside the rail near the bottom of the window,
 /// where its rail button lives in both rail modes. The position is clamped to
 /// the visible screen so small windows never push the card off-screen.
-pub fn downloads_bubble_anchor(screen: egui::Rect, rail_right: f32) -> egui::Pos2 {
+pub fn downloads_bubble_anchor(
+    screen: egui::Rect,
+    downloads_button: Option<egui::Rect>,
+) -> egui::Pos2 {
     let size = downloads_bubble_size(screen);
     let min_x = screen.left() + 4.0;
     let max_x = (screen.right() - size.x - 4.0).max(min_x);
-    let x = (rail_right + DOWNLOADS_RAIL_GAP).clamp(min_x, max_x);
-    let max_y = (screen.bottom() - size.y - 4.0).max(screen.top() + 4.0);
-    let y = (screen.bottom() - DOWNLOADS_BOTTOM_MARGIN - size.y).clamp(screen.top() + 4.0, max_y);
-    pos2(x, y)
+    let min_y = screen.top() + 4.0;
+    let max_y = (screen.bottom() - size.y - 4.0).max(min_y);
+    if let Some(button) = downloads_button {
+        // Open directly beneath the top HUD Downloads button, right-aligned to
+        // the button and clamped to the window edges.
+        let x = (button.right() - size.x).clamp(min_x, max_x);
+        let y = (button.bottom() + 6.0).clamp(min_y, max_y);
+        pos2(x, y)
+    } else {
+        // Before the first top HUD frame, fall back to the top-right corner.
+        let x = (screen.right() - size.x - 8.0).clamp(min_x, max_x);
+        let y = (TOP_HUD_HEIGHT + 6.0).clamp(min_y, max_y);
+        pos2(x, y)
+    }
 }
 
 /// True when a click landed outside the context-menu card.
@@ -8777,7 +9110,7 @@ pub fn rail_menu_items(state: &ChromeState, tab_id: u64) -> Vec<RailMenuItem> {
             RailMenuAction::ReopenClosedTab,
             state.can_reopen_tab,
         ),
-        item("DevTools (new window)", RailMenuAction::OpenDevTools, true),
+        item("DevTools", RailMenuAction::OpenDevTools, true),
     ];
 
     let current_workspace_id = state
@@ -8957,10 +9290,10 @@ pub fn page_tooltip_anchor(
     pos2(x, y)
 }
 
-/// Place a HUD tooltip above its button, clamped inside the window. HUD
-/// tooltips use the native overlay window so they are never covered by the
-/// CEF child view.
-pub fn bottom_hud_tooltip_anchor(
+/// Place a top HUD tooltip just below its control, clamped inside the window.
+/// HUD tooltips use the native overlay window so they are never covered by
+/// the CEF child view below the top HUD.
+pub fn top_hud_tooltip_anchor(
     button: egui::Rect,
     screen: egui::Rect,
     tooltip_width: f32,
@@ -8971,7 +9304,7 @@ pub fn bottom_hud_tooltip_anchor(
     let x = (button.center().x - tooltip_width * 0.5).clamp(min_x, max_x);
     let min_y = screen.top() + 6.0;
     let max_y = (screen.bottom() - tooltip_height - 6.0).max(min_y);
-    let y = (button.top() - tooltip_height - 6.0).clamp(min_y, max_y);
+    let y = (button.bottom() + 6.0).clamp(min_y, max_y);
     pos2(x, y)
 }
 
@@ -9040,8 +9373,8 @@ pub fn command_palette_items(
 ) -> Vec<CommandPaletteItem> {
     use egui_material_icons::icons::{
         ICON_ADD, ICON_BEDTIME, ICON_BOOKMARK_ADD, ICON_BOOKMARK_MANAGER, ICON_DOWNLOAD,
-        ICON_HISTORY, ICON_OPEN_IN_NEW, ICON_PRINT, ICON_PUSH_PIN, ICON_SETTINGS, ICON_TAB,
-        ICON_TERMINAL, ICON_UPLOAD, ICON_VIEW_SIDEBAR, ICON_VISIBILITY_OFF,
+        ICON_HISTORY, ICON_MENU, ICON_OPEN_IN_NEW, ICON_PRINT, ICON_PUSH_PIN, ICON_SETTINGS,
+        ICON_TAB, ICON_TERMINAL, ICON_UPLOAD, ICON_VISIBILITY_OFF,
     };
 
     let trimmed = query.trim();
@@ -9142,7 +9475,7 @@ pub fn command_palette_items(
             action: CommandAction::HibernateAll,
         });
         items.push(CommandPaletteItem {
-            icon: ICON_VIEW_SIDEBAR.into(),
+            icon: ICON_MENU.into(),
             label: "Toggle workspace rail".to_string(),
             subtitle: "Expand or collapse the left rail".to_string(),
             action: CommandAction::ToggleRail,
@@ -9232,7 +9565,7 @@ pub fn command_palette_items(
             items.push(CommandPaletteItem {
                 icon: ICON_TERMINAL.into(),
                 label: "Open DevTools".to_string(),
-                subtitle: "Inspect the active tab in a new window".to_string(),
+                subtitle: "Inspect the active tab in the bottom panel".to_string(),
                 action: CommandAction::OpenDevTools,
             });
             let _ = tab_id;

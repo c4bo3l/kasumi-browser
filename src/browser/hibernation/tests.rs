@@ -107,6 +107,7 @@ fn add_permission_test_tab(manager: &mut TabManager, id: u64) {
         state: TabState::Active,
         browser: None,
         favicon: None,
+        devtools: super::TabDevTools::default(),
     });
 }
 
@@ -907,6 +908,7 @@ fn closed_tab_captures_url_title_and_original_position() {
         },
         browser: None,
         favicon: None,
+        devtools: super::TabDevTools::default(),
     };
 
     let closed = closed_tab_from(&tab, 3);
@@ -932,6 +934,7 @@ fn pinned_insertion_indexes_preserve_section_order() {
             state: TabState::Active,
             browser: None,
             favicon: None,
+            devtools: super::TabDevTools::default(),
         },
         Tab {
             id: 2,
@@ -946,6 +949,7 @@ fn pinned_insertion_indexes_preserve_section_order() {
             state: TabState::Hibernated,
             browser: None,
             favicon: None,
+            devtools: super::TabDevTools::default(),
         },
         Tab {
             id: 3,
@@ -960,6 +964,7 @@ fn pinned_insertion_indexes_preserve_section_order() {
             state: TabState::Hibernated,
             browser: None,
             favicon: None,
+            devtools: super::TabDevTools::default(),
         },
     ];
 
@@ -1010,6 +1015,7 @@ fn insertion_indexes_respect_workspace_groups() {
             state: TabState::Hibernated,
             browser: None,
             favicon: None,
+            devtools: super::TabDevTools::default(),
         },
         Tab {
             id: 2,
@@ -1024,6 +1030,7 @@ fn insertion_indexes_respect_workspace_groups() {
             state: TabState::Hibernated,
             browser: None,
             favicon: None,
+            devtools: super::TabDevTools::default(),
         },
         Tab {
             id: 3,
@@ -1038,6 +1045,7 @@ fn insertion_indexes_respect_workspace_groups() {
             state: TabState::Hibernated,
             browser: None,
             favicon: None,
+            devtools: super::TabDevTools::default(),
         },
         Tab {
             id: 4,
@@ -1052,6 +1060,7 @@ fn insertion_indexes_respect_workspace_groups() {
             state: TabState::Hibernated,
             browser: None,
             favicon: None,
+            devtools: super::TabDevTools::default(),
         },
     ];
 
@@ -3132,4 +3141,140 @@ fn cancel_browser_import_sets_requested_flag_without_panicking() {
     manager.cancel_browser_import();
     // No active import: no state is corrupted.
     assert!(manager.browser_import_cancel.is_none());
+}
+
+#[test]
+fn devtools_docked_state_is_tracked_per_active_tab_and_synced_to_chrome() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 1);
+    add_permission_test_tab(&mut manager, 2);
+    manager.active_tab_id = Some(1);
+
+    let first = manager
+        .tabs
+        .iter_mut()
+        .find(|tab| tab.id == 1)
+        .expect("tab 1");
+    first.devtools.docked = true;
+    assert!(manager.active_devtools_docked());
+
+    let mut state = ChromeState::default();
+    manager.update_chrome_state(&mut state);
+    assert!(state.devtools_open);
+
+    manager.active_tab_id = Some(2);
+    assert!(!manager.active_devtools_docked());
+    manager.update_chrome_state(&mut state);
+    assert!(!state.devtools_open);
+
+    manager.active_tab_id = Some(1);
+    manager.handle_browser_event(BrowserEvent::DevToolsClosed {
+        tab_id: 1,
+        browser_id: None,
+    });
+    assert!(!manager.active_devtools_docked());
+    let first = manager.tabs.iter().find(|tab| tab.id == 1).expect("tab 1");
+    assert!(!first.devtools.docked);
+    assert!(!first.devtools.windowed);
+    assert!(!first.devtools.detach_after_close);
+}
+
+#[test]
+fn devtools_actions_fail_closed_without_a_live_browser() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 7);
+
+    manager.handle_ui_action(UiAction::OpenDevTools { tab_id: 7 });
+    manager.handle_ui_action(UiAction::OpenDevTools { tab_id: 999 });
+    let tab = manager.tabs.iter().find(|tab| tab.id == 7).expect("tab 7");
+    assert!(!tab.devtools.docked);
+    assert!(!tab.devtools.windowed);
+    assert!(tab.devtools.pending_create.is_none());
+
+    manager.handle_ui_action(UiAction::CloseDevTools { tab_id: 7 });
+    manager.handle_ui_action(UiAction::DetachDevTools { tab_id: 7 });
+    manager.handle_ui_action(UiAction::CloseDevTools { tab_id: 999 });
+    let tab = manager.tabs.iter().find(|tab| tab.id == 7).expect("tab 7");
+    assert!(!tab.devtools.docked);
+    assert!(!tab.devtools.detach_after_close);
+}
+
+#[test]
+fn devtools_pending_creation_times_out_and_restores_layout() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 5);
+    let tab = manager
+        .tabs
+        .iter_mut()
+        .find(|tab| tab.id == 5)
+        .expect("tab 5");
+    tab.devtools.pending_create = Some((
+        super::DevToolsMode::Docked,
+        Instant::now() - Duration::from_secs(6),
+    ));
+    tab.devtools.docked = true;
+
+    let _ = manager.tick();
+    let tab = manager.tabs.iter().find(|tab| tab.id == 5).expect("tab 5");
+    assert!(tab.devtools.pending_create.is_none());
+    assert!(!tab.devtools.docked);
+    assert!(!tab.devtools.windowed);
+    assert!(!manager.active_devtools_docked());
+}
+
+#[test]
+fn settings_coverage_and_layout_rects_update_tab_manager() {
+    let mut manager = permission_test_manager();
+    assert!(!manager.content_covered());
+    manager.set_content_covered(true);
+    assert!(manager.content_covered());
+    manager.set_content_covered(false);
+    assert!(!manager.content_covered());
+
+    let devtools_rect = ContentRect {
+        x: 44,
+        y: 500,
+        width: 1236,
+        height: 268,
+        scale_factor: 1.0,
+    };
+    manager.set_devtools_rect(devtools_rect);
+    assert_eq!(manager.devtools_rect, devtools_rect);
+    let page_rect = ContentRect {
+        x: 44,
+        y: 44,
+        width: 1236,
+        height: 600,
+        scale_factor: 1.0,
+    };
+    manager.resize(page_rect);
+    assert_eq!(manager.content_rect, page_rect);
+}
+
+#[test]
+fn detach_devtools_marks_reopen_and_clears_once_closed() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 4);
+    manager.active_tab_id = Some(4);
+    let tab = manager
+        .tabs
+        .iter_mut()
+        .find(|tab| tab.id == 4)
+        .expect("tab 4");
+    tab.devtools.docked = true;
+
+    manager.handle_ui_action(UiAction::DetachDevTools { tab_id: 4 });
+    let tab = manager.tabs.iter().find(|tab| tab.id == 4).expect("tab 4");
+    assert!(!tab.devtools.docked);
+    assert!(tab.devtools.detach_after_close);
+
+    manager.handle_browser_event(BrowserEvent::DevToolsClosed {
+        tab_id: 4,
+        browser_id: None,
+    });
+    let tab = manager.tabs.iter().find(|tab| tab.id == 4).expect("tab 4");
+    assert!(!tab.devtools.docked);
+    assert!(!tab.devtools.windowed);
+    assert!(!tab.devtools.detach_after_close);
+    assert!(tab.devtools.pending_create.is_none());
 }

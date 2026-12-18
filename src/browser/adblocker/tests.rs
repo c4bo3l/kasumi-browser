@@ -1,6 +1,6 @@
 use super::{
     adblock_applies_to, create_adblock_engine, filter_list_candidates, map_resource_type,
-    read_filter_list_limited, route_open_url, MAX_FILTER_LIST_BYTES,
+    read_filter_list_limited, route_open_url, MAX_FILTER_LIST_BYTES, STARTER_RULES,
 };
 use adblock::request::Request;
 use cef::{ResourceType, WindowOpenDisposition};
@@ -42,9 +42,18 @@ fn main_frame_navigations_are_never_blocked() {
     }
 }
 
+fn starter_engine() -> adblock::Engine {
+    let mut filter_set = adblock::lists::FilterSet::default();
+    filter_set.add_filter_list(
+        STARTER_RULES.join("\n"),
+        adblock::lists::ParseOptions::default(),
+    );
+    adblock::Engine::new_with_filter_set(filter_set)
+}
+
 #[test]
 fn starter_rules_block_known_trackers() {
-    let engine = create_adblock_engine();
+    let engine = starter_engine();
 
     for (url, source) in [
         (
@@ -71,7 +80,7 @@ fn starter_rules_block_known_trackers() {
 
 #[test]
 fn starter_rules_allow_first_party_resources() {
-    let engine = create_adblock_engine();
+    let engine = starter_engine();
     let request = Request::new(
         "https://example.com/app.js",
         "https://example.com/",

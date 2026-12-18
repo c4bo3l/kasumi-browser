@@ -214,3 +214,21 @@ fn chrome_text_sanitizer_strips_controls_and_bidi_format_characters() {
         |ch| ch.is_control() || matches!(ch, '\u{202E}' | '\u{202C}' | '\u{2066}' | '\u{2069}')
     ));
 }
+
+#[test]
+fn devtools_events_and_actions_debug_without_browser_handles() {
+    let closed = BrowserEvent::DevToolsClosed {
+        tab_id: 9,
+        browser_id: Some(44),
+    };
+    let debug = format!("{closed:?}");
+    assert!(debug.contains("DevToolsClosed"));
+    assert!(debug.contains("tab_id: 9"));
+    assert!(debug.contains("browser_id: Some(44)"));
+
+    let close = crate::events::UiAction::CloseDevTools { tab_id: 9 };
+    let detach = crate::events::UiAction::DetachDevTools { tab_id: 9 };
+    assert_ne!(close, detach);
+    assert!(format!("{close:?}").contains("CloseDevTools"));
+    assert!(format!("{detach:?}").contains("DetachDevTools"));
+}

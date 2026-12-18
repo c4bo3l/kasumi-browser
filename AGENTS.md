@@ -51,6 +51,18 @@ Every single commit must honor three non-negotiable engineering goals:
 - Documentation changes that are part of the same PR are included in the same version bump.
 - Every PR MUST pass `.github/workflows/pr.yml` before merge, including the unit tests.
 
+### 2.4 Epic Completion Gate (MANDATORY)
+- When an epic finishes, run both the `bmad-review` and `security-audit` skills against the whole code base before marking the epic done.
+- Review the entire code base, not only the epic diff.
+- Resolve every blocking or high-severity finding, or record an explicit accepted decision in the epic's Notes or retrospective.
+- Do not mark an epic done in the tracker or roadmap until both reviews run and their outcomes are recorded.
+
+### 2.5 Ticket Branch and Commit Gate (MANDATORY)
+- Work on each ticket on a new branch created from the current integration branch; keep one ticket per branch.
+- Ticket work includes fixing all findings reported by the `bmad-review` and `security-audit` skills for that ticket.
+- After implementation and/or fixing review findings, do not commit or push anything until the user tests the result and explicitly tells you to commit.
+- Once the user approves the tested result, commit the ticket work on its branch and follow the versioning and PR rules in sections 2.3 and 2.4.
+
 ---
 
 ## 3. Canonical `Cargo.toml`
@@ -60,7 +72,7 @@ Use these exact crate versions and release profile settings:
 ```toml
 [package]
 name = "kasumi-browser"
-version = "0.20.0"
+version = "0.21.0"
 edition = "2021"
 
 [lib]
@@ -228,15 +240,22 @@ pub struct Tab {
 
 ### 5.4 Native UI Chrome & Child Viewport (`src/ui/`)
 - **Layout Geometry (logical points / DIPs):**
-  - Default rail: expanded at `RAIL_WIDTH_EXPANDED = 208.0` px so vertical tabs and the framed address field have comfortable room.
-  - Collapsed rail: `RAIL_WIDTH_COLLAPSED = 44.0` px favicon-only strip with clickable tab icons and active-tab indicator.
+  - Default rail: expanded at `RAIL_WIDTH_EXPANDED = 208.0` px, full window height, with the sidebar toggle in its top header aligned to `TOP_HUD_HEIGHT = 44.0` px.
+  - Collapsed rail: `RAIL_WIDTH_COLLAPSED = 44.0` px favicon-only strip with clickable tab icons, active-tab indicator, and the sidebar toggle at the top.
   - Command palette: `COMMAND_PALETTE_WIDTH = 560.0` px, top offset `72.0` px.
-  - CEF Child Viewport Rect: `x = rail_width`, `y = 0`, `width = logical_window_width - rail_width`, `height = logical_window_height`.
+  - Top HUD: `TOP_HUD_HEIGHT = 44.0` px spanning the content area right of the rail.
+  - Docked DevTools HUD: `DEVTOOLS_DEFAULT_HEIGHT = 320.0` px panel (including `DEVTOOLS_HEADER_HEIGHT = 32.0` px header), minimum `DEVTOOLS_MIN_HEIGHT = 140.0` px, with close, pop-out, and drag resize controls; pop-out reopens DevTools at 960x720.
+  - CEF Child Viewport Rect: `x = rail_width`, `y = TOP_HUD_HEIGHT`, `width = logical_window_width - rail_width`, `height = logical_window_height - TOP_HUD_HEIGHT - (devtools_open ? devtools_height : 0)`.
+  - Settings dialog: native modal card centered in the shared transparent overlay window; the page stays visible behind it and preferences/workspace edits autosave.
   - macOS `NSView` frames use these logical values directly. CEF `WindowInfo.bounds` on Windows and Linux is in physical pixels, as are the Windows `HWND` and X11 APIs, so convert the logical rect with `scale_factor`.
-  - While the command palette is open, show it in a transparent, always-on-top native overlay window so the page stays visible behind it; primary clicks outside the palette card dismiss the overlay and the browser keeps running. Rail tooltips use a separate transparent, click-through native overlay so they render above the page beside the hovered row without blocking page input.
-  - Rail icons use the Material Symbols icon font pinned to the egui 0.38-compatible release.
+  - While the command palette or workspace dropdown is open, show it in a transparent, always-on-top native overlay window so the page stays visible behind it; primary clicks outside the card dismiss the overlay and the browser keeps running. Rail/top HUD tooltips use a separate transparent, click-through native overlay so they render above the page beside the hovered control without blocking page input.
+  - Rail and HUD icons use the Material Symbols icon font pinned to the egui 0.38-compatible release.
 - **UI Elements in `egui`:**
-  - **Vertical Workspace Rail:** Collapsible left rail with workspace label, Command button, New tab, vertically scrollable tabs (title, loading/hibernated badge, middle-click close, plus a hover-only × button on the row right in expanded mode and top-right in collapsed mode), shield badge, RAM readout, and Hibernate All button. Rail tooltips are visible in both modes, use high-contrast text, and render above the page beside the hovered row via a click-through overlay.
+  - **Vertical Workspace Rail:** Collapsible left rail containing only the sidebar toggle at its top and pinned/regular tabs (title, loading/hibernated badge, middle-click close, plus a hover-only × button on the row right in expanded mode and top-right in collapsed mode), with New tab after the last tab in both modes. Rail tooltips are visible in both modes, use high-contrast text, and render above the page beside the hovered row via a click-through overlay.
+  - **Top HUD:** Workspace dropdown with inline normalized creation and Incognito entry, back/forward/reload controls disabled when unavailable, framed URL field with bookmark/copy actions, blocked-ads shield icon (tooltip `"{n} ads blocked"`, no numeric badge), RAM status icon (value in tooltip), and Hibernate/Downloads/Settings buttons. Workspace creation and editing show each Material workspace icon beside its label and paint colour swatches natively (with a check mark on the selection).
+  - **Workspace-coloured theme:** the active workspace colour tints the entire native chrome palette; there is no live OS theme awareness. OS light/dark is read once at startup only to choose the default light or dark palette polarity.
+  - **Docked DevTools HUD:** Bottom panel with resize handle, close, and pop-out; macOS docks CEF's Chrome-style DevTools NSWindow as a child window below the reserved header while the page shrinks above the panel (other platforms open DevTools in its own window).
+  - **Settings dialog:** Centered modal card in the shared transparent overlay with General, Workspaces, and Import / Export tabs, Done/Escape/outside-click dismissal; preferences emit `ApplyPreferences` immediately and workspace edits emit `UpdateWorkspace` on blur/Enter/leave or immediately for icon/accent, with no Save button.
   - **Floating Command Palette:** `Cmd/Ctrl+K` or `Cmd/Ctrl+L` opens a centered command bar in a transparent overlay window with tab search, address/search resolution, keyboard selection (`↑`/`↓`, `Enter`, `Esc`), quick actions, immediate input focus, and click-outside dismissal.
   - **Website Notifications:** The Web Notification API permission prompt uses the shared native modal surface. Notifications render in a small always-on-top clickable window so activating a card focuses the source tab and dispatches `click`, while dismissal dispatches `close`. Incognito decisions stay in memory; normal-space decisions persist in `site_permissions`.
   - **Omnibox Resolution:**
