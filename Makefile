@@ -23,9 +23,11 @@ watch:
 
 check:
 	cargo check --bins
+	cargo check --lib
 
 test:
 	cargo test --bins
+	cargo test --lib
 
 fmt:
 	cargo fmt --all
@@ -33,7 +35,9 @@ fmt:
 lint:
 	cargo fmt --all -- --check
 	cargo check --bins
+	cargo check --lib
 	cargo test --bins
+	cargo test --lib
 
 build: check test
 
@@ -45,31 +49,19 @@ build-windows:
 		CEF_PATH="$(WINDOWS_CEF_PATH)" \
 		RUSTFLAGS="$${RUSTFLAGS:-} -C target-feature=+crt-static" \
 		cargo xwin build --release --target $(WINDOWS_TARGET)
+	cp "$(WINDOWS_RELEASE_DIR)/kasumi_browser_client.dll" "$(WINDOWS_RELEASE_DIR)/kasumi-browser.dll"
 
 windows-staging: build-windows
-	rm -rf $(WINDOWS_STAGING_DIR)
-	mkdir -p $(WINDOWS_STAGING_DIR)/assets/icons/windows
-	cp $(WINDOWS_RELEASE_DIR)/kasumi-browser.exe $(WINDOWS_STAGING_DIR)/
-	cp $(WINDOWS_RELEASE_DIR)/libcef.dll $(WINDOWS_STAGING_DIR)/
-	cp $(WINDOWS_RELEASE_DIR)/chrome_elf.dll $(WINDOWS_STAGING_DIR)/
-	cp $(WINDOWS_RELEASE_DIR)/*.pak $(WINDOWS_STAGING_DIR)/
-	cp $(WINDOWS_RELEASE_DIR)/icudtl.dat $(WINDOWS_STAGING_DIR)/
-	cp $(WINDOWS_RELEASE_DIR)/v8_context_snapshot.bin $(WINDOWS_STAGING_DIR)/
-	cp $(WINDOWS_RELEASE_DIR)/d3dcompiler_47.dll $(WINDOWS_STAGING_DIR)/
-	cp $(WINDOWS_RELEASE_DIR)/vulkan-1.dll $(WINDOWS_STAGING_DIR)/
-	cp $(WINDOWS_RELEASE_DIR)/vk_swiftshader.dll $(WINDOWS_STAGING_DIR)/
-	cp $(WINDOWS_RELEASE_DIR)/vk_swiftshader_icd.json $(WINDOWS_STAGING_DIR)/
-	cp $(WINDOWS_RELEASE_DIR)/dxcompiler.dll $(WINDOWS_STAGING_DIR)/
-	cp -r $(WINDOWS_RELEASE_DIR)/locales $(WINDOWS_STAGING_DIR)/
-	cp assets/icons/windows/kasumi-browser.ico $(WINDOWS_STAGING_DIR)/assets/icons/windows/
-	@if [ -d assets/filters ]; then \
-		mkdir -p $(WINDOWS_STAGING_DIR)/assets/filters; \
-		cp -R assets/filters/. $(WINDOWS_STAGING_DIR)/assets/filters/; \
-	fi
+	PATH="$(LLVM_BIN):$$PATH" \
+		bash scripts/stage-windows.sh "$(WINDOWS_RELEASE_DIR)" "$(WINDOWS_STAGING_DIR)"
 
 windows-installer:
 	@test -f "$(WINDOWS_STAGING_DIR)/kasumi-browser.exe" || { \
-		echo "error: $(WINDOWS_STAGING_DIR) is missing; run 'make windows-staging' first" >&2; \
+		echo "error: $(WINDOWS_STAGING_DIR)/kasumi-browser.exe is missing; run 'make windows-staging' first" >&2; \
+		exit 1; \
+	}
+	@test -f "$(WINDOWS_STAGING_DIR)/kasumi-browser.dll" || { \
+		echo "error: $(WINDOWS_STAGING_DIR)/kasumi-browser.dll is missing; run 'make windows-staging' first" >&2; \
 		exit 1; \
 	}
 	@test -n "$(VERSION)" || { echo "error: could not read version from Cargo.toml" >&2; exit 1; }
@@ -90,8 +82,8 @@ help:
 	@echo "  make dev          Build and run in debug mode (RUST_LOG=info)"
 	@echo "  make dev-release  Build and run in release mode"
 	@echo "  make watch        Auto-restart on source changes (needs cargo-watch)"
-	@echo "  make check        cargo check --bins"
-	@echo "  make test         Run unit tests"
+	@echo "  make check        cargo check --bins and cargo check --lib"
+	@echo "  make test         Run bin and lib unit tests"
 	@echo "  make fmt          Format all Rust sources"
 	@echo "  make lint         Verify formatting, check, and test"
 	@echo "  make build        Run checks and tests"

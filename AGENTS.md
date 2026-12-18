@@ -27,7 +27,7 @@ Every single commit must honor three non-negotiable engineering goals:
 ## 2. Strict AI Agent Guardrails (DO NOT VIOLATE)
 
 ### 2.1 Rust + CEF FFI & Lifecycle Rules
-1. **`mimalloc` First:** `#[global_allocator] static GLOBAL: MiMalloc = MiMalloc;` MUST appear at the top of `src/main.rs`.
+1. **`mimalloc` First:** `#[global_allocator] static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;` MUST live in the library crate root `src/lib.rs` (shared by the thin `src/main.rs` binary and the Windows client DLL).
 2. **macOS Dynamic Library Loader:** On `#[cfg(target_os = "macos")]`, `cef::library_loader::LibraryLoader` MUST load the CEF framework at the very start of `main()` before `cef::args::Args` or `cef::execute_process()` is called. **Helper sandbox exception:** helper subprocesses (`--type=<value>`) MUST initialize `libcef_sandbox.dylib` through a fallible dlopen/dlsym wrapper before loading the CEF framework, keep the sandbox context alive through `cef::execute_process()`, and destroy it before exiting. The main process skips helper sandbox initialization, preflights the sandbox dylib before `cef::initialize()`, and loads the framework before `cef::execute_process()`. Any missing sandbox artifact or failed initialization logs an error and exits nonzero before the UI loop; never fall back to `no_sandbox = 1` or add sandbox-disabling switches.
 3. **Subprocess Fork Trap:** Chromium spawns renderer, GPU, and utility subprocesses by re-executing the main binary with `--type=...`. `cef::execute_process()` MUST run before initializing `winit`, `tokio`, `wgpu`, or `rusqlite`. If `exit_code >= 0`, call `std::process::exit(exit_code)` immediately.
 4. **Never Block Chromium Threads:** CEF executes callbacks on `TID_UI`, `TID_IO`, and `TID_FILE`.
@@ -35,6 +35,7 @@ Every single commit must honor three non-negotiable engineering goals:
    - **REQUIRED:** Send events from CEF callbacks to the main Rust thread using lock-free `crossbeam_channel::Sender<BrowserEvent>`. Send database writes to a background worker using `tokio::sync::mpsc::UnboundedSender<DbCommand>`.
 5. **No `Arc<Mutex<Browser>>` Shared Across FFI:** Store `cef::Browser` handles exclusively on the main UI thread inside `TabManager`. Control them via messages/commands, never shared locks.
 6. **Clean Shutdown Sequence:** Close all active `BrowserHost` instances and flush SQLite WAL before exiting the winit loop. On macOS, disable the main-thread CEF pump timer, call `cef::shutdown()` from `about_to_wait` while winit's run-loop observers are still alive, and ignore reentrant `about_to_wait` ticks raised by CEF's NSApp pump. `on_before_close` may be delivered during `cef::shutdown()`; never call CEF message-loop work or shutdown from a `window_event` handler.
+7. **Windows Bootstrap DLL Entry:** The packaged Windows client builds as `kasumi-browser.dll` exporting `RunWinMain` (from `src/windows_entry.rs`); CEF's `bootstrap.exe` is staged as `kasumi-browser.exe` beside it. Forward the bootstrap-provided `sandbox_info` into both `cef::execute_process()` and `cef::initialize()`, keep `browser_subprocess_path` unset on Windows, and fail closed with a logged error and nonzero exit before the UI loop when sandbox information or artifacts are missing. Never launch the direct binary or retry unsandboxed.
 
 ### 2.2 Code Quality & Rust Best Practices
 - **No `.unwrap()` or `.expect()` in runtime/FFI paths:** Handle missing `Option`s or FFI errors gracefully with `tracing::warn!` / `tracing::error!`.
@@ -59,8 +60,12 @@ Use these exact crate versions and release profile settings:
 ```toml
 [package]
 name = "kasumi-browser"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2021"
+
+[lib]
+name = "kasumi_browser_client"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # CEF safe bindings (v158.x; auto-fetches matching CEF binary if CEF_PATH is unset)
@@ -102,7 +107,7 @@ pollster = "1"
 
 # Platform-specific child window positioning (HWND / NSView / X11)
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -133,7 +138,9 @@ kasumi-browser/
 ├── assets/
 │   └── filters/                  # EasyList / EasyPrivacy filter files (or fallback starter rules)
 └── src/
-    ├── main.rs                   # MiMalloc, CEF execute_process(), initialize(), winit loop, shutdown()
+    ├── lib.rs                    # MiMalloc, runtime run(), CEF execute_process(), initialize(), winit loop, shutdown()
+    ├── main.rs                   # Thin binary entry calling kasumi_browser_client::run(null)
+    ├── windows_entry.rs          # Windows-only RunWinMain export forwarding bootstrap sandbox_info
     ├── config.rs                 # Constants & user config (RAM thresholds, idle timeouts, search URL)
     ├── events.rs                 # BrowserEvent (CEF -> UI) & UiAction (UI -> TabManager) enums
     ├── app/

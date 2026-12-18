@@ -48,6 +48,9 @@ fn main() {
     if target_os != "windows" && !target_triple.contains("windows") {
         return;
     }
+    // cargo-xwin's MSVC CRT libraries reference build-machine PDB paths that
+    // are not present; suppress the resulting non-fatal LNK4099 noise.
+    println!("cargo:rustc-link-arg=/ignore:4099");
 
     let Some(out_dir) = env::var_os("OUT_DIR") else {
         return;
@@ -63,7 +66,7 @@ fn main() {
     let rc_path = out_dir.join("kasumi-browser.rc");
     let res_path = out_dir.join("kasumi-browser.res");
     let escaped_icon = icon.to_string_lossy().replace('\\', "\\\\");
-    if let Err(error) = fs::write(&rc_path, format!("1 ICON \"{escaped_icon}\"\n")) {
+    if let Err(error) = fs::write(&rc_path, format!("32512 ICON \"{escaped_icon}\"\n")) {
         eprintln!("Failed to write Windows icon resource script: {error}");
         return;
     }
@@ -124,6 +127,10 @@ fn main() {
             "cargo:rustc-link-arg-bin=kasumi-browser={}",
             res_path.display()
         );
+        // The Windows client is the module that creates the winit window, so
+        // winit resolves `Icon::from_resource` against the DLL image; embed
+        // the same resource group (32512) into the cdylib target as well.
+        println!("cargo:rustc-link-arg-cdylib={}", res_path.display());
     } else if failures.is_empty() {
         eprintln!("No Windows resource compiler found; building without an embedded icon");
     } else {

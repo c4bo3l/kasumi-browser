@@ -1,6 +1,6 @@
 use super::{
-    apply_sandbox_settings, is_helper_process_args, is_main_browser_process, BROWSER_SWITCHES,
-    BROWSER_VALUE_SWITCHES,
+    apply_sandbox_settings, apply_windows_settings, is_helper_process_args,
+    is_main_browser_process, BROWSER_SWITCHES, BROWSER_VALUE_SWITCHES,
 };
 use std::collections::HashSet;
 
@@ -82,6 +82,44 @@ fn sandbox_settings_keep_no_sandbox_zero() {
     let mut default_settings = cef::Settings::default();
     apply_sandbox_settings(&mut default_settings);
     assert_eq!(default_settings.no_sandbox, 0);
+}
+
+#[test]
+fn windows_settings_clear_subprocess_path_and_keep_multithreaded_message_loop() {
+    let mut settings = cef::Settings::default();
+    settings.no_sandbox = 1;
+    // Use a borrowed CEF string so this settings-only test never calls into
+    // the unloaded libcef string helpers.
+    let mut wide: [u16; 4] = [b'C' as u16, b':' as u16, b'\\' as u16, b'x' as u16];
+    let borrowed = cef::sys::_cef_string_utf16_t {
+        str_: wide.as_mut_ptr(),
+        length: wide.len(),
+        dtor: None,
+    };
+    settings.browser_subprocess_path = cef::CefString::from(borrowed);
+    assert!(settings.browser_subprocess_path.as_slice().is_some());
+    settings.external_message_pump = 1;
+    settings.multi_threaded_message_loop = 0;
+
+    apply_sandbox_settings(&mut settings);
+    apply_windows_settings(&mut settings);
+
+    assert_eq!(settings.no_sandbox, 0);
+    assert_eq!(settings.external_message_pump, 0);
+    assert_eq!(settings.multi_threaded_message_loop, 1);
+    assert!(
+        settings.browser_subprocess_path.as_slice().is_none(),
+        "Windows sandboxed bootstrap must not set browser_subprocess_path"
+    );
+
+    let mut default_settings = cef::Settings::default();
+    apply_windows_settings(&mut default_settings);
+    assert_eq!(default_settings.external_message_pump, 0);
+    assert_eq!(default_settings.multi_threaded_message_loop, 1);
+    assert!(default_settings
+        .browser_subprocess_path
+        .as_slice()
+        .is_none());
 }
 
 #[test]
