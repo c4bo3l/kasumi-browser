@@ -138,49 +138,289 @@ fn add_capture_usage_keys(contents: &str) -> String {
     )
 }
 
-/// Sign the generated app. Ad-hoc signing is the development default because
-/// macOS will not reliably present Camera/Microphone TCC prompts for an
-/// unsigned bundle. Set `CODESIGN_IDENTITY` to a Developer ID Application
-/// identity for release signing; the camera/audio entitlements are added for
-/// hardened-runtime builds.
+#[cfg(any(target_os = "macos", test))]
+const BUNDLE_MAIN_ENTITLEMENTS: &str = "assets/macos/KasumiBrowser.entitlements";
+#[cfg(any(target_os = "macos", test))]
+const HELPER_ALLOW_JIT_ENTITLEMENTS: &str = "assets/macos/KasumiHelperAllowJit.entitlements";
+#[cfg(any(target_os = "macos", test))]
+const HELPER_EMPTY_ENTITLEMENTS: &str = "assets/macos/KasumiHelper.entitlements";
+#[cfg(any(target_os = "macos", test))]
+const CEF_FRAMEWORK_NAME: &str = "Chromium Embedded Framework.framework";
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperRole {
+    Gpu,
+    Renderer,
+    Plugin,
+    Alerts,
+    Generic,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl HelperRole {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Gpu => "Helper (GPU)",
+            Self::Renderer => "Helper (Renderer)",
+            Self::Plugin => "Helper (Plugin)",
+            Self::Alerts => "Helper (Alerts)",
+            Self::Generic => "Helper",
+        }
+    }
+
+    fn entitlements_file(self) -> &'static str {
+        match self {
+            Self::Gpu | Self::Renderer => HELPER_ALLOW_JIT_ENTITLEMENTS,
+            Self::Plugin | Self::Alerts | Self::Generic => HELPER_EMPTY_ENTITLEMENTS,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const HELPER_SIGN_ORDER: &[HelperRole] = &[
+    HelperRole::Gpu,
+    HelperRole::Renderer,
+    HelperRole::Plugin,
+    HelperRole::Alerts,
+    HelperRole::Generic,
+];
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SignTargetKind {
+    FrameworkLibrary,
+    FrameworkBundle,
+    Helper(HelperRole),
+    MainApp,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SignTarget {
+    path: std::path::PathBuf,
+    entitlements: Option<std::path::PathBuf>,
+    kind: SignTargetKind,
+}
+
+/// True for files carrying a Mach-O magic number (thin or fat, either byte
+/// order). The framework `Libraries` directory also contains a JSON Vulkan ICD
+/// file that codesign does not sign.
+#[cfg(any(target_os = "macos", test))]
+fn is_macho_file(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(
+        u32::from_be_bytes(magic),
+        0xfeed_face
+            | 0xfeed_facf
+            | 0xcefa_edfe
+            | 0xcffa_edfe
+            | 0xcafe_babe
+            | 0xcafe_babf
+            | 0xbeba_feca
+            | 0xbfba_feca
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn framework_library_macho_files(
+    framework_dir: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let libraries = framework_dir.join("Libraries");
+    let entries = std::fs::read_dir(&libraries).map_err(|error| {
+        format!(
+            "cannot read CEF framework Libraries directory {}: {error}",
+            libraries.display()
+        )
+    })?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| format!("cannot read entry in {}: {error}", libraries.display()))?;
+        let path = entry.path();
+        if path.is_file() && is_macho_file(&path) {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Build the inside-out signing plan: framework Libraries Mach-O files, the
+/// framework bundle, each helper app with its role entitlements, then the main
+/// app with its camera/audio-input entitlements.
+#[cfg(any(target_os = "macos", test))]
+fn signing_plan(
+    bundle_path: &std::path::Path,
+    manifest_dir: &std::path::Path,
+) -> Result<Vec<SignTarget>, String> {
+    let main_name = bundle_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .ok_or_else(|| format!("cannot derive app name from {}", bundle_path.display()))?;
+    let frameworks_dir = bundle_path.join("Contents/Frameworks");
+    let framework_bundle = frameworks_dir.join(CEF_FRAMEWORK_NAME);
+    let framework_binary = framework_bundle.join("Chromium Embedded Framework");
+    if !framework_binary.is_file() {
+        return Err(format!(
+            "CEF framework binary is missing: {}",
+            framework_binary.display()
+        ));
+    }
+
+    let mut targets = Vec::new();
+    for library in framework_library_macho_files(&framework_bundle)? {
+        targets.push(SignTarget {
+            path: library,
+            entitlements: None,
+            kind: SignTargetKind::FrameworkLibrary,
+        });
+    }
+    targets.push(SignTarget {
+        path: framework_bundle,
+        entitlements: None,
+        kind: SignTargetKind::FrameworkBundle,
+    });
+
+    for role in HELPER_SIGN_ORDER {
+        let helper_app = frameworks_dir.join(format!("{main_name} {}.app", role.suffix()));
+        if !helper_app.is_dir() {
+            return Err(format!(
+                "CEF helper app is missing: {}",
+                helper_app.display()
+            ));
+        }
+        let entitlements = manifest_dir.join(role.entitlements_file());
+        if !entitlements.is_file() {
+            return Err(format!(
+                "helper entitlements file is missing: {}",
+                entitlements.display()
+            ));
+        }
+        targets.push(SignTarget {
+            path: helper_app,
+            entitlements: Some(entitlements),
+            kind: SignTargetKind::Helper(*role),
+        });
+    }
+
+    let main_entitlements = manifest_dir.join(BUNDLE_MAIN_ENTITLEMENTS);
+    if !main_entitlements.is_file() {
+        return Err(format!(
+            "main app entitlements file is missing: {}",
+            main_entitlements.display()
+        ));
+    }
+    targets.push(SignTarget {
+        path: bundle_path.to_path_buf(),
+        entitlements: Some(main_entitlements),
+        kind: SignTargetKind::MainApp,
+    });
+
+    Ok(targets)
+}
+
+/// Targets checked with `codesign --verify --deep --strict`: the main app and
+/// every helper bundle. Framework libraries are covered by the app's deep
+/// verification and were signed first.
+#[cfg(any(target_os = "macos", test))]
+fn verification_targets(targets: &[SignTarget]) -> impl Iterator<Item = &SignTarget> {
+    targets.iter().filter(|target| {
+        matches!(
+            target.kind,
+            SignTargetKind::MainApp | SignTargetKind::Helper(_)
+        )
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn codesign_sign_args(
+    identity: Option<&str>,
+    entitlements: Option<&std::path::Path>,
+    target: &std::path::Path,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--force".into(),
+        "--sign".into(),
+        identity.unwrap_or("-").into(),
+    ];
+    if identity.is_some() {
+        args.push("--options".into());
+        args.push("runtime".into());
+        args.push("--timestamp".into());
+    }
+    if let Some(entitlements) = entitlements {
+        args.push("--entitlements".into());
+        args.push(entitlements.as_os_str().to_os_string());
+    }
+    args.push(target.as_os_str().to_os_string());
+    args
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn codesign_verify_args(target: &std::path::Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "--verify".into(),
+        "--deep".into(),
+        "--strict".into(),
+        target.as_os_str().to_os_string(),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn run_codesign(args: &[std::ffi::OsString], action: &str) -> Result<(), String> {
+    let output = std::process::Command::new("codesign")
+        .args(args)
+        .output()
+        .map_err(|error| format!("failed to run codesign for {action}: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "codesign {action} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// Sign the generated app inside-out without `--deep`. Ad-hoc signing is the
+/// development default; per-role entitlements always apply. Set
+/// `CODESIGN_IDENTITY` to a Developer ID Application identity to add hardened
+/// runtime and secure timestamps for release signing. Any signing or
+/// verification failure aborts the bundle.
 #[cfg(target_os = "macos")]
 fn sign_bundle(bundle_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let identity = std::env::var("CODESIGN_IDENTITY")
         .ok()
         .filter(|value| !value.trim().is_empty());
     let signer = identity.as_deref().unwrap_or("-");
+    let label = if identity.is_some() { signer } else { "ad-hoc" };
+    let targets = signing_plan(bundle_path, &manifest_dir)?;
 
-    let mut command = std::process::Command::new("codesign");
-    command
-        .arg("--force")
-        .arg("--deep")
-        .arg("--sign")
-        .arg(signer);
-
-    if identity.is_some() {
-        command.arg("--options").arg("runtime");
-        command.arg("--timestamp");
-        let entitlements = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/macos/KasumiBrowser.entitlements");
-        if entitlements.is_file() {
-            command.arg("--entitlements").arg(entitlements);
-        }
+    for target in &targets {
+        let args = codesign_sign_args(
+            identity.as_deref(),
+            target.entitlements.as_deref(),
+            &target.path,
+        );
+        println!("Signing {} as {}...", target.path.display(), label);
+        run_codesign(&args, &format!("signing {}", target.path.display()))?;
     }
 
-    command.arg(bundle_path);
-    println!(
-        "Signing {} as {}...",
-        bundle_path.display(),
-        if identity.is_some() { signer } else { "ad-hoc" }
-    );
-    let output = command.output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "codesign failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
+    for target in verification_targets(&targets) {
+        let args = codesign_verify_args(&target.path);
+        run_codesign(&args, &format!("verifying {}", target.path.display()))?;
     }
+    println!("Verified code signatures for the app and all helpers");
     Ok(())
 }
 

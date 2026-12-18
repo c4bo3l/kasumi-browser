@@ -17,7 +17,10 @@ use winit::keyboard::NamedKey;
 
 #[cfg(target_os = "macos")]
 use {
-    super::native_shortcuts::shortcut_from_parts, super::resolve_dev_cef_framework_dir,
+    super::dev_staged_framework_dir, super::ensure_dev_staged_framework,
+    super::macos_sandbox::validate as validate_macos_sandbox_dylib,
+    super::native_shortcuts::shortcut_from_parts, super::neutralize_mac_occlusion_updates,
+    super::resolve_dev_cef_framework_dir, super::resolve_macos_sandbox_dylib,
     objc2_app_kit::NSEventModifierFlags as Flags,
 };
 
@@ -732,6 +735,134 @@ fn dev_cef_framework_picks_highest_versioned_distribution_and_flat_fallback() {
     assert_eq!(
         resolve_dev_cef_framework_dir(&repo, Some(fixture.join("missing-cef"))),
         Some(flat)
+    );
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_sandbox_dylib_resolves_bundled_main_and_helper_paths() {
+    let fixture = cef_resolver_fixture("sandbox-bundle");
+    let app = fixture.join("KasumiBrowser.app");
+    let framework = app.join("Contents/Frameworks/Chromium Embedded Framework.framework");
+    let dylib = framework.join("Libraries/libcef_sandbox.dylib");
+    assert!(std::fs::create_dir_all(dylib.parent().expect("libraries dir")).is_ok());
+    assert!(std::fs::write(&dylib, b"fixture").is_ok());
+
+    let main_exe = app.join("Contents/MacOS/kasumi-browser");
+    let helper_exe = app.join(
+        "Contents/Frameworks/kasumi-browser Helper (Renderer).app/Contents/MacOS/kasumi-browser Helper (Renderer)",
+    );
+    assert_eq!(
+        resolve_macos_sandbox_dylib(&main_exe, false, None),
+        Ok(dylib.clone())
+    );
+    assert_eq!(
+        resolve_macos_sandbox_dylib(&helper_exe, true, None),
+        Ok(dylib)
+    );
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_sandbox_dylib_resolves_dev_framework_and_fails_closed() {
+    let fixture = cef_resolver_fixture("sandbox-dev");
+    let dev_exe = fixture.join("target/debug/kasumi-browser");
+    let framework = fixture
+        .join(".cef/cef_macos_x86_64/158.0.7/cef_macos_x86_64")
+        .join("Chromium Embedded Framework.framework");
+    let dylib = framework.join("Libraries/libcef_sandbox.dylib");
+    assert!(std::fs::create_dir_all(dylib.parent().expect("libraries dir")).is_ok());
+    assert!(std::fs::write(&dylib, b"fixture").is_ok());
+
+    assert_eq!(
+        resolve_macos_sandbox_dylib(&dev_exe, true, Some(&framework)),
+        Ok(dylib)
+    );
+    assert_eq!(
+        resolve_macos_sandbox_dylib(&dev_exe, false, Some(&framework)),
+        Ok(framework.join("Libraries/libcef_sandbox.dylib"))
+    );
+    assert!(resolve_macos_sandbox_dylib(&dev_exe, true, None).is_err());
+
+    let empty_framework = fixture.join("empty.framework");
+    assert!(std::fs::create_dir_all(&empty_framework).is_ok());
+    assert!(resolve_macos_sandbox_dylib(&dev_exe, true, Some(&empty_framework)).is_err());
+
+    // A bundled executable with a missing sandbox dylib must fail even when a
+    // development framework is available; there is no fallback artifact.
+    let bundled_main = fixture.join("Bundle.app/Contents/MacOS/kasumi-browser");
+    let bundled_helper =
+        fixture.join("Bundle.app/Contents/Frameworks/Helper.app/Contents/MacOS/kasumi-browser");
+    assert!(resolve_macos_sandbox_dylib(&bundled_main, false, Some(&framework)).is_err());
+    assert!(resolve_macos_sandbox_dylib(&bundled_helper, true, Some(&framework)).is_err());
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_occlusion_neutralization_is_safe_before_cef_loads() {
+    neutralize_mac_occlusion_updates();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_sandbox_dylib_validation_rejects_corrupt_artifacts() {
+    let fixture = cef_resolver_fixture("sandbox-corrupt");
+    assert!(std::fs::create_dir_all(&fixture).is_ok());
+    let corrupt = fixture.join("libcef_sandbox.dylib");
+    assert!(std::fs::write(&corrupt, b"not a mach-o").is_ok());
+
+    assert!(validate_macos_sandbox_dylib(&corrupt).is_err());
+    assert!(validate_macos_sandbox_dylib(&fixture.join("missing.dylib")).is_err());
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_dev_framework_stages_beside_unbundled_executable() {
+    let fixture = cef_resolver_fixture("dev-stage");
+    let exe = fixture.join("target/release/kasumi-browser");
+    let source = fixture
+        .join(".cef/cef_macos_x86_64/158.0.7/cef_macos_x86_64")
+        .join("Chromium Embedded Framework.framework");
+    let binary = source.join("Chromium Embedded Framework");
+    let dylib = source.join("Libraries/libcef_sandbox.dylib");
+    assert!(std::fs::create_dir_all(dylib.parent().expect("libraries dir")).is_ok());
+    assert!(std::fs::write(&binary, b"framework-v1").is_ok());
+    assert!(std::fs::write(&dylib, b"dylib-v1").is_ok());
+
+    let staged = ensure_dev_staged_framework(&exe, &source).expect("stage dev framework");
+    assert_eq!(
+        staged,
+        fixture.join("target/release/devcef/Chromium Embedded Framework.framework")
+    );
+    assert_eq!(dev_staged_framework_dir(&exe), Some(staged.clone()));
+    assert_eq!(
+        std::fs::read(staged.join("Chromium Embedded Framework")).expect("staged binary"),
+        b"framework-v1"
+    );
+    assert_eq!(
+        std::fs::read(staged.join("Libraries/libcef_sandbox.dylib")).expect("staged dylib"),
+        b"dylib-v1"
+    );
+
+    let staged_again = ensure_dev_staged_framework(&exe, &source).expect("reuse staged framework");
+    assert_eq!(staged_again, staged);
+
+    assert!(std::fs::write(&binary, b"framework-v2-updated").is_ok());
+    let restaged = ensure_dev_staged_framework(&exe, &source).expect("restage updated framework");
+    assert_eq!(restaged, staged);
+    assert_eq!(
+        std::fs::read(staged.join("Chromium Embedded Framework")).expect("restaged binary"),
+        b"framework-v2-updated"
+    );
+
+    let incomplete = fixture.join("incomplete.framework");
+    assert!(std::fs::create_dir_all(&incomplete).is_ok());
+    assert!(
+        ensure_dev_staged_framework(&fixture.join("other/kasumi-browser"), &incomplete).is_err()
     );
     let _ = std::fs::remove_dir_all(&fixture);
 }

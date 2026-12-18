@@ -4,6 +4,38 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.19.0 — Unreleased
+
+### Security
+
+- Re-enabled CEF's sandbox on macOS and set `Settings.no_sandbox = 0` on every target through `apply_sandbox_settings`; removed the `no-sandbox`, `disable-gpu-sandbox`, and `in-process-gpu` switches and added unit tests that fail if they return. There is no unsandboxed retry or fallback path.
+- macOS helper subprocesses (`--type=<value>`) now resolve `libcef_sandbox.dylib` from the app bundle (or the development CEF framework) and initialize the sandbox through a fallible `dlopen`/`dlsym` wrapper before loading the CEF framework. The context stays alive through `cef::execute_process()` and is destroyed explicitly before exit. Main processes skip helper initialization, keep framework-first startup with the helper-aware framework resolver, and preflight the sandbox dylib before `cef::initialize()`. Missing or corrupt artifacts log an error and exit 1 before the UI loop. Unbundled development launches stage the framework into `target/<profile>/devcef/` (APFS clone, reused until the source changes) so sandboxed dev helpers load it from the executable directory instead of the blocked repository `.cef` path; bundled builds keep using the in-bundle framework.
+- macOS bundle signing is now inside-out without `--deep`: framework `Libraries` Mach-O files (skipping the JSON Vulkan ICD) → framework bundle → five helper apps with per-role entitlements → main app. `KasumiHelperAllowJit.entitlements` grants `com.apple.security.cs.allow-jit` only to the Renderer and GPU helpers; `KasumiHelper.entitlements` is an empty dictionary for the generic, Alerts, and Plugin helpers; the main app keeps camera and audio-input entitlements. Entitlements always apply (ad-hoc by default), `CODESIGN_IDENTITY` adds hardened runtime and timestamps, any signing error aborts, and the app plus every helper are verified with `codesign --verify --deep --strict`.
+
+### Changed
+
+- Bumped the package, bundle, canonical spec, docs, and installer default version from `0.18.2` to `0.19.0`.
+- Recorded the macOS helper sandbox-before-framework exception in `AGENTS.md` section 2.1.2 and documented sandbox, signing, entitlement, verification, and remaining Windows/Linux work in `README.md`.
+- Added unit tests for forbidden switches, `no_sandbox = 0`, helper argument detection, macOS sandbox dylib path resolution (bundled, dev, and fail-closed cases), dev framework staging, occlusion-update neutralization, signing order, codesign arguments, entitlement mapping, and verification targets.
+
+### Fixed
+
+- Fixed the macOS close crash (`EXC_BAD_ACCESS` from `WebContentsOcclusionCheckerMac performOcclusionStateUpdates` via `__NSFireDelayedPerform`): pending occlusion-update delayed performs are cancelled and the checker callback is neutralized around `cef::shutdown()` so AppKit teardown cannot invoke Chromium's destroyed content client.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo check --bins`
+- `cargo test --bins`
+- `make bundle` (inside-out signing and strict verification)
+- Manual HITL macOS smoke (page, WebGL, video, and helper process inspection) remains to be recorded.
+
+### Deferred
+
+- Windows sandbox bootstrap executable/client DLL staging and Linux `chrome-sandbox`/user-namespace layout remain separate follow-up stories; both fail closed until staged.
+
+---
+
 ## v0.18.2 — Unreleased
 
 ### Security

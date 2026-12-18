@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.18.2**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.19.0**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -72,7 +72,8 @@ Current version: **0.18.2**. Version bumps land in release PRs and become offici
 ### Packaging and developer workflow
 
 - **Native app icons** for macOS, Windows, and Linux, with the bundled macOS app resolving the icon in Finder and the Dock.
-- **macOS bundle support** with camera, microphone, screen-recording, and system-audio usage descriptions, ad-hoc signing for local TCC prompts, and Developer ID/notarisation guidance for releases.
+- **Sandboxed CEF engine:** CEF's sandbox is enabled on every target (`Settings.no_sandbox = 0`) with no sandbox-disabling switches. On macOS, helper processes initialize `libcef_sandbox.dylib` before loading the CEF framework, and the bundle is signed inside-out with per-role entitlements and strict verification. Windows bootstrap/client DLL staging and the Linux `chrome-sandbox` layout remain follow-ups.
+- **macOS bundle support** with camera, microphone, screen-recording, and system-audio usage descriptions, ad-hoc inside-out signing with per-helper entitlements for local TCC prompts, and Developer ID/notarisation guidance for releases.
 - **Windows cross-build** from macOS via `make build-windows`, plus Authenticode signing instructions.
 - **Local launchers:** `./scripts/dev.sh` / `make dev` and `scripts\dev.bat`, with clean-cache, release, watch, and custom log-level options.
 - **Cross-platform PR CI** checks formatting, binaries, and unit tests on macOS 15 Intel, Windows, and Linux.
@@ -141,6 +142,8 @@ make clean                    # removes build output, target/cache, and target/c
 
 On Windows use `scripts\dev.bat` (`dev.bat --clean` also removes both `target\cache` and `target\cef_cache`).
 
+On macOS with the sandbox enabled, unbundled development launches (`scripts/dev.sh`, `make dev`, `cargo run`) automatically stage the CEF framework into `target/<profile>/devcef/` (an APFS clone reused until the source framework changes) so sandboxed helpers can load it from the executable directory; bundled builds use the framework inside the `.app`.
+
 ### Runtime data and cache paths
 
 - **Development builds** whose executable is inside the repository's `target/` directory store SQLite data in `target/kasumi_browser.db` and the CEF cache in `target/cache`.
@@ -158,7 +161,7 @@ Requires `cargo-xwin` and LLVM tools (`clang-cl`, `lld-link`, `llvm-lib`) on `PA
 make build-windows
 ```
 
-This writes `target/x86_64-pc-windows-msvc/release/kasumi-browser.exe` with the MSVC static C runtime (`+crt-static`), so the installer does not need a separately installed VCRUNTIME. Windows CEF continues to run with `no_sandbox = 1` because the sandbox bootstrap/library is not staged in this distribution.
+This writes `target/x86_64-pc-windows-msvc/release/kasumi-browser.exe` with the MSVC static C runtime (`+crt-static`), so the installer does not need a separately installed VCRUNTIME. CEF's sandbox is enabled on every target (`Settings.no_sandbox = 0` and no sandbox-disabling switches), so Windows staging still needs the CEF bootstrap executable (`bootstrap.exe` staged as `kasumi-browser.exe`) and a client DLL (`kasumi-browser.dll` exporting `RunWinMain` and forwarding the bootstrap `sandbox_info`, with `browser_subprocess_path` unset). Until that work lands, packaged Windows startup is expected to fail closed at CEF initialization rather than retrying unsandboxed.
 
 ### Windows installer (NSIS)
 
@@ -189,7 +192,7 @@ bundle-cef-app \
 open target/release/KasumiBrowser.app
 ```
 
-`cargo run --release --bin bundle` is the in-repo alternative; it writes `target/bundle/kasumi-browser.app`, includes the app icon from `assets/icons/mac/kasumi-browser.icns`, copies optional `assets/filters/*.txt` into `Contents/MacOS/assets/filters` when present, sets both `CFBundleIconFile` and `CFBundleIconName`, and adds camera, microphone, screen-recording, and system-audio usage descriptions to `Info.plist`.
+`cargo run --release --bin bundle` is the in-repo alternative; it writes `target/bundle/kasumi-browser.app`, includes the app icon from `assets/icons/mac/kasumi-browser.icns`, copies optional `assets/filters/*.txt` into `Contents/MacOS/assets/filters` when present, sets both `CFBundleIconFile` and `CFBundleIconName`, and adds camera, microphone, screen-recording, and system-audio usage descriptions to `Info.plist`. It then signs inside-out without `--deep` (framework `Libraries` Mach-O files, framework bundle, five helpers with role entitlements, main app) and verifies the app and every helper with `codesign --verify --deep --strict`. Startup fails closed: if the framework or `libcef_sandbox.dylib` is missing/corrupt or `cef_sandbox_initialize` fails, Kasumi logs an error and exits 1 before the UI loop.
 
 For WebRTC tests on macOS, launch the bundled app rather than the bare `target/release/kasumi-browser` binary from a terminal. macOS attributes TCC camera, microphone, screen, and system-audio permissions to the responsible app bundle; running the bare binary can make macOS prompt the terminal or IDE instead. Kasumi's Allow/Deny prompt records the origin decision, releases the CEF media request, and syncs Chromium's own camera/microphone content settings. `getDisplayMedia` opens Kasumi's native source picker because CEF Alloy cannot present Chrome's screen picker inside an embedded native child view on macOS. The chosen display or window is resolved through Chromium's legacy mandatory desktop-capture constraints, which carry the exact `DesktopMediaID` into CEF's media request. If macOS denies system-audio capture, Kasumi retries the share video-only so the selected display or window still works.
 
@@ -206,31 +209,49 @@ open target/bundle/kasumi-browser.app
 
 Sign after building and bundling. Never commit certificates or credentials.
 
-`make bundle` ad-hoc signs the generated app by default so macOS reliably shows Camera, Microphone, and Screen Recording TCC prompts during local testing. Ad-hoc signatures change on every rebuild, so re-grant permissions after replacing the bundle. For a stable release identity, set `CODESIGN_IDENTITY`:
+`make bundle` signs the generated app inside-out and applies entitlements even for the default ad-hoc identity, so macOS reliably shows Camera, Microphone, and Screen Recording TCC prompts during local testing. Ad-hoc signatures change on every rebuild, so re-grant permissions after replacing the bundle. For a stable release identity, set `CODESIGN_IDENTITY`:
 
 ```bash
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" make bundle
 ```
 
-That path uses hardened runtime, a secure timestamp, and `assets/macos/KasumiBrowser.entitlements` for camera/microphone access.
+That path adds hardened runtime (`--options runtime`) and a secure timestamp to every signing step. The bundle is signed in this order, aborting on the first error:
 
-**macOS:** install a Developer ID Application certificate and store notarization credentials with `xcrun notarytool store-credentials`. Sign nested CEF helpers/frameworks first, then the outer app, then notarize and staple:
+1. Mach-O files in `Chromium Embedded Framework.framework/Libraries` (JSON Vulkan ICD files are skipped), with no entitlements.
+2. The `Chromium Embedded Framework.framework` bundle, with no entitlements.
+3. The five helper apps with per-role entitlements:
+   - `Helper (Renderer)` and `Helper (GPU)`: `assets/macos/KasumiHelperAllowJit.entitlements` (`com.apple.security.cs.allow-jit` only).
+   - `Helper`, `Helper (Alerts)`, and `Helper (Plugin)`: `assets/macos/KasumiHelper.entitlements` (empty dictionary).
+4. The main app with `assets/macos/KasumiBrowser.entitlements` (camera and audio-input only).
+
+No step uses `--deep` for signing. After signing, the bundle build verifies the main app and every helper with `codesign --verify --deep --strict`.
 
 ```bash
-IDENTITY="Developer ID Application: Your Name (TEAMID)"
 APP="target/bundle/kasumi-browser.app"
-find "$APP" -type f -perm +111 -print0 | while IFS= read -r -d '' file; do
-  case "$file" in
-    *.framework/*|*Helper*|*.app/Contents/MacOS/*)
-      codesign --force --timestamp --options runtime --sign "$IDENTITY" "$file" ;;
-  esac
+codesign --verify --deep --strict "$APP"
+for helper in "$APP"/Contents/Frameworks/kasumi-browser\ Helper*.app; do
+  codesign --verify --deep --strict "$helper"
 done
-codesign --force --deep --timestamp --options runtime --sign "$IDENTITY" "$APP"
+codesign -d --entitlements :- "$APP"
+codesign -d --entitlements :- "$APP/Contents/Frameworks/kasumi-browser Helper (Renderer).app"
+codesign -d --entitlements :- "$APP/Contents/Frameworks/kasumi-browser Helper.app"
+```
+
+If ad-hoc helper launch fails on a local machine with an entitlement/launch error, use a locally trusted self-signed certificate as `CODESIGN_IDENTITY`; never add sandbox-disabling switches or unsandboxed fallbacks.
+
+**macOS notarization:** install a Developer ID Application certificate and store notarization credentials with `xcrun notarytool store-credentials`. Build the already inside-out signed bundle with `CODESIGN_IDENTITY`, then notarize and staple the outer app:
+
+```bash
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" make bundle
+APP="target/bundle/kasumi-browser.app"
+codesign --verify --deep --strict "$APP"
 ditto -c -k --keepParent "$APP" KasumiBrowser.zip
 xcrun notarytool submit KasumiBrowser.zip --keychain-profile "kasumi-notarization" --wait
 xcrun stapler staple "$APP"
 spctl --assess --type execute --verbose=4 "$APP"
 ```
+
+**Remaining sandbox platform work:** Windows needs the CEF 158 bootstrap executable staged as `kasumi-browser.exe` beside a `kasumi-browser.dll` client exporting `RunWinMain` and passing the bootstrap `sandbox_info` into both CEF entry points. Linux needs `chrome-sandbox` beside the binary with owner `root` and mode `4755` (or host support for unprivileged user namespaces). Neither platform adds a sandbox-disabling fallback; missing sandbox artifacts fail closed with a logged error.
 
 **Windows:** sign the staged application executable first, then build the installer so it packages the signed binary, then sign the installer itself with the same Authenticode certificate:
 
@@ -257,7 +278,11 @@ cargo fmt --all -- --check
 cargo check --bins
 cargo test --bins
 cargo build --release
+make bundle
+codesign --verify --deep --strict target/bundle/kasumi-browser.app
 ```
+
+For the macOS sandbox HITL smoke, open the signed bundle and verify a page, a WebGL demo, and a video render; inspect helpers with `ps -axo pid,command | grep -E 'Helper|type='` to confirm they run sandboxed without `--no-sandbox`, `--disable-gpu-sandbox`, or `--in-process-gpu`. Removing or corrupting `libcef_sandbox.dylib` in a copied bundle must log an error and exit nonzero before the UI loop.
 
 CI runs the same checks on macOS 15 Intel, Windows, and Linux, plus a Windows installer job that builds with the static CRT, stages the release, compiles the NSIS installer with `makensis`, asserts the setup executable exists, and verifies the executable has no `VCRUNTIME` dependency. A version-consistency step fails CI if `Cargo.toml`, `AGENTS.md`, `README.md`, `RELEASE_NOTES.md`, or the NSIS default version drift.
 
@@ -273,7 +298,7 @@ Prioritized by dependency and user risk. P0 unblocks the security guarantees, P1
 
 ### P0 — Trust foundation
 
-1. **Re-enable the CEF sandbox (macOS first).** Remove the macOS `no-sandbox`, `disable-gpu-sandbox`, and `in-process-gpu` workarounds, sign helpers with ad-hoc or locally trusted signing plus per-helper entitlements (no paid Apple Developer account required for local use), and verify pages, WebGL, and video. Then stage the Windows sandbox bootstrap and Linux helper isolation.
+1. **Finish the CEF sandbox rollout.** macOS is implemented: `Settings.no_sandbox = 0`, no sandbox-disabling switches, helper `libcef_sandbox.dylib` init before framework load, per-role entitlements, inside-out signing, and strict verification. Remaining work is staging the Windows bootstrap/client DLL and the Linux `chrome-sandbox` or user-namespace layout, followed by HITL page/WebGL/video and process-inspection smoke checks per release.
 2. **Per-workspace profile isolation and a banking workspace.** Give each persistent workspace its own CEF request context (cookies, cache, storage), keep private spaces memory-only, and add a dedicated banking workspace that clears session data on exit and disables autofill, password, and payment saving.
 3. **Connection safety and PQC verification.** Keep Chromium's default hybrid post-quantum TLS key exchange (X25519MLKEM768) enabled, verify negotiation on a supporting endpoint, surface HTTPS/TLS status, and enforce HTTPS-First plus certificate-error cancellation in the banking workspace. Chromium already handles mixed-content blocking and Certificate Transparency; no custom TLS stack is used for page loads.
 4. **Cross-platform verification.** Hands-on verify Windows and Linux chrome, overlays, downloads, permissions, find, printing, and browser import, and fix the Windows command palette issue.

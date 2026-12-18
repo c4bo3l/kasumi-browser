@@ -1,15 +1,12 @@
-use cef::{CefString, CommandLine, ImplCommandLine};
+use cef::{CefString, CommandLine, ImplCommandLine, Settings};
 
 /// Switches without values, kept in one place so tests can verify the exact
 /// browser-process configuration.
 ///
-/// The final three switches are unsigned-development non-Windows workarounds:
-/// without entitlements the macOS GPU helper fails to launch (`error_code=1003`)
-/// and the Mach service bootstrap fails. On Windows they are skipped so the GPU
-/// helper stays out-of-process and does not share wgpu's process. Windows still
-/// disables CEF's sandbox through `Settings.no_sandbox = 1` because no sandbox
-/// bootstrap/library is staged; the absence of a `no-sandbox` CLI switch does
-/// not mean the Windows sandbox is enabled.
+/// The CEF sandbox stays enabled on every target. Sandbox-disabling switches
+/// (`no-sandbox`, `disable-gpu-sandbox`, `in-process-gpu`) are forbidden and
+/// must never be reintroduced; `apply_sandbox_settings` keeps
+/// `Settings.no_sandbox = 0` as well.
 pub const BROWSER_SWITCHES: &[&str] = &[
     // Process consolidation
     "process-per-site",
@@ -23,17 +20,6 @@ pub const BROWSER_SWITCHES: &[&str] = &[
     "disable-sync",
     "disable-speech-api",
     "disable-breakpad",
-    // Unsigned-development GPU/sandbox workarounds (macOS/Linux). On Windows,
-    // running Chromium's GPU thread in-process shares the process with wgpu
-    // and can break ANGLE/D3D11 compositing, leaving the child view blank.
-    #[cfg(not(target_os = "windows"))]
-    "disable-gpu-sandbox",
-    #[cfg(not(target_os = "windows"))]
-    "in-process-gpu",
-    // Mirrors CEF's `no_sandbox = 1` setting on non-Windows development builds.
-    // On Windows `Settings.no_sandbox = 1` already disables the sandbox.
-    #[cfg(not(target_os = "windows"))]
-    "no-sandbox",
 ];
 
 /// Switches with values, kept in one place so tests can verify the exact
@@ -52,6 +38,28 @@ pub const BROWSER_VALUE_SWITCHES: &[(&str, &str)] = &[
 /// must never receive the browser-only switches.
 pub fn is_main_browser_process(process_type: Option<&str>) -> bool {
     process_type.map_or(true, str::is_empty)
+}
+
+/// Returns true when the process arguments identify a CEF/Chromium helper
+/// subprocess: a `--type=<value>` switch with a non-empty value. The macOS
+/// entry point uses this before loading CEF so helpers can initialize
+/// `libcef_sandbox.dylib` first while the main process stays framework-first.
+pub fn is_helper_process_args<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|arg| {
+        arg.as_ref()
+            .strip_prefix("--type=")
+            .map_or(false, |value| !value.is_empty())
+    })
+}
+
+/// Enforce the sandbox-on setting on every platform. Kept as a helper so unit
+/// tests can assert the sandbox field without initializing CEF.
+pub fn apply_sandbox_settings(settings: &mut Settings) {
+    settings.no_sandbox = 0;
 }
 
 /// Injects memory-saving, process-consolidation, and telemetry-removal switches
