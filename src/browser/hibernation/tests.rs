@@ -11,9 +11,10 @@ use super::{
     TabState,
 };
 use crate::browser::parallel_download::SegmentRange;
+use crate::browser::workspace_context::ContextBucket;
 use crate::config::{
     BrowserPreferences, Workspace, WorkspaceColor, WorkspaceIcon, WorkspaceStartupBehavior,
-    TAB_IDLE_TIMEOUT_NORMAL, TAB_IDLE_TIMEOUT_PRESSURE,
+    WorkspaceStorageMode, TAB_IDLE_TIMEOUT_NORMAL, TAB_IDLE_TIMEOUT_PRESSURE,
 };
 use crate::events::{
     BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine, DownloadInfo,
@@ -73,6 +74,11 @@ fn pending_permission_is_taken_once_and_removed_from_queue() {
     assert_eq!(take_pending_permission(&mut pending, &mut queue, 9), None);
 }
 
+fn test_workspace_cache_root() -> PathBuf {
+    crate::config::create_private_temp_dir("kasumi-test-workspace-cache")
+        .unwrap_or_else(|error| panic!("create workspace cache root: {error}"))
+}
+
 fn permission_test_manager() -> TabManager {
     let (tx, rx) = crossbeam_channel::unbounded();
     TabManager::new(
@@ -87,6 +93,7 @@ fn permission_test_manager() -> TabManager {
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![Workspace::default_workspace()],
         vec![],
@@ -629,6 +636,7 @@ fn terminal_downloads_queue_native_notifications_once() {
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![Workspace::default_workspace()],
         vec![],
@@ -666,6 +674,7 @@ fn first_observed_terminal_download_still_notifies() {
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![Workspace::default_workspace()],
         vec![],
@@ -1086,6 +1095,7 @@ fn workspaces_own_tabs_and_bookmark_folders() {
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![Workspace::default_workspace()],
         vec![],
@@ -1178,6 +1188,7 @@ fn moving_a_bookmark_onto_an_existing_url_is_rejected() {
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         workspaces,
         vec![],
@@ -1231,6 +1242,7 @@ fn closing_the_last_tab_stays_in_the_same_workspace() {
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![Workspace::default_workspace()],
         vec![],
@@ -1271,6 +1283,7 @@ fn restore_session_normalizes_unknown_workspace_ids() {
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![Workspace::default_workspace()],
         vec![],
@@ -1297,6 +1310,7 @@ fn workspace_selection_prefers_last_active_over_default() {
             name: "Personal".to_string(),
             icon: WorkspaceIcon::Work,
             color: WorkspaceColor::Blue,
+            storage_mode: None,
             is_default: true,
             is_active: false,
         },
@@ -1305,6 +1319,7 @@ fn workspace_selection_prefers_last_active_over_default() {
             name: "Studio".to_string(),
             icon: WorkspaceIcon::Palette,
             color: WorkspaceColor::Purple,
+            storage_mode: None,
             is_default: false,
             is_active: true,
         },
@@ -1327,6 +1342,7 @@ fn workspace_selection_can_prefer_the_default_space() {
             name: "Personal".to_string(),
             icon: WorkspaceIcon::Work,
             color: WorkspaceColor::Blue,
+            storage_mode: None,
             is_default: true,
             is_active: false,
         },
@@ -1335,6 +1351,7 @@ fn workspace_selection_can_prefer_the_default_space() {
             name: "Studio".to_string(),
             icon: WorkspaceIcon::Palette,
             color: WorkspaceColor::Purple,
+            storage_mode: None,
             is_default: false,
             is_active: true,
         },
@@ -1363,6 +1380,7 @@ fn last_active_workspace_restores_and_default_stays_separate() {
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![
             Workspace {
@@ -1374,6 +1392,7 @@ fn last_active_workspace_restores_and_default_stays_separate() {
                 name: "Studio".to_string(),
                 icon: WorkspaceIcon::Palette,
                 color: WorkspaceColor::Purple,
+                storage_mode: None,
                 is_default: false,
                 is_active: true,
             },
@@ -1410,6 +1429,7 @@ fn last_active_workspace_restores_and_default_stays_separate() {
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         snapshots,
         vec![],
@@ -1432,6 +1452,7 @@ fn restore_keeps_default_workspace_when_it_has_no_saved_tabs() {
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![
             Workspace {
@@ -1444,6 +1465,7 @@ fn restore_keeps_default_workspace_when_it_has_no_saved_tabs() {
                 name: "Studio".to_string(),
                 icon: WorkspaceIcon::Palette,
                 color: WorkspaceColor::Purple,
+                storage_mode: None,
                 is_default: true,
                 is_active: false,
             },
@@ -1484,6 +1506,7 @@ fn deleting_the_default_workspace_reassigns_it() {
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![
             Workspace::default_workspace(),
@@ -1492,6 +1515,7 @@ fn deleting_the_default_workspace_reassigns_it() {
                 name: "Studio".to_string(),
                 icon: WorkspaceIcon::Palette,
                 color: WorkspaceColor::Purple,
+                storage_mode: None,
                 is_default: false,
                 is_active: false,
             },
@@ -1565,6 +1589,7 @@ fn test_manager_with_storage() -> (TabManager, DbReceiver, u64) {
             scale_factor: 1.0,
         },
         Some(StorageHandle::from_sender(db_tx)),
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![Workspace::default_workspace()],
         vec![],
@@ -1776,7 +1801,7 @@ fn closing_last_incognito_tab_returns_to_the_previous_workspace() {
         .any(|workspace| Workspace::is_private_id(workspace.id)));
     assert_eq!(manager.active_workspace_id, Workspace::DEFAULT_ID);
     assert_eq!(manager.active_tab_id, Some(normal_tab_id));
-    assert!(manager.private_context.is_none());
+    assert!(manager.workspace_contexts.is_empty());
     assert_eq!(
         manager.recently_closed.last().map(|tab| tab.workspace_id),
         Some(Workspace::PRIVATE_ID)
@@ -2799,6 +2824,7 @@ fn manager_with_event_receiver() -> (TabManager, crossbeam_channel::Receiver<Bro
             scale_factor: 1.0,
         },
         None,
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![Workspace::default_workspace()],
         vec![],
@@ -3236,6 +3262,7 @@ fn browser_import_rejects_private_workspace_and_missing_selection() {
             scale_factor: 1.0,
         },
         Some(StorageHandle::from_sender(db_tx)),
+        test_workspace_cache_root(),
         &BrowserPreferences::default(),
         vec![Workspace::default_workspace()],
         vec![],
@@ -3424,4 +3451,720 @@ fn detach_devtools_marks_reopen_and_clears_once_closed() {
     assert!(!tab.devtools.windowed);
     assert!(!tab.devtools.detach_after_close);
     assert!(tab.devtools.pending_create.is_none());
+}
+
+#[test]
+fn workspace_storage_modes_resolve_per_workspace_and_private_stays_ephemeral() {
+    let root = test_workspace_cache_root();
+    let mut prefs = BrowserPreferences {
+        workspace_storage_default: WorkspaceStorageMode::Shared,
+        ..BrowserPreferences::default()
+    };
+    prefs
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    prefs
+        .workspace_storage_overrides
+        .insert(3, WorkspaceStorageMode::Isolated);
+    prefs
+        .workspace_storage_overrides
+        .insert(Workspace::PRIVATE_ID, WorkspaceStorageMode::Isolated);
+    let workspaces = vec![
+        Workspace::default_workspace(),
+        Workspace {
+            id: 2,
+            name: "Work".to_string(),
+            icon: WorkspaceIcon::Code,
+            color: WorkspaceColor::Green,
+            storage_mode: None,
+            is_default: false,
+            is_active: false,
+        },
+        Workspace {
+            id: 3,
+            name: "Study".to_string(),
+            icon: WorkspaceIcon::School,
+            color: WorkspaceColor::Purple,
+            storage_mode: None,
+            is_default: false,
+            is_active: false,
+        },
+        Workspace {
+            id: 4,
+            name: "Home".to_string(),
+            icon: WorkspaceIcon::Book,
+            color: WorkspaceColor::Teal,
+            storage_mode: None,
+            is_default: false,
+            is_active: false,
+        },
+    ];
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let manager = TabManager::new(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        root.clone(),
+        &prefs,
+        workspaces,
+        vec![],
+    );
+
+    assert!(!manager
+        .workspace_storage_overrides
+        .contains_key(&Workspace::PRIVATE_ID));
+    assert_eq!(
+        manager.workspace_storage_default,
+        WorkspaceStorageMode::Shared
+    );
+    assert_eq!(manager.workspaces[0].storage_mode, None);
+    assert_eq!(
+        manager.workspaces[1].storage_mode,
+        Some(WorkspaceStorageMode::Isolated)
+    );
+    assert_eq!(
+        manager.workspaces[2].storage_mode,
+        Some(WorkspaceStorageMode::Isolated)
+    );
+    assert_eq!(manager.workspaces[3].storage_mode, None);
+    let shared_a = manager.context_bucket_for_workspace(1);
+    let shared_b = manager.context_bucket_for_workspace(4);
+    let isolated_a = manager.context_bucket_for_workspace(2);
+    let isolated_b = manager.context_bucket_for_workspace(3);
+    let private = manager.context_bucket_for_workspace(Workspace::PRIVATE_ID);
+    assert_eq!(shared_a, ContextBucket::Shared);
+    assert_eq!(shared_a, shared_b);
+    assert_eq!(isolated_a, ContextBucket::Isolated(2));
+    assert_eq!(isolated_b, ContextBucket::Isolated(3));
+    assert_ne!(isolated_a, isolated_b);
+    assert_eq!(private, ContextBucket::Private);
+
+    let shared_spec =
+        super::workspace_context::resolve_context_spec(&root, shared_a).expect("shared spec");
+    let shared_spec_b =
+        super::workspace_context::resolve_context_spec(&root, shared_b).expect("shared spec b");
+    let isolated_spec_a =
+        super::workspace_context::resolve_context_spec(&root, isolated_a).expect("isolated spec a");
+    let isolated_spec_b =
+        super::workspace_context::resolve_context_spec(&root, isolated_b).expect("isolated spec b");
+    let private_spec =
+        super::workspace_context::resolve_context_spec(&root, private).expect("private spec");
+    assert_eq!(shared_spec, shared_spec_b);
+    assert_eq!(shared_spec.cache_path, Some(root.join("shared")));
+    assert_eq!(isolated_spec_a.cache_path, Some(root.join("workspace-2")));
+    assert_eq!(isolated_spec_b.cache_path, Some(root.join("workspace-3")));
+    assert_ne!(isolated_spec_a.cache_path, isolated_spec_b.cache_path);
+    assert_eq!(private_spec.cache_path, None);
+    assert!(!private_spec.persist_session_cookies);
+    let root_entries: Vec<String> = std::fs::read_dir(&root)
+        .expect("root readable")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!root_entries
+        .iter()
+        .any(|name| name.to_ascii_lowercase().contains("private")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn preference_changes_update_future_buckets_without_respawning_live_tabs() {
+    let mut manager = permission_test_manager();
+    manager.workspaces.push(Workspace {
+        id: 2,
+        name: "Work".to_string(),
+        icon: WorkspaceIcon::Code,
+        color: WorkspaceColor::Green,
+        storage_mode: None,
+        is_default: false,
+        is_active: false,
+    });
+    let tab_id = manager.create_tab(Some("https://live.example".to_string()), true);
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == tab_id));
+    let pending_before = manager.pending_browser_spawns.len();
+    let tab_state_before = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .map(|tab| tab.state.clone());
+    let url_before = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .map(|tab| tab.url.clone());
+
+    let mut next = BrowserPreferences {
+        workspace_storage_default: WorkspaceStorageMode::Isolated,
+        ..BrowserPreferences::default()
+    };
+    next.workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Shared);
+    manager.apply_preferences(&next);
+
+    assert_eq!(manager.pending_browser_spawns.len(), pending_before);
+    assert_eq!(
+        manager.context_bucket_for_workspace(1),
+        ContextBucket::Isolated(1)
+    );
+    assert_eq!(
+        manager.context_bucket_for_workspace(2),
+        ContextBucket::Shared
+    );
+    assert_eq!(
+        manager.workspaces[1].storage_mode,
+        Some(WorkspaceStorageMode::Shared)
+    );
+    assert!(manager.workspace_contexts.is_empty());
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.state.clone()),
+        tab_state_before
+    );
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.clone()),
+        url_before
+    );
+}
+
+#[test]
+fn spawn_browser_fails_closed_when_workspace_context_dir_is_blocked() {
+    let root = test_workspace_cache_root();
+    std::fs::write(root.join("shared"), b"blocked").expect("seed shared blocker");
+    let mut prefs = BrowserPreferences::default();
+    prefs
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut manager = TabManager::new(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        root.clone(),
+        &prefs,
+        vec![
+            Workspace::default_workspace(),
+            Workspace {
+                id: 2,
+                name: "Work".to_string(),
+                icon: WorkspaceIcon::Code,
+                color: WorkspaceColor::Green,
+                storage_mode: None,
+                is_default: false,
+                is_active: false,
+            },
+        ],
+        vec![],
+    );
+    assert_eq!(
+        manager.context_bucket_for_workspace(2),
+        ContextBucket::Isolated(2)
+    );
+    add_permission_test_tab(&mut manager, 1);
+    assert!(
+        !manager.spawn_browser(1, "https://example.com", false),
+        "blocked shared cache dir must refuse spawn without touching CEF"
+    );
+    assert!(manager.workspace_contexts.is_empty());
+    assert!(!manager.pending_navigation_checks.contains_key(&1));
+
+    std::fs::write(root.join("workspace-2"), b"blocked").expect("seed isolated blocker");
+    assert!(
+        super::workspace_context::resolve_context_spec(&root, ContextBucket::Isolated(2)).is_err()
+    );
+    add_permission_test_tab(&mut manager, 2);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 2) {
+        tab.workspace_id = 2;
+    }
+    assert!(
+        !manager.spawn_browser(2, "https://example.com", false),
+        "blocked isolated cache dir must refuse spawn without touching CEF"
+    );
+    assert!(manager.workspace_contexts.is_empty());
+    assert!(!manager.pending_navigation_checks.contains_key(&2));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn normal_download_without_live_context_fails_closed() {
+    let mut manager = permission_test_manager();
+    let download_dir = crate::config::create_private_temp_dir("kasumi-dl-fail-closed")
+        .expect("create temp download dir");
+    if let Ok(mut guard) = manager.download_preferences.download_directory.write() {
+        *guard = download_dir.to_string_lossy().into_owned();
+    }
+    add_permission_test_tab(&mut manager, 1);
+    let mut info = test_download_info_with_id(61, DownloadState::InProgress);
+    info.tab_id = 1;
+    info.engine = DownloadEngine::Cef;
+    manager.record_download(info.clone(), None);
+    manager.start_native_download(info);
+
+    let row = manager.download_snapshot(61).expect("failed download row");
+    assert_eq!(row.state, DownloadState::Interrupted);
+    assert!(!manager.parallel_downloads.contains_key(&61));
+    assert!(manager
+        .consume_download_notifications()
+        .iter()
+        .any(|notification| {
+            notification.download_id == 61 && notification.kind == DownloadNotificationKind::Failed
+        }));
+    let _ = std::fs::remove_dir_all(&download_dir);
+}
+
+#[test]
+fn moving_tab_rehomes_only_when_live_bucket_differs_from_destination() {
+    let mut prefs = BrowserPreferences::default();
+    prefs
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    let root = test_workspace_cache_root();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut manager = TabManager::new(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        root.clone(),
+        &prefs,
+        vec![
+            Workspace::default_workspace(),
+            Workspace {
+                id: 2,
+                name: "Work".to_string(),
+                icon: WorkspaceIcon::Code,
+                color: WorkspaceColor::Green,
+                storage_mode: None,
+                is_default: false,
+                is_active: false,
+            },
+        ],
+        vec![],
+    );
+    let active_id = manager.create_tab(Some("https://move.example".to_string()), true);
+    let background_id = manager.insert_tab_in_workspace(
+        Some("https://bg.example".to_string()),
+        None,
+        None,
+        false,
+        false,
+        Workspace::DEFAULT_ID,
+    );
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == background_id) {
+        tab.state = TabState::Background {
+            since: Instant::now(),
+        };
+    }
+    manager.pending_browser_spawns.clear();
+    manager
+        .tab_context_buckets
+        .insert(active_id, ContextBucket::Shared);
+    manager
+        .tab_context_buckets
+        .insert(background_id, ContextBucket::Shared);
+
+    manager.move_tab_to_workspace(active_id, 2);
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == active_id)
+            .map(|tab| tab.workspace_id),
+        Some(2)
+    );
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == active_id));
+    assert!(!manager.tab_context_buckets.contains_key(&active_id));
+
+    manager.move_tab_to_workspace(background_id, 2);
+    let background = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == background_id)
+        .expect("background tab");
+    assert_eq!(background.workspace_id, 2);
+    assert_eq!(background.state, TabState::Hibernated);
+    assert!(!manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == background_id));
+    assert!(!manager.tab_context_buckets.contains_key(&background_id));
+
+    // A live isolated browser whose workspace policy later changes to Shared
+    // must still rehome when moved into another Shared workspace.
+    manager.active_workspace_id = 2;
+    manager
+        .tab_context_buckets
+        .insert(active_id, ContextBucket::Isolated(2));
+    manager.pending_browser_spawns.clear();
+    manager.apply_preferences(&BrowserPreferences::default());
+    assert_eq!(
+        manager.context_bucket_for_workspace(2),
+        ContextBucket::Shared
+    );
+    manager.move_tab_to_workspace(active_id, Workspace::DEFAULT_ID);
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == active_id)
+            .map(|tab| tab.workspace_id),
+        Some(Workspace::DEFAULT_ID)
+    );
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == active_id));
+    assert!(!manager.tab_context_buckets.contains_key(&active_id));
+
+    // Moving a live Shared browser between Shared workspaces keeps its context.
+    manager
+        .tab_context_buckets
+        .insert(active_id, ContextBucket::Shared);
+    manager.pending_browser_spawns.clear();
+    manager.move_tab_to_workspace(active_id, 2);
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == active_id)
+            .map(|tab| tab.workspace_id),
+        Some(2)
+    );
+    assert!(!manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == active_id));
+    assert_eq!(
+        manager.tab_context_buckets.get(&active_id),
+        Some(&ContextBucket::Shared)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn deleting_isolated_workspace_rehomes_tabs_and_removes_cache_dir_and_override() {
+    let root = test_workspace_cache_root();
+    let mut prefs = BrowserPreferences::default();
+    prefs
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut manager = TabManager::new(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        root.clone(),
+        &prefs,
+        vec![
+            Workspace::default_workspace(),
+            Workspace {
+                id: 2,
+                name: "Work".to_string(),
+                icon: WorkspaceIcon::Code,
+                color: WorkspaceColor::Green,
+                storage_mode: None,
+                is_default: false,
+                is_active: false,
+            },
+        ],
+        vec![],
+    );
+    let spec = super::workspace_context::resolve_context_spec(&root, ContextBucket::Isolated(2))
+        .expect("prepare isolated cache dir");
+    assert!(spec.cache_path.expect("isolated path").is_dir());
+
+    manager.active_workspace_id = 2;
+    let active_id = manager.insert_tab_in_workspace(
+        Some("https://active.example".to_string()),
+        None,
+        None,
+        true,
+        false,
+        2,
+    );
+    let background_id = manager.insert_tab_in_workspace(
+        Some("https://bg.example".to_string()),
+        None,
+        None,
+        false,
+        false,
+        2,
+    );
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == background_id) {
+        tab.state = TabState::Background {
+            since: Instant::now(),
+        };
+    }
+    manager
+        .tab_context_buckets
+        .insert(active_id, ContextBucket::Isolated(2));
+    manager
+        .tab_context_buckets
+        .insert(background_id, ContextBucket::Isolated(2));
+    manager.pending_browser_spawns.clear();
+    // Simulate a closing browser so isolated cleanup must be deferred.
+    manager.pending_browser_closes.insert(77);
+
+    manager.delete_workspace(2);
+
+    assert!(!manager.workspaces.iter().any(|workspace| workspace.id == 2));
+    assert!(!manager.workspace_storage_overrides.contains_key(&2));
+    assert!(
+        root.join("workspace-2").exists(),
+        "cache dir must stay while a pending close can still use the context"
+    );
+    assert!(manager.pending_workspace_context_cleanups.contains(&2));
+    assert_eq!(
+        super::workspace_context::next_available_workspace_id(&root, &[1]),
+        Some(3),
+        "deleted id must not be reused while its cache dir remains"
+    );
+    assert_eq!(manager.active_workspace_id, Workspace::DEFAULT_ID);
+    assert!(manager
+        .tabs
+        .iter()
+        .all(|tab| tab.workspace_id == Workspace::DEFAULT_ID));
+    let active = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == active_id)
+        .expect("active tab");
+    assert_eq!(active.state, TabState::Active);
+    let background = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == background_id)
+        .expect("background tab");
+    assert_eq!(background.state, TabState::Hibernated);
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == active_id));
+    assert!(!manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == background_id));
+    assert!(!manager.tab_context_buckets.contains_key(&active_id));
+    assert!(!manager.tab_context_buckets.contains_key(&background_id));
+
+    manager.pending_browser_closes.clear();
+    manager.pump_events();
+    assert!(!root.join("workspace-2").exists());
+    assert!(!manager.pending_workspace_context_cleanups.contains(&2));
+    assert_eq!(
+        super::workspace_context::next_available_workspace_id(&root, &[1]),
+        Some(2)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn deleted_workspace_context_cleanup_waits_for_live_browser_close_and_download() {
+    let root = test_workspace_cache_root();
+    let mut prefs = BrowserPreferences::default();
+    prefs
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut manager = TabManager::new(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        root.clone(),
+        &prefs,
+        vec![
+            Workspace::default_workspace(),
+            Workspace {
+                id: 2,
+                name: "Work".to_string(),
+                icon: WorkspaceIcon::Code,
+                color: WorkspaceColor::Green,
+                storage_mode: None,
+                is_default: false,
+                is_active: false,
+            },
+        ],
+        vec![],
+    );
+    let spec = super::workspace_context::resolve_context_spec(&root, ContextBucket::Isolated(2))
+        .expect("prepare isolated cache dir");
+    assert!(spec.cache_path.expect("isolated path").is_dir());
+
+    let live_tab = manager.insert_tab_in_workspace(
+        Some("https://live.example".to_string()),
+        None,
+        None,
+        true,
+        false,
+        1,
+    );
+    manager.pending_browser_spawns.clear();
+    manager
+        .tab_context_buckets
+        .insert(live_tab, ContextBucket::Isolated(2));
+    manager.pending_browser_closes.insert(77);
+    let active_download = test_download_info_with_id(90, DownloadState::InProgress);
+    manager.record_download(active_download, None);
+
+    manager.delete_workspace(2);
+    assert!(root.join("workspace-2").exists());
+    assert!(manager.pending_workspace_context_cleanups.contains(&2));
+
+    manager.tab_context_buckets.remove(&live_tab);
+    manager.pump_events();
+    assert!(
+        root.join("workspace-2").exists(),
+        "pending close and in-flight download still block cleanup"
+    );
+
+    manager.pending_browser_closes.clear();
+    manager.pump_events();
+    assert!(
+        root.join("workspace-2").exists(),
+        "in-flight download still blocks cleanup"
+    );
+
+    manager.set_download_state(90, DownloadState::Completed);
+    manager.pump_events();
+    assert!(!root.join("workspace-2").exists());
+    assert!(!manager.pending_workspace_context_cleanups.contains(&2));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn deleting_workspace_with_same_bucket_keeps_pending_spawn() {
+    let root = test_workspace_cache_root();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut manager = TabManager::new(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        root.clone(),
+        &BrowserPreferences::default(),
+        vec![
+            Workspace::default_workspace(),
+            Workspace {
+                id: 2,
+                name: "Work".to_string(),
+                icon: WorkspaceIcon::Code,
+                color: WorkspaceColor::Green,
+                storage_mode: None,
+                is_default: false,
+                is_active: false,
+            },
+        ],
+        vec![],
+    );
+    manager.active_workspace_id = 2;
+    let active_id = manager.insert_tab_in_workspace(
+        Some("https://pending.example".to_string()),
+        None,
+        None,
+        true,
+        false,
+        2,
+    );
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == active_id));
+
+    manager.delete_workspace(2);
+
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == active_id)
+            .map(|tab| tab.workspace_id),
+        Some(Workspace::DEFAULT_ID)
+    );
+    assert!(
+        manager
+            .pending_browser_spawns
+            .iter()
+            .any(|(id, _, _)| *id == active_id),
+        "unchanged destination bucket must keep the pending spawn"
+    );
+    assert_eq!(manager.active_workspace_id, Workspace::DEFAULT_ID);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn can_delete_workspace_matches_delete_workspace_rejections() {
+    let mut manager = permission_test_manager();
+    assert!(!manager.can_delete_workspace(Workspace::DEFAULT_ID));
+    assert!(!manager.can_delete_workspace(Workspace::PRIVATE_ID));
+    assert!(!manager.can_delete_workspace(99));
+    manager.workspaces.push(Workspace {
+        id: 2,
+        name: "Work".to_string(),
+        icon: WorkspaceIcon::Code,
+        color: WorkspaceColor::Green,
+        storage_mode: None,
+        is_default: false,
+        is_active: false,
+    });
+    assert!(manager.can_delete_workspace(2));
+    manager.delete_workspace(2);
+    assert!(!manager.can_delete_workspace(2));
 }

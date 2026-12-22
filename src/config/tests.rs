@@ -68,9 +68,114 @@ fn default_preferences_match_shipped_behavior() {
         prefs.workspace_startup,
         WorkspaceStartupBehavior::LastActive
     );
+    assert_eq!(
+        prefs.workspace_storage_default,
+        WorkspaceStorageMode::Shared
+    );
+    assert!(prefs.workspace_storage_overrides.is_empty());
     assert!(prefs.download_directory.is_empty());
     assert!(!prefs.ask_where_to_save);
     assert!(prefs.download_directory().is_absolute());
+}
+
+#[test]
+fn workspace_storage_mode_defaults_and_resolution() {
+    assert_eq!(
+        WorkspaceStorageMode::default(),
+        WorkspaceStorageMode::Shared
+    );
+    assert_eq!(WorkspaceStorageMode::ALL.len(), 2);
+    assert_eq!(WorkspaceStorageMode::Shared.label(), "Shared");
+    assert_eq!(WorkspaceStorageMode::Isolated.label(), "Isolated");
+    assert_eq!(
+        WorkspaceStorageMode::from_storage_key("isolated"),
+        WorkspaceStorageMode::Isolated
+    );
+    assert_eq!(
+        WorkspaceStorageMode::from_storage_key("shared"),
+        WorkspaceStorageMode::Shared
+    );
+    assert_eq!(
+        WorkspaceStorageMode::from_storage_key("anything-else"),
+        WorkspaceStorageMode::Shared
+    );
+
+    let mut workspace = Workspace::default_workspace();
+    let prefs = BrowserPreferences::default();
+    assert_eq!(
+        workspace.effective_storage_mode(prefs.workspace_storage_default),
+        WorkspaceStorageMode::Shared
+    );
+    assert_eq!(
+        prefs.effective_workspace_storage_mode(workspace.storage_mode),
+        WorkspaceStorageMode::Shared
+    );
+
+    workspace.storage_mode = Some(WorkspaceStorageMode::Isolated);
+    assert_eq!(
+        workspace.effective_storage_mode(prefs.workspace_storage_default),
+        WorkspaceStorageMode::Isolated
+    );
+    let isolated_default = BrowserPreferences {
+        workspace_storage_default: WorkspaceStorageMode::Isolated,
+        ..BrowserPreferences::default()
+    };
+    workspace.storage_mode = Some(WorkspaceStorageMode::Shared);
+    assert_eq!(
+        workspace.effective_storage_mode(isolated_default.workspace_storage_default),
+        WorkspaceStorageMode::Shared
+    );
+    workspace.storage_mode = None;
+    assert_eq!(
+        workspace.effective_storage_mode(isolated_default.workspace_storage_default),
+        WorkspaceStorageMode::Isolated
+    );
+
+    let private = Workspace::private_workspace();
+    assert_eq!(private.storage_mode, None);
+    assert_eq!(
+        private.effective_storage_mode(WorkspaceStorageMode::Shared),
+        WorkspaceStorageMode::Isolated,
+        "private workspaces must never resolve to the shared persistent bucket"
+    );
+}
+
+#[test]
+fn workspace_storage_preferences_round_trip_and_reject_private_override() {
+    let mut overrides = BTreeMap::new();
+    overrides.insert(2, WorkspaceStorageMode::Isolated);
+    overrides.insert(3, WorkspaceStorageMode::Shared);
+    overrides.insert(Workspace::PRIVATE_ID, WorkspaceStorageMode::Isolated);
+    let prefs = BrowserPreferences {
+        workspace_storage_default: WorkspaceStorageMode::Isolated,
+        workspace_storage_overrides: overrides,
+        ..BrowserPreferences::default()
+    }
+    .normalized();
+    assert!(!prefs
+        .workspace_storage_overrides
+        .contains_key(&Workspace::PRIVATE_ID));
+    assert_eq!(
+        prefs.workspace_storage_overrides.get(&2),
+        Some(&WorkspaceStorageMode::Isolated)
+    );
+    assert_eq!(
+        prefs.workspace_storage_overrides.get(&3),
+        Some(&WorkspaceStorageMode::Shared)
+    );
+    let json = prefs.to_json().unwrap_or_default();
+    assert!(json.contains("\"workspace_storage_default\":\"isolated\""));
+    let loaded = BrowserPreferences::from_json(&json).unwrap_or_default();
+    assert_eq!(
+        loaded.workspace_storage_default,
+        WorkspaceStorageMode::Isolated
+    );
+    assert_eq!(loaded.workspace_storage_overrides, {
+        let mut expected = BTreeMap::new();
+        expected.insert(2, WorkspaceStorageMode::Isolated);
+        expected.insert(3, WorkspaceStorageMode::Shared);
+        expected
+    });
 }
 
 #[test]
@@ -83,6 +188,12 @@ fn preferences_json_round_trip_and_normalize_values() {
         idle_timeout_minutes: 500,
         search_engine: SearchEngine::Bing,
         workspace_startup: WorkspaceStartupBehavior::DefaultWorkspace,
+        workspace_storage_default: WorkspaceStorageMode::Isolated,
+        workspace_storage_overrides: {
+            let mut overrides = BTreeMap::new();
+            overrides.insert(2, WorkspaceStorageMode::Isolated);
+            overrides
+        },
         download_directory: downloads_text.clone(),
         ask_where_to_save: true,
     };
@@ -97,6 +208,14 @@ fn preferences_json_round_trip_and_normalize_values() {
     assert_eq!(
         loaded.workspace_startup,
         WorkspaceStartupBehavior::DefaultWorkspace
+    );
+    assert_eq!(
+        loaded.workspace_storage_default,
+        WorkspaceStorageMode::Isolated
+    );
+    assert_eq!(
+        loaded.workspace_storage_overrides.get(&2),
+        Some(&WorkspaceStorageMode::Isolated)
     );
     assert_eq!(loaded.download_directory, downloads_text);
     assert!(loaded.ask_where_to_save);

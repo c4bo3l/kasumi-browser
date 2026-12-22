@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -246,6 +247,48 @@ impl Default for WorkspaceColor {
     }
 }
 
+/// Storage policy for normal workspaces. Shared workspaces reuse one
+/// persistent CEF request context; Isolated workspaces each get their own
+/// persistent request context and cache directory. Private spaces are always
+/// ephemeral regardless of this preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStorageMode {
+    Shared,
+    Isolated,
+}
+
+impl WorkspaceStorageMode {
+    pub const ALL: [Self; 2] = [Self::Shared, Self::Isolated];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shared => "Shared",
+            Self::Isolated => "Isolated",
+        }
+    }
+
+    pub fn storage_key(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Isolated => "isolated",
+        }
+    }
+
+    pub fn from_storage_key(key: &str) -> Self {
+        match key {
+            "isolated" => Self::Isolated,
+            _ => Self::Shared,
+        }
+    }
+}
+
+impl Default for WorkspaceStorageMode {
+    fn default() -> Self {
+        Self::Shared
+    }
+}
+
 /// A native workspace. Workspaces own their tab lists, pinned tabs, and a
 /// bookmark folder named after the workspace. Bookmarks stay globally visible
 /// so a page saved in one workspace can be opened from another.
@@ -255,6 +298,10 @@ pub struct Workspace {
     pub name: String,
     pub icon: WorkspaceIcon,
     pub color: WorkspaceColor,
+    /// Per-workspace storage override. `None` follows the settings default.
+    /// The durable copy lives in `BrowserPreferences.workspace_storage_overrides`;
+    /// this field is synchronized on startup and preference updates.
+    pub storage_mode: Option<WorkspaceStorageMode>,
     /// Fallback workspace when no last-active workspace is available, and the
     /// choice offered to new windows. `is_active` follows the workspace open at
     /// shutdown and wins on startup.
@@ -279,6 +326,7 @@ impl Workspace {
             name: Self::DEFAULT_NAME.to_string(),
             icon: WorkspaceIcon::Work,
             color: WorkspaceColor::Blue,
+            storage_mode: None,
             is_default: true,
             is_active: true,
         }
@@ -292,6 +340,7 @@ impl Workspace {
             name: Self::PRIVATE_NAME.to_string(),
             icon: WorkspaceIcon::Public,
             color: WorkspaceColor::Slate,
+            storage_mode: None,
             is_default: false,
             is_active: false,
         }
@@ -300,6 +349,16 @@ impl Workspace {
     /// True for the reserved incognito workspace id.
     pub fn is_private_id(id: u64) -> bool {
         id == Self::PRIVATE_ID
+    }
+
+    /// Resolve this workspace's storage mode against the settings default.
+    /// Private workspaces ignore both and are always handled as ephemeral by
+    /// the request-context resolver.
+    pub fn effective_storage_mode(&self, default: WorkspaceStorageMode) -> WorkspaceStorageMode {
+        if Self::is_private_id(self.id) {
+            return WorkspaceStorageMode::Isolated;
+        }
+        self.storage_mode.unwrap_or(default)
     }
 
     /// Trim and clamp names coming from the UI or persisted storage.
@@ -363,6 +422,11 @@ pub struct BrowserPreferences {
     pub search_engine: SearchEngine,
     /// Workspace selected when the browser launches.
     pub workspace_startup: WorkspaceStartupBehavior,
+    /// Storage policy for workspaces without an explicit override.
+    pub workspace_storage_default: WorkspaceStorageMode,
+    /// Per-workspace storage overrides keyed by workspace id. Persisted inside
+    /// the existing preferences JSON document; private ids are rejected.
+    pub workspace_storage_overrides: BTreeMap<u64, WorkspaceStorageMode>,
     /// Custom download directory. Empty means the OS default Downloads folder.
     pub download_directory: String,
     /// Show the native save dialog for each download instead of auto-saving.
@@ -377,6 +441,8 @@ impl Default for BrowserPreferences {
             idle_timeout_minutes: 10,
             search_engine: SearchEngine::default(),
             workspace_startup: WorkspaceStartupBehavior::default(),
+            workspace_storage_default: WorkspaceStorageMode::default(),
+            workspace_storage_overrides: BTreeMap::new(),
             download_directory: String::new(),
             ask_where_to_save: false,
         }
@@ -387,6 +453,10 @@ impl BrowserPreferences {
     /// Clamp values that could have been edited outside the Settings UI.
     pub fn normalized(mut self) -> Self {
         self.idle_timeout_minutes = normalize_idle_timeout_minutes(self.idle_timeout_minutes);
+        // The reserved incognito id is always ephemeral; an override for it can
+        // never affect a context and must not survive persistence.
+        self.workspace_storage_overrides
+            .remove(&Workspace::PRIVATE_ID);
         // Only an absolute, NUL-free, bounded directory path may be persisted
         // as the download/export destination. Relative values would otherwise
         // resolve against the process working directory (for example a literal
@@ -414,6 +484,14 @@ impl BrowserPreferences {
 
     pub fn home_url(&self) -> &'static str {
         self.search_engine.home_url()
+    }
+
+    /// Effective storage mode for a workspace with an optional override.
+    pub fn effective_workspace_storage_mode(
+        &self,
+        workspace_override: Option<WorkspaceStorageMode>,
+    ) -> WorkspaceStorageMode {
+        workspace_override.unwrap_or(self.workspace_storage_default)
     }
 
     /// Resolve the folder downloads should be written into. The explicit

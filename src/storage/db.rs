@@ -527,6 +527,7 @@ impl StorageManager {
                 name: row.get(1)?,
                 icon: WorkspaceIcon::from_storage_key(&row.get::<_, String>(2)?),
                 color: WorkspaceColor::from_storage_key(&row.get::<_, String>(3)?),
+                storage_mode: None,
                 is_default: row.get::<_, i32>(4)? != 0,
                 is_active: row.get::<_, i32>(5)? != 0,
             })

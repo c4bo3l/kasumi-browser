@@ -427,7 +427,7 @@ pub fn start_probe(
     download_id: u32,
     generation: u64,
     url: &str,
-    mut request_context: Option<RequestContext>,
+    mut request_context: RequestContext,
 ) -> Option<Urlrequest> {
     let mut client = SegmentRequestClient::new(
         event_sender.clone(),
@@ -439,7 +439,7 @@ pub fn start_probe(
         -1,
         std::cell::Cell::new(0),
     );
-    new_request(url, "HEAD", None, &mut client, request_context.as_mut())
+    new_request(url, "HEAD", None, &mut client, Some(&mut request_context))
 }
 
 /// Start a single segment. Passing a range for every segment (including a
@@ -452,7 +452,7 @@ pub fn start_segment(
     segment: SegmentRange,
     index: u8,
     expected_total: i64,
-    mut request_context: Option<RequestContext>,
+    mut request_context: RequestContext,
     ranged: bool,
 ) -> Option<Urlrequest> {
     let expected_len = if segment.end >= segment.start {
@@ -475,7 +475,7 @@ pub fn start_segment(
         "GET",
         ranged.then_some(segment),
         &mut client,
-        request_context.as_mut(),
+        Some(&mut request_context),
     )
     .or_else(|| {
         tracing::warn!(

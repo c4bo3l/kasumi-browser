@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "kasumi-browser"
-version = "0.22.1"
+version = "0.23.0"
 dependencies = [
  "adblock",
  "block2 0.6.2",
