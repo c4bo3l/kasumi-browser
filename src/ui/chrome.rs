@@ -28,9 +28,10 @@ use egui_wgpu::ScreenDescriptor;
 
 use crate::config::{
     clamp_devtools_height, rail_width, BrowserPreferences, SearchEngine, Workspace, WorkspaceColor,
-    WorkspaceIcon, WorkspaceStartupBehavior, COMMAND_PALETTE_TOP_OFFSET, COMMAND_PALETTE_WIDTH,
-    DEFAULT_SEARCH_URL_PREFIX, DEVTOOLS_DEFAULT_HEIGHT, DEVTOOLS_HEADER_HEIGHT,
-    HISTORY_VISIBLE_PAGE_SIZE, MAX_IDLE_TIMEOUT_MINUTES, MIN_IDLE_TIMEOUT_MINUTES, TOP_HUD_HEIGHT,
+    WorkspaceIcon, WorkspaceStartupBehavior, WorkspaceStorageMode, COMMAND_PALETTE_TOP_OFFSET,
+    COMMAND_PALETTE_WIDTH, DEFAULT_SEARCH_URL_PREFIX, DEVTOOLS_DEFAULT_HEIGHT,
+    DEVTOOLS_HEADER_HEIGHT, HISTORY_VISIBLE_PAGE_SIZE, MAX_IDLE_TIMEOUT_MINUTES,
+    MIN_IDLE_TIMEOUT_MINUTES, TOP_HUD_HEIGHT,
 };
 use crate::events::{
     sanitize_chrome_text, DownloadEngine, DownloadInfo, DownloadNotification,
@@ -432,6 +433,31 @@ pub fn download_rail_badge(downloads: &[DownloadInfo]) -> DownloadBadge {
 /// a progress bar, so the row can show only its final state and file actions.
 pub fn download_row_uses_progress_bar(state: DownloadState) -> bool {
     matches!(state, DownloadState::InProgress | DownloadState::Paused)
+}
+
+/// Update one workspace's storage override inside the preferences draft.
+/// `None` selects Follow default (removes the override). Private workspaces are
+/// always ephemeral and ignore overrides.
+pub fn apply_workspace_storage_override(
+    preferences: &mut BrowserPreferences,
+    workspace_id: u64,
+    override_mode: Option<WorkspaceStorageMode>,
+) {
+    if workspace_id == 0 || Workspace::is_private_id(workspace_id) {
+        return;
+    }
+    match override_mode {
+        Some(mode) => {
+            preferences
+                .workspace_storage_overrides
+                .insert(workspace_id, mode);
+        }
+        None => {
+            preferences
+                .workspace_storage_overrides
+                .remove(&workspace_id);
+        }
+    }
 }
 
 /// Translate the two independent workspace forms into actions. The edit form
@@ -861,6 +887,8 @@ pub struct WorkspaceInfo {
     pub name: String,
     pub icon: WorkspaceIcon,
     pub color: WorkspaceColor,
+    /// Per-workspace storage override; `None` follows the settings default.
+    pub storage_mode: Option<WorkspaceStorageMode>,
     pub is_default: bool,
     pub is_active: bool,
 }
@@ -5704,16 +5732,27 @@ impl ChromeRenderer {
         }
     }
 
+    /// Top-left anchor and width for a transient toast inside the browser
+    /// content area (right of the rail and below the top HUD).
+    pub fn toast_geometry(screen: egui::Rect, rail_expanded: bool) -> (egui::Pos2, f32) {
+        let content_left = screen.left() + rail_width(rail_expanded);
+        let available_width = (screen.right() - content_left - 32.0).max(220.0);
+        let width = 330.0_f32.min(available_width);
+        let x = (screen.right() - 16.0 - width).max(content_left + 8.0);
+        let y = screen.top() + TOP_HUD_HEIGHT + 16.0;
+        (pos2(x, y), width)
+    }
+
     /// Paint a transient notification in the click-through overlay. The card is
     /// anchored to the top-right of the browser content so it never covers the
-    /// native rail and remains visible above the CEF child view.
+    /// native rail or top HUD and remains visible above the CEF child view.
     pub fn build_toast(ctx: &egui::Context, state: &ChromeState) {
         let Some(toast) = state.toast.as_ref() else {
             return;
         };
         let palette = state.palette();
         let screen = ctx.viewport_rect();
-        let width = 330.0_f32.min((screen.width() - 32.0).max(220.0));
+        let (anchor, width) = Self::toast_geometry(screen, state.rail_expanded);
         let accent = match toast.kind {
             ToastKind::Success => palette.shield_ok,
             ToastKind::Error => palette.close_icon,
@@ -5726,8 +5765,7 @@ impl ChromeRenderer {
 
         egui::Area::new(egui::Id::new("kasumi_native_toast"))
             .order(Order::Foreground)
-            .anchor(Align2::RIGHT_TOP, vec2(-16.0, 16.0))
-            .fixed_pos(pos2(screen.right() - 16.0, screen.top() + 16.0))
+            .fixed_pos(anchor)
             .movable(false)
             .show(ctx, |ui| {
                 ui.set_width(width);
@@ -6848,6 +6886,34 @@ impl ChromeRenderer {
                                 ui.separator();
                                 ui.add_space(6.0);
                                 ui.label(
+                                    RichText::new("WORKSPACE STORAGE")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette.rail_accent),
+                                );
+                                ui.add_space(3.0);
+                                ui.label("Default for workspaces without an override:");
+                                ui.horizontal(|ui| {
+                                    for mode in WorkspaceStorageMode::ALL {
+                                        ui.radio_value(
+                                            &mut draft.workspace_storage_default,
+                                            mode,
+                                            mode.label(),
+                                        );
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(
+                                        "Shared reuses one persistent session across Shared workspaces; Isolated gives each workspace its own cookies, cache, and storage. Changes apply to newly opened or woken tabs; open tabs keep their current context. Incognito always stays ephemeral.",
+                                    )
+                                    .size(12.5)
+                                    .color(palette.text),
+                                );
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                ui.label(
                                     RichText::new("DOWNLOADS")
                                         .size(12.5)
                                         .strong()
@@ -7138,6 +7204,47 @@ impl ChromeRenderer {
                                             ) {
                                                 appearance_committed = true;
                                             }
+                                            ui.add_space(5.0);
+                                            ui.label(
+                                                RichText::new("STORAGE")
+                                                    .size(11.5)
+                                                    .color(palette.rail_accent),
+                                            );
+                                            let mut storage_choice = draft
+                                                .workspace_storage_overrides
+                                                .get(&workspace.id)
+                                                .copied();
+                                            let previous_storage_choice = storage_choice;
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.radio_value(
+                                                    &mut storage_choice,
+                                                    None,
+                                                    "Follow default",
+                                                );
+                                                for mode in WorkspaceStorageMode::ALL {
+                                                    ui.radio_value(
+                                                        &mut storage_choice,
+                                                        Some(mode),
+                                                        mode.label(),
+                                                    );
+                                                }
+                                            });
+                                            if storage_choice != previous_storage_choice {
+                                                apply_workspace_storage_override(
+                                                    &mut draft,
+                                                    workspace.id,
+                                                    storage_choice,
+                                                );
+                                            }
+                                            let default_label =
+                                                draft.workspace_storage_default.label();
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Follow default currently uses {default_label}. Changes apply to newly opened or woken tabs; open tabs keep their current context.",
+                                                ))
+                                                .size(11.5)
+                                                .color(palette.text),
+                                            );
                                             ui.add_space(6.0);
                                             ui.horizontal(|ui| {
                                                 delete_clicked = material_button(

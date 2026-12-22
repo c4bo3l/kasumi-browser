@@ -1294,11 +1294,13 @@ impl KasumiBrowserHandler {
         let logical_width = main_size.width as f64 / main_scale;
         let content_left = rail_width(self.chrome_state.rail_expanded) as f64;
         let x = (logical_width - WEB_NOTIFICATION_WIDTH as f64 - 16.0).max(content_left + 8.0);
-        // Keep clear of a transient download toast in the shared overlay.
+        // Keep the notification inside the content area below the top HUD and
+        // clear of a transient toast in the shared overlay.
+        let content_top = TOP_HUD_HEIGHT as f64 + 16.0;
         let y = if self.chrome_state.toast.is_some() {
-            16.0 + 74.0
+            content_top + 74.0
         } else {
-            16.0
+            content_top
         };
         let content_origin = match main.inner_position().or_else(|_| main.outer_position()) {
             Ok(origin) => origin,
@@ -1644,15 +1646,19 @@ impl KasumiBrowserHandler {
             self.chrome_state.preferences.rail_expanded != preferences.rail_expanded;
         self.chrome_state.set_preferences(preferences.clone());
         tracing::info!(
-            "Applied preferences: search={}, home={}, adblock={}, idle={}m",
+            "Applied preferences: search={}, home={}, adblock={}, idle={}m, workspace_storage={}",
             preferences.search_engine.label(),
             preferences.home_url(),
             preferences.adblock_enabled,
-            preferences.idle_timeout_minutes
+            preferences.idle_timeout_minutes,
+            preferences.workspace_storage_default.label()
         );
 
         if let Some(storage) = self.storage_handle.as_ref() {
             storage.save_preferences(preferences.clone());
+        }
+        if let Some(tm) = self.tab_manager.as_mut() {
+            tm.apply_preferences(&preferences);
         }
 
         if rail_default_changed {
@@ -1735,8 +1741,29 @@ impl KasumiBrowserHandler {
                     open_download_path(&path, true);
                 }
             }
+            let cleanup_deleted_workspace = match &action {
+                UiAction::DeleteWorkspace { workspace_id } => self
+                    .tab_manager
+                    .as_ref()
+                    .is_some_and(|tm| tm.can_delete_workspace(*workspace_id)),
+                _ => false,
+            };
             if let Some(tm) = self.tab_manager.as_mut() {
-                tm.handle_ui_action(action);
+                tm.handle_ui_action(action.clone());
+            }
+            if cleanup_deleted_workspace {
+                if let UiAction::DeleteWorkspace { workspace_id } = action {
+                    // Remove the deleted workspace's durable storage override
+                    // only when TabManager actually accepted the deletion.
+                    let mut preferences = self.chrome_state.preferences.clone();
+                    if preferences
+                        .workspace_storage_overrides
+                        .remove(&workspace_id)
+                        .is_some()
+                    {
+                        self.apply_preferences(preferences);
+                    }
+                }
             }
             self.apply_layout();
         }
@@ -2310,13 +2337,15 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         }
         tracing::info!("winit resumed — creating main window");
 
-        let db_path = match runtime_data_dir() {
-            Ok(directory) => directory.join("kasumi_browser.db"),
+        let data_dir = match runtime_data_dir() {
+            Ok(directory) => directory,
             Err(error) => {
                 self.fail_startup(&format!("Failed to prepare runtime directory: {error}"));
                 return;
             }
         };
+        let db_path = data_dir.join("kasumi_browser.db");
+        let workspace_cache_root = data_dir.join("cache").join("workspaces");
         let preferences = StorageManager::load_preferences(&db_path);
 
         #[allow(unused_mut)]
@@ -2442,6 +2471,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             parent_view,
             rect,
             Some(storage_handle.clone()),
+            workspace_cache_root,
             &preferences,
             restored_workspaces,
             restored_bookmarks,

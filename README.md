@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Roadmap](ROADMAP.md) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.22.1**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.23.0**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 > **Platform availability:** Kasumi currently supports **macOS and Windows**. **Linux support is not available yet** and is deferred to a future release; Linux builds exit nonzero with a clear support-unavailable error before CEF initializes or any UI loop starts.
 
@@ -46,14 +46,15 @@ Current version: **0.22.1**. Version bumps land in release PRs and become offici
 
 ### Workspaces, commands, and settings
 
-- **Workspaces:** each workspace owns its pinned and regular tabs, selected tab, and default flag. Switch workspaces from the top HUD dropdown with inline creation, choose a default startup space, and create, rename, or delete spaces. Deleting a workspace moves its tabs and archives its bookmark folder.
+- **Workspace storage isolation:** Settings → General chooses the default workspace storage mode (**Shared** by default, or **Isolated**), and each workspace in Settings → Workspaces can Follow default, Shared, or Isolated. Shared workspaces reuse one persistent CEF request context under `<data_dir>/cache/workspaces/shared`; each Isolated workspace lazily gets its own persistent context and private `0700` cache directory under `<data_dir>/cache/workspaces/workspace-<id>`, isolating cookies, cache, and storage between Isolated workspaces. Changes apply only to browsers spawned or woken afterward; live tabs keep their current context. Deleting a workspace drops its isolated context and cache directory, and workspace ids are not reused while a cache directory exists. Incognito spaces always use an ephemeral in-memory context and never write storage to disk.
+- **Workspaces:** each workspace owns its pinned and regular tabs, selected tab, and default flag. Switch workspaces from the top HUD dropdown with inline creation, choose a default startup space, and create, rename, or delete spaces. Deleting a workspace moves its tabs (re-homing live browsers when the destination storage bucket differs) and archives its bookmark folder.
 - **Command palette:** `Cmd/Ctrl+K` searches tabs, bookmarks, and native actions, including portable exports, and resolves addresses or searches; `Cmd/Ctrl+L` opens it seeded with the active URL. It offers explicit open/search in this tab or a new tab, workspace labels, Material Symbols icons, keyboard selection, immediate focus, and click-outside dismissal.
-- **Native Settings dialog:** a centered modal Settings card in the shared transparent overlay with General, Workspaces, and Import / Export tabs. Preferences and workspace appearance/name edits autosave without a Save button; Done, Escape, or clicking outside dismisses the dialog.
+- **Native Settings dialog:** a centered modal Settings card in the shared transparent overlay with General, Workspaces, and Import / Export tabs. Preferences (including the workspace storage default and per-workspace Follow default/Shared/Isolated overrides) and workspace appearance/name edits autosave without a Save button; Done, Escape, or clicking outside dismisses the dialog.
 - **macOS app menu:** New Tab, New Incognito Window, Close Tab, Downloads, Bookmarks, History, Print, Settings, and Quit. Bookmarks and History mirror their native keyboard shortcuts.
 
 ### Privacy, performance, and web platform
 
-- **Incognito:** a reserved private workspace with a lazily created ephemeral CEF request context. Private tabs never write history, session, bookmarks, downloads, or site permissions to SQLite.
+- **Incognito:** a reserved private workspace with a lazily created ephemeral CEF request context (`persist_session_cookies = 0`, empty cache path) that is unaffected by Shared/Isolated workspace settings and dropped once private tabs and transfers finish. Private tabs never write history, session, bookmarks, downloads, or site permissions to SQLite, and camera/microphone decisions stay in memory only.
 - **Aggressive tab hibernation:** idle tabs are fully closed at the CEF `BrowserHost` level, with a configurable timeout, shortened timeout under high RAM pressure, and immediate hibernation of background tabs under critical pressure. Restored sessions reopen only the active tab live.
 - **Network-level blocking:** `adblock-rust` cancels ad and tracker subresource requests before Blink downloads or compiles them. Built-in starter rules work out of the box; optional EasyList/EasyPrivacy files can be added locally.
 - **Process consolidation:** Chromium switches enforce process-per-site and a renderer-process cap, with background networking and telemetry services disabled.

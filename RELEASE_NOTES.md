@@ -4,6 +4,36 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.23.0 — Unreleased
+
+### Added
+
+- Configurable workspace storage policy: Settings → General selects the default **Shared** (shipped default) or **Isolated** mode, and Settings → Workspaces lets each workspace Follow default, Shared, or Isolated. Overrides persist in the existing preferences JSON document without SQLite schema changes.
+- New `src/browser/workspace_context.rs` resolves request-context buckets and cache directories: Shared workspaces reuse one persistent context under `<data_dir>/cache/workspaces/shared`, Isolated workspaces lazily get private `0700` directories under `<data_dir>/cache/workspaces/workspace-<id>` with reused per-workspace contexts, and private spaces always use the ephemeral in-memory context.
+- Workspace moves and deletions re-home live browsers when the destination storage bucket differs; deletion drops the isolated context, removes its cache directory, and keeps workspace ids from being reused while a cache directory exists.
+- Settings UI and unit/isolation tests for workspace storage defaults, overrides, shared reuse, unique isolated cache directories, ephemeral private behavior, creation failure/retry, workspace-id non-reuse, move/delete re-homing, and zero cross-workspace cookie/cache/storage leaks.
+
+### Security
+
+- Every browser spawn now requires an explicit request context selected by the tab's workspace effective storage mode (or the ephemeral private bucket). Context or cache-directory creation failures log an error and fail closed; spawns and native downloads never fall back to CEF's persistent global context.
+- Downloads and media content-setting synchronization use the live browser's actual request context (or the private ephemeral context) and fail closed when no live context is available.
+- Restored site-permission content settings are applied to each non-private persistent workspace context when created instead of the CEF global context; private permissions remain memory-only.
+
+### Changed
+
+- Workspace storage preference changes apply only to browsers spawned or woken afterward; existing live tabs keep their current request context.
+- Anchored transient toast notifications inside the browser content area below the top HUD and right of the rail, and aligned the web-notification window to the same top inset so notifications no longer cover chrome controls.
+- Bumped the package, canonical spec, docs, and installer default version from `0.22.1` to `0.23.0`.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --lib workspace_context` (isolation suite passes with zero leaks)
+- `cargo test --all-targets`
+- Linux support is not available yet and the deferred Linux launch gate, `chrome-sandbox` `root:root` mode `4755` preflight, X11/XWayland groundwork, and staging documentation invariants remain passing.
+
+---
+
 ## v0.22.1 — Unreleased
 
 ### Security

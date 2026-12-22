@@ -27,12 +27,13 @@ use crate::browser::find;
 use crate::browser::parallel_download::{
     self, part_path_for_id, safe_file_name, DownloadWriter, SegmentRange,
 };
-use crate::browser::{adblocker, client, display_capture, print};
+use crate::browser::workspace_context::{ContextBucket, ContextCache, ContextSpec};
+use crate::browser::{adblocker, client, display_capture, print, workspace_context};
 use crate::config::{
     default_download_directory, BrowserPreferences, Workspace, WorkspaceColor, WorkspaceIcon,
-    WorkspaceStartupBehavior, DEVTOOLS_DEFAULT_HEIGHT, PARALLEL_DOWNLOAD_SEGMENTS,
-    RAM_CHECK_INTERVAL, RAM_CRITICAL_PRESSURE_THRESHOLD, RAM_HIGH_PRESSURE_THRESHOLD,
-    TAB_IDLE_TIMEOUT_PRESSURE, TAB_WATCHDOG_TICK_INTERVAL,
+    WorkspaceStartupBehavior, WorkspaceStorageMode, DEVTOOLS_DEFAULT_HEIGHT,
+    PARALLEL_DOWNLOAD_SEGMENTS, RAM_CHECK_INTERVAL, RAM_CRITICAL_PRESSURE_THRESHOLD,
+    RAM_HIGH_PRESSURE_THRESHOLD, TAB_IDLE_TIMEOUT_PRESSURE, TAB_WATCHDOG_TICK_INTERVAL,
 };
 use crate::events::{
     normalize_permission_origin, sanitize_chrome_text, BrowserEvent, BrowserEventSender,
@@ -815,10 +816,22 @@ pub struct TabManager {
     pub storage: Option<StorageHandle>,
     pub recently_closed: Vec<ClosedTab>,
 
-    // One in-memory CEF request context shared by the incognito workspace. It
-    // lives on the main UI thread and survives tab hibernation, but is dropped
-    // as soon as the last private tab closes.
-    private_context: Option<cef::RequestContext>,
+    // Runtime workspace cache root used for per-bucket request contexts.
+    workspace_cache_root: PathBuf,
+    // Lazy CEF request contexts keyed by storage bucket. Created only on the
+    // UI thread; live browsers keep their actual context across preference
+    // changes and are recreated only when a tab changes buckets.
+    workspace_contexts: ContextCache<cef::RequestContext>,
+    // Actual request-context bucket of each spawned browser, keyed by tab id.
+    // Cleared when its browser closes, hibernates, is re-homed, or on shutdown.
+    tab_context_buckets: HashMap<u64, ContextBucket>,
+    // Deleted workspace ids whose isolated context/cache dir cleanup waits
+    // until no live browser, pending close, or in-flight download can use them.
+    pending_workspace_context_cleanups: Vec<u64>,
+    // Resolved workspace storage policy from preferences. Changes apply only
+    // to browsers spawned afterward; live tabs keep their current context.
+    workspace_storage_default: WorkspaceStorageMode,
+    workspace_storage_overrides: BTreeMap<u64, WorkspaceStorageMode>,
     // Normal space to restore on the next launch when the user leaves the
     // incognito space visible. Private state is never persisted.
     last_normal_workspace_id: u64,
@@ -993,10 +1006,12 @@ impl TabManager {
         parent_window_view: *mut std::ffi::c_void,
         content_rect: ContentRect,
         storage: Option<StorageHandle>,
+        workspace_cache_root: PathBuf,
         preferences: &BrowserPreferences,
         workspaces: Vec<Workspace>,
         bookmarks: Vec<BookmarkItem>,
     ) -> Self {
+        let preferences = preferences.clone().normalized();
         let mut sys = System::new().ok();
         if let Some(system) = sys.as_mut() {
             system.refresh_memory();
@@ -1005,7 +1020,8 @@ impl TabManager {
         let used = sys.as_ref().map_or(0, System::used_memory);
         let adblock_engine = adblocker::create_adblock_engine();
         let adblock_enabled = Arc::new(AtomicBool::new(preferences.adblock_enabled));
-        let download_preferences = client::SharedDownloadPreferences::from_preferences(preferences);
+        let download_preferences =
+            client::SharedDownloadPreferences::from_preferences(&preferences);
 
         let mut workspaces = workspaces;
         // A private workspace must never be restored from SQLite, even if an
@@ -1025,6 +1041,11 @@ impl TabManager {
         bookmarks.retain(|bookmark| !Workspace::is_private_id(bookmark.workspace_id));
         if workspaces.is_empty() {
             workspaces.push(Workspace::default_workspace());
+        }
+        let workspace_storage_default = preferences.workspace_storage_default;
+        let workspace_storage_overrides = preferences.workspace_storage_overrides.clone();
+        for workspace in &mut workspaces {
+            workspace.storage_mode = workspace_storage_overrides.get(&workspace.id).copied();
         }
         // Reopen the last active space by default; the configurable default
         // workspace is used when the user prefers a fixed landing space.
@@ -1069,7 +1090,12 @@ impl TabManager {
             home_url: preferences.home_url().to_string(),
             storage,
             recently_closed: Vec::new(),
-            private_context: None,
+            workspace_cache_root,
+            workspace_contexts: ContextCache::new(),
+            tab_context_buckets: HashMap::new(),
+            pending_workspace_context_cleanups: Vec::new(),
+            workspace_storage_default,
+            workspace_storage_overrides,
             last_normal_workspace_id: active_workspace_id,
             private_download_ids: HashSet::new(),
             private_tab_ids: HashSet::new(),
@@ -1123,7 +1149,9 @@ impl TabManager {
     }
 
     /// Apply live preference changes. Shared CEF state uses atomics so no CEF
-    /// handler ever waits on a UI lock.
+    /// handler ever waits on a UI lock. Workspace storage policy changes affect
+    /// only browsers spawned or woken from now on; live tabs keep their current
+    /// CEF request context.
     pub fn apply_preferences(&mut self, preferences: &BrowserPreferences) {
         let preferences = preferences.clone().normalized();
         self.adblock_enabled
@@ -1131,6 +1159,121 @@ impl TabManager {
         self.download_preferences.apply(&preferences);
         self.idle_timeout = preferences.idle_timeout();
         self.home_url = preferences.home_url().to_string();
+        self.workspace_storage_default = preferences.workspace_storage_default;
+        self.workspace_storage_overrides = preferences.workspace_storage_overrides.clone();
+        self.sync_workspace_storage_modes();
+    }
+
+    fn sync_workspace_storage_modes(&mut self) {
+        for workspace in &mut self.workspaces {
+            if Self::is_private_workspace(workspace.id) {
+                workspace.storage_mode = None;
+            } else {
+                workspace.storage_mode =
+                    self.workspace_storage_overrides.get(&workspace.id).copied();
+            }
+        }
+    }
+
+    fn context_bucket_for_workspace(&self, workspace_id: u64) -> ContextBucket {
+        let is_private = Self::is_private_workspace(workspace_id);
+        let override_mode = self
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == workspace_id)
+            .and_then(|workspace| workspace.storage_mode)
+            .or_else(|| self.workspace_storage_overrides.get(&workspace_id).copied());
+        workspace_context::resolve_storage_bucket(
+            workspace_id,
+            is_private,
+            override_mode,
+            self.workspace_storage_default,
+        )
+    }
+
+    fn saved_content_setting_masks(&self) -> Vec<(String, u32, u32)> {
+        let mut masks: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+        for ((origin, permission), allowed) in &self.saved_site_permissions {
+            let bit = MediaAccessPermissions::bits_for_kind(permission);
+            if bit == 0 {
+                continue;
+            }
+            let entry = masks.entry(origin.clone()).or_insert((0, 0));
+            if *allowed {
+                entry.0 |= bit;
+            } else {
+                entry.1 |= bit;
+            }
+        }
+        masks
+            .into_iter()
+            .map(|(origin, (allowed, blocked))| (origin, allowed, blocked))
+            .collect()
+    }
+
+    fn apply_content_setting_masks(context: &cef::RequestContext, masks: &[(String, u32, u32)]) {
+        for (origin, allowed, blocked) in masks {
+            if *allowed != 0 {
+                sync_media_content_settings(Some(context), origin, *allowed, true);
+            }
+            if *blocked != 0 {
+                sync_media_content_settings(Some(context), origin, *blocked, false);
+            }
+        }
+    }
+
+    /// Resolve or lazily create the request context for one bucket. Persistent
+    /// buckets get a private 0700 directory under the runtime workspace cache
+    /// root; the private bucket is always ephemeral. Any failure returns an
+    /// error and leaves the cache empty so a later spawn can retry; callers
+    /// must fail closed rather than using CEF's global context.
+    fn resolve_workspace_context(
+        &mut self,
+        bucket: ContextBucket,
+    ) -> Result<cef::RequestContext, workspace_context::WorkspaceContextError> {
+        if let Some(context) = self.workspace_contexts.get(bucket) {
+            return Ok(context);
+        }
+        let root = self.workspace_cache_root.clone();
+        let spec = workspace_context::resolve_context_spec(&root, bucket)?;
+        let saved_masks = if matches!(bucket, ContextBucket::Private) {
+            Vec::new()
+        } else {
+            self.saved_content_setting_masks()
+        };
+        self.workspace_contexts.get_or_create(bucket, |_| {
+            let context = Self::create_cef_request_context(&spec)?;
+            Self::apply_content_setting_masks(&context, &saved_masks);
+            Ok(context)
+        })
+    }
+
+    fn create_cef_request_context(
+        spec: &ContextSpec,
+    ) -> Result<cef::RequestContext, workspace_context::WorkspaceContextError> {
+        let mut settings = cef::RequestContextSettings::default();
+        match spec.cache_path.as_ref() {
+            Some(path) => {
+                let Some(cache_path) = path.to_str() else {
+                    return Err(workspace_context::WorkspaceContextError::CreateContext {
+                        bucket: spec.bucket,
+                        reason: "cache path is not valid UTF-8".to_string(),
+                    });
+                };
+                settings.cache_path = CefString::from(cache_path);
+                settings.persist_session_cookies = if spec.persist_session_cookies { 1 } else { 0 };
+            }
+            None => {
+                settings.cache_path = CefString::from("");
+                settings.persist_session_cookies = 0;
+            }
+        }
+        cef::request_context_create_context(Some(&settings), None).ok_or_else(|| {
+            workspace_context::WorkspaceContextError::CreateContext {
+                bucket: spec.bucket,
+                reason: "request_context_create_context returned null".to_string(),
+            }
+        })
     }
 
     /// Replace startup metadata from SQLite. Active CEF callbacks never survive
@@ -1151,7 +1294,6 @@ impl TabManager {
     /// in-memory map and never reads or writes this cache.
     pub fn seed_site_permissions(&mut self, permissions: Vec<SitePermission>) {
         self.saved_site_permissions.clear();
-        let mut content_masks: BTreeMap<String, (u32, u32)> = BTreeMap::new();
         for permission in permissions {
             let origin = normalize_permission_origin(&permission.origin);
             if origin.is_empty() {
@@ -1159,34 +1301,27 @@ impl TabManager {
             }
             // Notification decisions live in the same table but do not map to a
             // CEF media bit, so they skip the Chromium content-setting sync.
-            if permission.permission != "notifications" {
-                let bit = MediaAccessPermissions::bits_for_kind(&permission.permission);
-                if bit == 0 {
-                    continue;
-                }
-                // Web apps such as Google Meet inspect Chromium's own
-                // content-setting state before requesting media. Restored
-                // decisions must be visible there too, not only in Kasumi's
-                // callback cache.
-                let entry = content_masks.entry(origin.clone()).or_insert((0, 0));
-                if permission.allowed {
-                    entry.0 |= bit;
-                } else {
-                    entry.1 |= bit;
-                }
+            if permission.permission != "notifications"
+                && MediaAccessPermissions::bits_for_kind(&permission.permission) == 0
+            {
+                continue;
             }
             self.saved_site_permissions
                 .insert((origin, permission.permission), permission.allowed);
         }
 
-        let global_context = cef::request_context_get_global_context();
-        for (origin, (allowed, blocked)) in content_masks {
-            if allowed != 0 {
-                sync_media_content_settings(global_context.as_ref(), &origin, allowed, true);
-            }
-            if blocked != 0 {
-                sync_media_content_settings(global_context.as_ref(), &origin, blocked, false);
-            }
+        // Never touch CEF's global request context: workspace browsers use
+        // dedicated buckets. Any already-created persistent contexts receive
+        // the saved content settings; future contexts receive them on creation.
+        let masks = self.saved_content_setting_masks();
+        let contexts: Vec<cef::RequestContext> = self
+            .workspace_contexts
+            .iter()
+            .filter(|(bucket, _)| !matches!(bucket, ContextBucket::Private))
+            .map(|(_, context)| context.clone())
+            .collect();
+        for context in contexts {
+            Self::apply_content_setting_masks(&context, &masks);
         }
     }
 
@@ -1327,25 +1462,26 @@ impl TabManager {
                 .is_some_and(|tab| Self::is_private_workspace(tab.workspace_id))
     }
 
-    /// Lazily create CEF's in-memory request context. An empty cache path puts
-    /// the browser into Chromium's incognito mode: cookies, HTTP cache,
-    /// IndexedDB, localStorage, and service workers stay off disk.
+    /// Lazily create CEF's in-memory incognito request context. An empty cache
+    /// path puts the browser into Chromium's incognito mode: cookies, HTTP
+    /// cache, IndexedDB, localStorage, and service workers stay off disk.
     fn private_context(&mut self) -> Option<cef::RequestContext> {
-        if self.private_context.is_none() {
-            let mut settings = cef::RequestContextSettings::default();
-            settings.cache_path = cef::CefString::from("");
-            settings.persist_session_cookies = 0;
-            self.private_context = cef::request_context_create_context(Some(&settings), None);
-            if self.private_context.is_none() {
-                tracing::error!("Could not create CEF incognito request context");
+        match self.resolve_workspace_context(ContextBucket::Private) {
+            Ok(context) => Some(context),
+            Err(error) => {
+                tracing::error!("Could not create CEF incognito request context: {error}");
+                None
             }
         }
-        self.private_context.clone()
     }
 
-    fn request_context_for_tab(&self, tab_id: u64) -> Option<cef::RequestContext> {
+    /// Return the request context actually owned by a live browser, or the
+    /// ephemeral private context for an incognito origin. Non-private tabs
+    /// without a live browser return `None` so downloads and permission syncs
+    /// fail closed instead of falling back to CEF's global context.
+    fn live_request_context_for_tab(&self, tab_id: u64) -> Option<cef::RequestContext> {
         if self.is_private_tab(tab_id) {
-            return self.private_context.clone();
+            return self.workspace_contexts.get(ContextBucket::Private);
         }
         self.tabs
             .iter()
@@ -1358,7 +1494,7 @@ impl TabManager {
     /// Drop the incognito request context only once no private tab or private
     /// download can still issue a request through it. Deferring this until after
     /// event draining keeps a download whose source tab just closed from falling
-    /// back to the persistent global CEF context.
+    /// back to any persistent context.
     fn cleanup_private_context_if_idle(&mut self) {
         if self.shutting_down
             || self
@@ -1377,8 +1513,47 @@ impl TabManager {
                 .keys()
                 .any(|id| self.is_private_download_id(*id));
         if !has_active_private_download {
-            self.private_context = None;
+            self.workspace_contexts.remove(ContextBucket::Private);
             self.private_site_permissions.clear();
+        }
+    }
+
+    fn workspace_context_in_use(&self, workspace_id: u64) -> bool {
+        let bucket = ContextBucket::Isolated(workspace_id);
+        self.tab_context_buckets
+            .values()
+            .any(|tracked| *tracked == bucket)
+            || !self.pending_browser_closes.is_empty()
+            || self.pending_browser_creates > 0
+            || !self.parallel_downloads.is_empty()
+            || self.downloads.iter().any(|info| !info.is_finished())
+    }
+
+    /// Clean up deleted workspaces' isolated contexts and cache directories
+    /// only once no live browser, pending close, or in-flight download can
+    /// still use them. The cache directory keeps the deleted id unavailable
+    /// for reuse until this cleanup succeeds.
+    fn cleanup_pending_workspace_contexts(&mut self) {
+        if self.pending_workspace_context_cleanups.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_workspace_context_cleanups);
+        for workspace_id in pending {
+            if self.workspace_context_in_use(workspace_id) {
+                self.pending_workspace_context_cleanups.push(workspace_id);
+                continue;
+            }
+            self.workspace_contexts
+                .remove(ContextBucket::Isolated(workspace_id));
+            if let Err(error) = workspace_context::remove_context_cache_dir(
+                &self.workspace_cache_root,
+                workspace_id,
+            ) {
+                tracing::warn!(
+                    "Could not remove isolated cache dir for deleted workspace {workspace_id}: {error}"
+                );
+                self.pending_workspace_context_cleanups.push(workspace_id);
+            }
         }
     }
 
@@ -1502,8 +1677,15 @@ impl TabManager {
         // Only an explicit Allow/Deny may become a Chromium content setting;
         // a transient dismissal (Escape/click-outside) must leave no rule.
         if persist && !private {
-            let context = tab_id.and_then(|id| self.request_context_for_tab(id));
-            sync_media_content_settings(context.as_ref(), &origin, permissions, granted);
+            match tab_id.and_then(|id| self.live_request_context_for_tab(id)) {
+                Some(context) => {
+                    sync_media_content_settings(Some(&context), &origin, permissions, granted)
+                }
+                None => tracing::warn!(
+                    "Not syncing media content settings for tab {:?}: live browser request context unavailable",
+                    tab_id
+                ),
+            }
         }
         tracing::info!(
             "Resolving {} media callback(s) for tab {} as {}",
@@ -1834,7 +2016,7 @@ impl TabManager {
         }
         self.workspaces
             .retain(|workspace| !Self::is_private_workspace(workspace.id));
-        // `private_context` is dropped after event draining (see
+        // The private request context is dropped after event draining (see
         // `cleanup_private_context_if_idle`) so a download event queued right
         // before the last private tab closed still uses the incognito context.
         self.private_site_permissions.clear();
@@ -2041,26 +2223,50 @@ impl TabManager {
 
         let (download_id, _) = (info.id, info.url.clone());
         let private_download = self.is_private_download(&info);
-        if private_download && self.private_context().is_none() {
-            tracing::error!(
-                "Refusing to start private download {download_id}: incognito request context unavailable"
-            );
-            self.parallel_downloads.remove(&download_id);
-            if let Some(callback) = self.download_callbacks.remove(&download_id) {
-                callback.cancel();
-            }
-            info.engine = DownloadEngine::Parallel;
-            info.state = DownloadState::Interrupted;
-            info.current_speed = 0;
-            info.updated_at = Self::now_unix_secs();
-            self.record_download(info.clone(), None);
-            self.queue_download_notification(&info, DownloadNotificationKind::Failed);
-            return;
-        }
+        // Downloads always run through the source browser's actual request
+        // context (or the ephemeral incognito context). A missing context
+        // fails closed; CEF's global context is never used as a fallback.
         let context = if private_download {
-            self.private_context()
+            match self.private_context() {
+                Some(context) => context,
+                None => {
+                    tracing::error!(
+                        "Refusing to start private download {download_id}: incognito request context unavailable"
+                    );
+                    self.parallel_downloads.remove(&download_id);
+                    if let Some(callback) = self.download_callbacks.remove(&download_id) {
+                        callback.cancel();
+                    }
+                    info.engine = DownloadEngine::Parallel;
+                    info.state = DownloadState::Interrupted;
+                    info.current_speed = 0;
+                    info.updated_at = Self::now_unix_secs();
+                    self.record_download(info.clone(), None);
+                    self.queue_download_notification(&info, DownloadNotificationKind::Failed);
+                    return;
+                }
+            }
         } else {
-            self.request_context_for_tab(info.tab_id)
+            match self.live_request_context_for_tab(info.tab_id) {
+                Some(context) => context,
+                None => {
+                    tracing::error!(
+                        "Refusing to start download {download_id}: live browser request context unavailable for tab {}",
+                        info.tab_id
+                    );
+                    self.parallel_downloads.remove(&download_id);
+                    if let Some(callback) = self.download_callbacks.remove(&download_id) {
+                        callback.cancel();
+                    }
+                    info.engine = DownloadEngine::Parallel;
+                    info.state = DownloadState::Interrupted;
+                    info.current_speed = 0;
+                    info.updated_at = Self::now_unix_secs();
+                    self.record_download(info.clone(), None);
+                    self.queue_download_notification(&info, DownloadNotificationKind::Failed);
+                    return;
+                }
+            }
         };
         let probe = parallel_download::start_probe(
             &self.event_sender,
@@ -2166,7 +2372,7 @@ impl TabManager {
             || tab_id.is_some_and(|tab_id| self.is_private_tab(tab_id));
         let context = if private_download {
             match self.private_context() {
-                Some(context) => Some(context),
+                Some(context) => context,
                 None => {
                     tracing::error!(
                         "Aborting private download {download_id}: incognito request context unavailable"
@@ -2176,7 +2382,16 @@ impl TabManager {
                 }
             }
         } else {
-            tab_id.and_then(|tab_id| self.request_context_for_tab(tab_id))
+            match tab_id.and_then(|tab_id| self.live_request_context_for_tab(tab_id)) {
+                Some(context) => context,
+                None => {
+                    tracing::error!(
+                        "Aborting download {download_id}: live browser request context unavailable"
+                    );
+                    self.fail_native_download(download_id);
+                    return;
+                }
+            }
         };
         let Some(runtime) = self.parallel_downloads.get_mut(&download_id) else {
             return;
@@ -2275,7 +2490,7 @@ impl TabManager {
 
         let context = if self.is_private_download_id(download_id) || self.is_private_tab(tab_id) {
             match self.private_context() {
-                Some(context) => Some(context),
+                Some(context) => context,
                 None => {
                     tracing::error!(
                         "Aborting private download {download_id}: incognito request context unavailable"
@@ -2285,7 +2500,16 @@ impl TabManager {
                 }
             }
         } else {
-            self.request_context_for_tab(tab_id)
+            match self.live_request_context_for_tab(tab_id) {
+                Some(context) => context,
+                None => {
+                    tracing::error!(
+                        "Aborting download {download_id}: live browser request context unavailable"
+                    );
+                    self.fail_native_download(download_id);
+                    return;
+                }
+            }
         };
 
         let generation = self.next_download_generation;
@@ -2641,10 +2865,21 @@ impl TabManager {
     }
 
     fn resume_native_download(&mut self, download_id: u32) {
-        if self.parallel_downloads.contains_key(&download_id) {
-            if self.is_private_download_id(download_id) && self.private_context().is_none() {
+        if let Some(tab_id) = self
+            .parallel_downloads
+            .get(&download_id)
+            .map(|runtime| runtime.tab_id)
+        {
+            let private_download =
+                self.is_private_download_id(download_id) || self.is_private_tab(tab_id);
+            let has_context = if private_download {
+                self.private_context().is_some()
+            } else {
+                self.live_request_context_for_tab(tab_id).is_some()
+            };
+            if !has_context {
                 tracing::error!(
-                    "Cannot resume private download {download_id}: incognito request context unavailable"
+                    "Cannot resume download {download_id}: request context unavailable"
                 );
                 self.fail_native_download(download_id);
                 return;
@@ -2955,6 +3190,7 @@ impl TabManager {
         self.flush_pending_history_titles();
         self.pending_browser_spawns.clear();
         self.pending_navigation_checks.clear();
+        self.tab_context_buckets.clear();
         if let Some(pending) = self.pending_print_dialog.take() {
             pending.callback.cancel();
         }
@@ -3120,9 +3356,36 @@ impl TabManager {
         }
 
         let old_workspace = self.tabs[index].workspace_id;
+        let destination_bucket = self.context_bucket_for_workspace(workspace_id);
+        let live_bucket = self.tab_context_buckets.get(&tab_id).copied();
+        let bucket_changed = live_bucket.is_some_and(|bucket| bucket != destination_bucket);
         let was_active = self.active_tab_id == Some(tab_id);
         let mut tab = self.tabs.remove(index);
         tab.workspace_id = workspace_id;
+        let old_url = tab.url.clone();
+        if bucket_changed {
+            // Moving between storage buckets re-homes the live browser: close
+            // it (and DevTools) and respawn it in the destination context if it
+            // is active; background tabs wake lazily in the new bucket.
+            self.tab_context_buckets.remove(&tab_id);
+            self.cancel_pending_browser_spawn(tab_id);
+            if let Some(devtools_browser) = tab.devtools.docked_browser.take() {
+                Self::hide_devtools_browser_view(&devtools_browser);
+                Self::close_tracked_browser(&mut self.pending_browser_closes, devtools_browser);
+            }
+            tab.devtools.reset_closed();
+            tab.devtools.pending_create = None;
+            if let Some(browser) = tab.browser.take() {
+                Self::close_tracked_browser(&mut self.pending_browser_closes, browser);
+            }
+            tab.blocked_requests = 0;
+            tab.is_loading = false;
+            if was_active {
+                tab.state = TabState::Active;
+            } else {
+                tab.state = TabState::Hibernated;
+            }
+        }
         let at = insertion_index(&self.tabs, workspace_id, None, false);
         self.tabs.insert(at, tab);
 
@@ -3141,6 +3404,9 @@ impl TabManager {
         if was_active {
             self.active_workspace_id = workspace_id;
             self.active_tab_by_workspace.insert(workspace_id, tab_id);
+            if bucket_changed {
+                self.queue_browser_spawn(tab_id, old_url, BrowserSpawnMode::ActiveOnly);
+            }
             self.show_active_tab_view();
         }
         self.sync_session();
@@ -3235,6 +3501,7 @@ impl TabManager {
             self.private_tab_ids.insert(id);
         }
         let mut tab = self.tabs.remove(index);
+        self.tab_context_buckets.remove(&id);
         let private_workspace_closed = self.cleanup_private_workspace_if_empty(workspace_id);
         self.recently_closed.push(closed_tab_from(&tab, index));
         if self.active_tab_by_workspace.get(&tab.workspace_id) == Some(&id) {
@@ -3330,6 +3597,7 @@ impl TabManager {
         }
 
         self.cancel_pending_browser_spawn(id);
+        self.tab_context_buckets.remove(&id);
         self.discard_media_permissions_for_tab(id);
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             tracing::info!("Hibernating tab {} ({})", id, tab.title);
@@ -3485,19 +3753,27 @@ impl TabManager {
     pub fn create_workspace(&mut self, name: String, icon: WorkspaceIcon, color: WorkspaceColor) {
         let name = self.unique_workspace_name(&name, None);
 
-        let highest = self
+        let existing_ids: Vec<u64> = self
             .workspaces
             .iter()
             .filter(|workspace| !Self::is_private_workspace(workspace.id))
             .map(|workspace| workspace.id)
-            .max()
-            .unwrap_or(Workspace::DEFAULT_ID);
-        let id = highest.checked_add(1).unwrap_or(Workspace::DEFAULT_ID + 1);
+            .collect();
+        let Some(id) = workspace_context::next_available_workspace_id(
+            &self.workspace_cache_root,
+            &existing_ids,
+        ) else {
+            tracing::error!(
+                "Could not create workspace {name:?}: no unused workspace id available"
+            );
+            return;
+        };
         self.workspaces.push(Workspace {
             id,
             name,
             icon,
             color,
+            storage_mode: None,
             is_default: false,
             is_active: false,
         });
@@ -3544,16 +3820,26 @@ impl TabManager {
         self.sync_session();
     }
 
-    /// Delete a workspace without losing its tabs or bookmarks. Tabs move to
-    /// the first remaining workspace; bookmarks move to an archived folder.
-    pub fn delete_workspace(&mut self, workspace_id: u64) {
-        if Self::is_private_workspace(workspace_id)
-            || self.workspaces.len() <= 1
-            || !self
+    /// True when `delete_workspace` will accept the request: the workspace
+    /// exists, is not the private space, and another normal workspace remains.
+    pub fn can_delete_workspace(&self, workspace_id: u64) -> bool {
+        !Self::is_private_workspace(workspace_id)
+            && self
+                .workspaces
+                .iter()
+                .filter(|workspace| !Self::is_private_workspace(workspace.id))
+                .count()
+                > 1
+            && self
                 .workspaces
                 .iter()
                 .any(|workspace| workspace.id == workspace_id)
-        {
+    }
+
+    /// Delete a workspace without losing its tabs or bookmarks. Tabs move to
+    /// the first remaining workspace; bookmarks move to an archived folder.
+    pub fn delete_workspace(&mut self, workspace_id: u64) {
+        if !self.can_delete_workspace(workspace_id) {
             return;
         }
 
@@ -3580,11 +3866,48 @@ impl TabManager {
             .active_tab_id
             .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
             .is_some_and(|tab| tab.workspace_id == workspace_id);
+        let target_bucket = self.context_bucket_for_workspace(target_id);
+        let active_tab_id = self.active_tab_id;
 
+        let mut active_tab_url: Option<String> = None;
+        let mut rehomed_ids: Vec<u64> = Vec::new();
         for tab in &mut self.tabs {
-            if tab.workspace_id == workspace_id {
-                tab.workspace_id = target_id;
+            if tab.workspace_id != workspace_id {
+                continue;
             }
+            tab.workspace_id = target_id;
+            let destination_differs = self
+                .tab_context_buckets
+                .get(&tab.id)
+                .is_some_and(|bucket| *bucket != target_bucket);
+            if !destination_differs {
+                continue;
+            }
+            // Re-home only live browsers whose actual context bucket differs
+            // from the destination bucket: close the old browser and let the
+            // active tab respawn in the destination context.
+            self.tab_context_buckets.remove(&tab.id);
+            rehomed_ids.push(tab.id);
+            if let Some(devtools_browser) = tab.devtools.docked_browser.take() {
+                Self::hide_devtools_browser_view(&devtools_browser);
+                Self::close_tracked_browser(&mut self.pending_browser_closes, devtools_browser);
+            }
+            tab.devtools.reset_closed();
+            tab.devtools.pending_create = None;
+            if let Some(browser) = tab.browser.take() {
+                Self::close_tracked_browser(&mut self.pending_browser_closes, browser);
+            }
+            tab.blocked_requests = 0;
+            tab.is_loading = false;
+            if Some(tab.id) == active_tab_id {
+                tab.state = TabState::Active;
+                active_tab_url = Some(tab.url.clone());
+            } else {
+                tab.state = TabState::Hibernated;
+            }
+        }
+        for tab_id in &rehomed_ids {
+            self.cancel_pending_browser_spawn(*tab_id);
         }
         self.active_tab_by_workspace.remove(&workspace_id);
         if active_tab_in_deleted {
@@ -3594,13 +3917,35 @@ impl TabManager {
         }
         self.workspaces
             .retain(|workspace| workspace.id != workspace_id);
+        self.workspace_storage_overrides.remove(&workspace_id);
         self.regroup_tabs();
+
+        // Defer dropping the isolated context and removing its cache directory
+        // while live browsers, pending closes, or in-flight downloads can still
+        // use it. The directory keeps the deleted id unavailable for reuse
+        // until cleanup actually succeeds.
+        if !self
+            .pending_workspace_context_cleanups
+            .contains(&workspace_id)
+        {
+            self.pending_workspace_context_cleanups.push(workspace_id);
+        }
+        self.cleanup_pending_workspace_contexts();
 
         if active_was_deleted {
             self.active_workspace_id = target_id;
+            if let Some(url) = active_tab_url {
+                if let Some(active_id) = self.active_tab_id {
+                    self.queue_browser_spawn(active_id, url, BrowserSpawnMode::ActiveOnly);
+                }
+            }
             if self.active_tab_id.is_some() {
                 self.show_active_tab_view();
             }
+        } else if let (Some(url), Some(active_id)) = (active_tab_url, active_tab_id) {
+            // The active tab moved even if the visible workspace flag was
+            // inconsistent; respawn it in the destination bucket.
+            self.queue_browser_spawn(active_id, url, BrowserSpawnMode::ActiveOnly);
         }
         if default_was_deleted {
             // Never leave the browser without a startup workspace.
@@ -3949,23 +4294,29 @@ impl TabManager {
         if self.shutting_down {
             return false;
         }
-        // Private tabs receive CEF's in-memory request context. Keeping it on
-        // the UI thread avoids sharing a request context across FFI handlers,
-        // and a missing private context fails closed instead of falling back to
-        // CEF's persistent global context.
-        let is_private = self.is_private_tab(tab_id);
-        let mut private_context = if is_private {
-            self.private_context()
-        } else {
-            None
-        };
-        if is_private && private_context.is_none() {
-            tracing::error!(
-                "Refusing to spawn private browser for tab {tab_id}: incognito request context unavailable"
-            );
+        // Every browser receives an explicit request context selected by its
+        // workspace's effective storage mode (or the ephemeral private bucket).
+        // Missing contexts fail closed; CEF's persistent global context is
+        // never used as a fallback.
+        let Some(workspace_id) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.workspace_id)
+        else {
+            tracing::error!("Refusing to spawn browser for missing tab {tab_id}");
             self.pending_navigation_checks.remove(&tab_id);
             return false;
-        }
+        };
+        let bucket = self.context_bucket_for_workspace(workspace_id);
+        let mut context = match self.resolve_workspace_context(bucket) {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::error!("Refusing to spawn browser for tab {tab_id} in {bucket}: {error}");
+                self.pending_navigation_checks.remove(&tab_id);
+                return false;
+            }
+        };
         // Each browser gets a one-way channel for the latest native print
         // options. CEF's Linux print handler drains it on the UI thread when
         // the print-ready PDF is ready, without sharing a mutable lock.
@@ -4026,15 +4377,17 @@ impl TabManager {
             Some(&cef_url),
             Some(&browser_settings),
             None,
-            private_context.as_mut(),
+            Some(&mut context),
         );
 
         let created = success == 1;
         if created {
             self.pending_browser_creates = self.pending_browser_creates.saturating_add(1);
+            self.tab_context_buckets.insert(tab_id, bucket);
             tracing::info!("Spawned browser for tab {} (url: {})", tab_id, url);
         } else {
             tracing::error!("cef::browser_host_create_browser failed for tab {}", tab_id);
+            self.tab_context_buckets.remove(&tab_id);
             self.pending_navigation_checks.remove(&tab_id);
         }
         created
@@ -4435,6 +4788,7 @@ impl TabManager {
         }
         self.resolve_ready_auto_media_permissions();
         self.cleanup_private_context_if_idle();
+        self.cleanup_pending_workspace_contexts();
         handled
     }
 
@@ -4659,13 +5013,14 @@ impl TabManager {
                 // camera/microphone access is still in the "prompt" state.
                 if !private {
                     if let Some(allowed) = auto_decision {
-                        let context = self.request_context_for_tab(tab_id);
-                        sync_media_content_settings(
-                            context.as_ref(),
-                            &origin,
-                            permissions,
-                            allowed,
-                        );
+                        if let Some(context) = self.live_request_context_for_tab(tab_id) {
+                            sync_media_content_settings(
+                                Some(&context),
+                                &origin,
+                                permissions,
+                                allowed,
+                            );
+                        }
                     }
                 }
                 // Meet requests audio a few milliseconds before video. Let a
@@ -5325,6 +5680,7 @@ impl TabManager {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if browser_identity_matches(current_id, browser_id) {
                         tab.browser = None;
+                        self.tab_context_buckets.remove(&tab_id);
                         if let Some(devtools_browser) = tab.devtools.docked_browser.take() {
                             Self::hide_devtools_browser_view(&devtools_browser);
                             Self::close_tracked_browser(
@@ -6785,6 +7141,7 @@ impl TabManager {
         let ram_ratio = ram_pressure(self.ram_used_bytes, self.ram_total_bytes);
 
         self.cleanup_private_context_if_idle();
+        self.cleanup_pending_workspace_contexts();
         // Critical memory pressure: hibernate ALL background tabs immediately
         if is_critical_pressure(ram_ratio) {
             tracing::warn!(
@@ -6892,6 +7249,7 @@ impl TabManager {
                 name: sanitize_chrome_text(&workspace.name),
                 icon: workspace.icon,
                 color: workspace.color,
+                storage_mode: workspace.storage_mode,
                 is_default: workspace.is_default,
                 is_active: workspace.id == self.active_workspace_id,
             })

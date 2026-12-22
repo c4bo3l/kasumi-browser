@@ -3,29 +3,30 @@ use egui_material_icons::icons::ICON_VISIBILITY_OFF;
 use std::path::PathBuf;
 
 use super::{
-    active_bookmark_key, advance_command_selection, apply_command_item, bookmark_star_points,
-    clamp_command_selection, command_palette_click_outside, command_palette_items,
-    download_engine_label, download_eta_label, download_rail_badge, download_row_uses_progress_bar,
-    download_state_label, downloads_bubble_anchor, downloads_bubble_size, filter_bookmarks,
-    filter_history, filter_history_indices, find_bar_geometry, focus_request_after_render,
-    format_download_bytes, format_history_time, loading_spinner_angle, loading_spinner_point,
-    normalize_bookmark_url, page_tooltip_anchor, palette_row_fill, permission_prompt_action,
-    preferred_surface_format, rail_menu_anchor, rail_menu_click_outside, rail_menu_items,
-    rail_menu_metrics, rail_menu_ui_action, rail_status_icon_size, rail_tooltip_enabled,
-    rail_tooltip_metrics, register_material_icon_font, repaint_deadline, resolve_omnibox,
-    resolve_omnibox_with_search, sanitize_chrome_text, tab_close_center, tab_status_center,
-    take_due_repaint, tooltip_size_for_text, top_hud_tooltip_anchor, truncate_title,
-    workspace_form_actions, workspace_rail_entries, BookmarkInfo, ChromePalette, ChromeRenderer,
-    ChromeState, ChromeTheme, CommandAction, DevToolsHudAction, DownloadBadge, DownloadSummary,
-    PermissionPrompt, PermissionPromptKind, PrintDialogState, RailEntry, RailMenuAction,
-    SettingsTab, TabDisplayState, TabInfo, ToastKind, TopHudNav, WorkspaceInfo, RAIL_STATUS_HEIGHT,
+    active_bookmark_key, advance_command_selection, apply_command_item,
+    apply_workspace_storage_override, bookmark_star_points, clamp_command_selection,
+    command_palette_click_outside, command_palette_items, download_engine_label,
+    download_eta_label, download_rail_badge, download_row_uses_progress_bar, download_state_label,
+    downloads_bubble_anchor, downloads_bubble_size, filter_bookmarks, filter_history,
+    filter_history_indices, find_bar_geometry, focus_request_after_render, format_download_bytes,
+    format_history_time, loading_spinner_angle, loading_spinner_point, normalize_bookmark_url,
+    page_tooltip_anchor, palette_row_fill, permission_prompt_action, preferred_surface_format,
+    rail_menu_anchor, rail_menu_click_outside, rail_menu_items, rail_menu_metrics,
+    rail_menu_ui_action, rail_status_icon_size, rail_tooltip_enabled, rail_tooltip_metrics,
+    register_material_icon_font, repaint_deadline, resolve_omnibox, resolve_omnibox_with_search,
+    sanitize_chrome_text, tab_close_center, tab_status_center, take_due_repaint,
+    tooltip_size_for_text, top_hud_tooltip_anchor, truncate_title, workspace_form_actions,
+    workspace_rail_entries, BookmarkInfo, ChromePalette, ChromeRenderer, ChromeState, ChromeTheme,
+    CommandAction, DevToolsHudAction, DownloadBadge, DownloadSummary, PermissionPrompt,
+    PermissionPromptKind, PrintDialogState, RailEntry, RailMenuAction, SettingsTab,
+    TabDisplayState, TabInfo, ToastKind, TopHudNav, WorkspaceInfo, RAIL_STATUS_HEIGHT,
     RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED, TOOLTIP_HEIGHT_COLLAPSED,
     TOOLTIP_HEIGHT_EXPANDED, TOOLTIP_MAX_WIDTH,
 };
 use crate::config::{
-    BrowserPreferences, SearchEngine, Workspace, WorkspaceColor, WorkspaceIcon, DEFAULT_HOME_URL,
-    DEFAULT_SEARCH_URL_PREFIX, DEVTOOLS_HEADER_HEIGHT, HISTORY_VISIBLE_PAGE_SIZE,
-    RAIL_WIDTH_COLLAPSED, RAIL_WIDTH_EXPANDED, TOP_HUD_HEIGHT,
+    BrowserPreferences, SearchEngine, Workspace, WorkspaceColor, WorkspaceIcon,
+    WorkspaceStorageMode, DEFAULT_HOME_URL, DEFAULT_SEARCH_URL_PREFIX, DEVTOOLS_HEADER_HEIGHT,
+    HISTORY_VISIBLE_PAGE_SIZE, RAIL_WIDTH_COLLAPSED, RAIL_WIDTH_EXPANDED, TOP_HUD_HEIGHT,
 };
 use crate::events::{
     DownloadEngine, DownloadInfo, DownloadNotification, DownloadNotificationKind, DownloadState,
@@ -478,6 +479,28 @@ fn copy_url_shortcut_without_a_page_does_nothing() {
     assert!(!state.copy_url_requested);
     assert!(output.platform_output.commands.is_empty());
     assert!(state.toast.is_none());
+}
+
+#[test]
+fn toast_geometry_places_copy_notice_below_hud_and_right_of_rail() {
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+    let (anchor, width) = ChromeRenderer::toast_geometry(screen, true);
+    assert_eq!(width, 330.0);
+    assert_eq!(anchor.x, 1280.0 - 16.0 - 330.0);
+    assert_eq!(anchor.y, TOP_HUD_HEIGHT + 16.0);
+    assert!(anchor.x >= 208.0 + 8.0);
+    assert!(anchor.y >= TOP_HUD_HEIGHT);
+
+    let (collapsed_anchor, _) = ChromeRenderer::toast_geometry(screen, false);
+    assert_eq!(collapsed_anchor.x, anchor.x);
+    assert_eq!(collapsed_anchor.y, anchor.y);
+
+    let narrow = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 800.0));
+    let (narrow_anchor, narrow_width) = ChromeRenderer::toast_geometry(narrow, true);
+    assert_eq!(narrow_width, 260.0);
+    assert_eq!(narrow_anchor.x, 224.0);
+    assert_eq!(narrow_anchor.y, TOP_HUD_HEIGHT + 16.0);
+    assert!(narrow_anchor.x >= 208.0 + 8.0);
 }
 
 #[test]
@@ -1458,6 +1481,7 @@ fn initial_theme_is_selected_once_and_preferences_do_not_track_os_theme() {
             name: "Studio".to_string(),
             icon: WorkspaceIcon::Palette,
             color,
+            storage_mode: None,
             is_default: true,
             is_active: true,
         }];
@@ -1482,6 +1506,7 @@ fn workspace_color_tints_whole_native_chrome_palette() {
         name: "Studio".to_string(),
         icon: WorkspaceIcon::Palette,
         color: WorkspaceColor::Green,
+        storage_mode: None,
         is_default: true,
         is_active: true,
     }];
@@ -1630,6 +1655,7 @@ fn bookmark_manager_renders_search_and_editor_without_invalid_layout() {
         name: "Personal".to_string(),
         icon: WorkspaceIcon::Work,
         color: WorkspaceColor::Blue,
+        storage_mode: None,
         is_default: true,
         is_active: true,
     }];
@@ -1797,6 +1823,7 @@ fn workspace_forms_are_separate_when_creating() {
         name: "Personal".to_string(),
         icon: WorkspaceIcon::Work,
         color: WorkspaceColor::Blue,
+        storage_mode: None,
         is_default: true,
         is_active: true,
     };
@@ -1831,6 +1858,7 @@ fn workspace_edit_autosaves_committed_name_and_appearance_only_when_changed() {
         name: "Personal".to_string(),
         icon: WorkspaceIcon::Work,
         color: WorkspaceColor::Blue,
+        storage_mode: None,
         is_default: true,
         is_active: true,
     };
@@ -1916,6 +1944,47 @@ fn workspace_edit_autosaves_committed_name_and_appearance_only_when_changed() {
 }
 
 #[test]
+fn workspace_storage_override_controls_follow_default_shared_and_isolated() {
+    let mut prefs = BrowserPreferences::default();
+    assert!(prefs.workspace_storage_overrides.is_empty());
+    assert_eq!(
+        prefs.workspace_storage_default,
+        WorkspaceStorageMode::Shared
+    );
+
+    apply_workspace_storage_override(&mut prefs, 2, Some(WorkspaceStorageMode::Isolated));
+    assert_eq!(
+        prefs.workspace_storage_overrides.get(&2),
+        Some(&WorkspaceStorageMode::Isolated)
+    );
+    apply_workspace_storage_override(&mut prefs, 2, Some(WorkspaceStorageMode::Shared));
+    assert_eq!(
+        prefs.workspace_storage_overrides.get(&2),
+        Some(&WorkspaceStorageMode::Shared)
+    );
+    apply_workspace_storage_override(&mut prefs, 2, None);
+    assert!(!prefs.workspace_storage_overrides.contains_key(&2));
+
+    // Private ids and id zero are never override targets.
+    apply_workspace_storage_override(
+        &mut prefs,
+        Workspace::PRIVATE_ID,
+        Some(WorkspaceStorageMode::Isolated),
+    );
+    apply_workspace_storage_override(&mut prefs, 0, Some(WorkspaceStorageMode::Isolated));
+    assert!(prefs.workspace_storage_overrides.is_empty());
+
+    // The Settings dialog passes preference edits through this action so only
+    // future spawns pick up the changed storage mode.
+    prefs.workspace_storage_default = WorkspaceStorageMode::Isolated;
+    let normalized = prefs.normalized();
+    assert_eq!(
+        normalized.workspace_storage_default,
+        WorkspaceStorageMode::Isolated
+    );
+}
+
+#[test]
 fn settings_seeds_separate_workspace_forms() {
     let mut state = ChromeState::default();
     state.workspaces = vec![
@@ -1924,6 +1993,7 @@ fn settings_seeds_separate_workspace_forms() {
             name: "Personal".to_string(),
             icon: WorkspaceIcon::Work,
             color: WorkspaceColor::Blue,
+            storage_mode: None,
             is_default: true,
             is_active: false,
         },
@@ -1932,6 +2002,7 @@ fn settings_seeds_separate_workspace_forms() {
             name: "Studio".to_string(),
             icon: WorkspaceIcon::Palette,
             color: WorkspaceColor::Purple,
+            storage_mode: None,
             is_default: false,
             is_active: true,
         },
@@ -2227,6 +2298,7 @@ fn tab_menu_moves_unpinned_tabs_between_workspaces() {
             name: "Personal".to_string(),
             icon: WorkspaceIcon::Work,
             color: WorkspaceColor::Blue,
+            storage_mode: None,
             is_default: true,
             is_active: true,
         },
@@ -2235,6 +2307,7 @@ fn tab_menu_moves_unpinned_tabs_between_workspaces() {
             name: "Work".to_string(),
             icon: WorkspaceIcon::Code,
             color: WorkspaceColor::Green,
+            storage_mode: None,
             is_default: false,
             is_active: false,
         },
@@ -2263,6 +2336,7 @@ fn tab_menu_does_not_offer_move_for_pinned_tabs() {
             name: "Personal".to_string(),
             icon: WorkspaceIcon::Work,
             color: WorkspaceColor::Blue,
+            storage_mode: None,
             is_default: true,
             is_active: true,
         },
@@ -2271,6 +2345,7 @@ fn tab_menu_does_not_offer_move_for_pinned_tabs() {
             name: "Work".to_string(),
             icon: WorkspaceIcon::Code,
             color: WorkspaceColor::Green,
+            storage_mode: None,
             is_default: false,
             is_active: false,
         },
@@ -2490,6 +2565,7 @@ fn workspace_menu_enter_create_normalizes_blank_names() {
         name: "Personal".to_string(),
         icon: WorkspaceIcon::Work,
         color: WorkspaceColor::Blue,
+        storage_mode: None,
         is_default: true,
         is_active: true,
     }];
@@ -2696,6 +2772,7 @@ fn workspace_icon_and_color_pickers_render_in_menu_and_settings() {
         name: "Personal".to_string(),
         icon: WorkspaceIcon::Work,
         color: WorkspaceColor::Blue,
+        storage_mode: None,
         is_default: true,
         is_active: true,
     }];

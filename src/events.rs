@@ -1266,7 +1266,9 @@ pub enum UiAction {
     },
     /// Persist a live rail expand/collapse change so the next launch restores it.
     SetRailExpanded(bool),
-    /// Apply preferences changed in the native Settings overlay.
+    /// Apply preferences changed in the native Settings overlay. Workspace
+    /// storage preference/override edits are included and apply to browsers
+    /// spawned afterward only.
     ApplyPreferences(BrowserPreferences),
     /// Discover local Chrome, Edge, Firefox, and Safari profiles off-thread.
     DetectBrowserProfiles,
