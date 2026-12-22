@@ -4,6 +4,22 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.23.1 — Unreleased
+
+### Changed
+
+- Updated outdated Cargo dependencies: `adblock` `0.13.7` → `0.14.0`, `tokio` `1.54.2` → `1.55.0`, plus compatible lockfile updates for transitive crates (`libc`, `rustix`, `smallvec`, `cc`, `plist`, `psl`, `fearless_simd`, `kurbo`, `fs-err`, `sqlite-wasm-rs`, `android-activity`).
+- `wgpu` remains at `30.0.2` because `egui-wgpu` `0.38.1` requires `wgpu ^30.0`.
+- Bumped the package, canonical spec, docs, and installer default version from `0.23.0` to `0.23.1`.
+
+### Verification
+
+- `cargo check --all-targets`
+- `cargo test --all-targets` (Linux support is not available yet; the deferred Linux launch gate, `chrome-sandbox` `root:root` mode `4755` preflight, X11/XWayland groundwork, and staging documentation invariants remain passing.)
+- `python3 scripts/update-filter-lists.py` (filter lists already fresh as of 2026-12-18)
+
+---
+
 ## v0.23.0 — Unreleased
 
 ### Added

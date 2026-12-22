@@ -1,6 +1,6 @@
 [package]
 name = "kasumi-browser"
-version = "0.23.0"
+version = "0.23.1"
 edition = "2021"
 
 [lib]
@@ -31,8 +31,8 @@ wgpu = "30"
 # System RAM pressure monitoring for aggressive tab hibernation
 sysinfo = "0.40"
 
-# Brave's native Rust ad & tracker blocking engine (v0.13.x)
-adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver"] }
+# Brave's native Rust ad & tracker blocking engine (v0.14.x)
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver"] }
 
 # Async storage worker & crash-safe SQLite persistence
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs"] }

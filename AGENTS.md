@@ -73,7 +73,7 @@ Use these exact crate versions and release profile settings:
 ```toml
 [package]
 name = "kasumi-browser"
-version = "0.23.0"
+version = "0.23.1"
 edition = "2021"
 
 [lib]
@@ -100,8 +100,8 @@ wgpu = "30"
 # System RAM pressure monitoring for aggressive tab hibernation
 sysinfo = "0.40"
 
-# Brave's native Rust ad & tracker blocking engine (v0.13.x)
-adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver"] }
+# Brave's native Rust ad & tracker blocking engine (v0.14.x)
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver"] }
 
 # Async storage worker & crash-safe SQLite persistence
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs"] }
@@ -234,7 +234,7 @@ pub struct Tab {
     3. If target tab already has a live `cef::Browser`, show and resize its native child window.
 
 ### 5.3 Network-Level Adblocker (`src/browser/adblocker.rs`)
-- **Note on `adblock` v0.13 thread safety:** `adblock::Engine` is `Send + Sync` when the `single-thread` cargo feature is NOT enabled (which is configured in `Cargo.toml` above). Wrap it in `Arc<adblock::Engine>` so CEF's `TID_IO` thread can query it concurrently without locks.
+- **Note on `adblock` v0.14 thread safety:** `adblock::Engine` is `Send + Sync` when the `single-thread` cargo feature is NOT enabled (which is configured in `Cargo.toml` above). Wrap it in `Arc<adblock::Engine>` so CEF's `TID_IO` thread can query it concurrently without locks.
 - Load filter rules from `assets/filters/easylist.txt` and `assets/filters/easyprivacy.txt` if present on disk; otherwise initialize with a built-in starter filter set covering major ad/tracker networks (`doubleclick.net`, `googlesyndication.com`, `google-analytics.com`, `facebook.com/tr`, `adnxs.com`, `criteo.com`, `taboola.com`, `outbrain.com`, etc.) so blocking works out-of-the-box on first run.
 - Inside `ResourceRequestHandler::on_before_resource_load`:
   1. Extract `url`, `first_party_url` (from `frame.url()`), and map `cef::ResourceType` to `adblock::request::Request`'s resource type string (`"script"`, `"image"`, `"stylesheet"`, `"xmlhttprequest"`, `"sub_frame"`, `"media"`, `"font"`, `"other"`).
