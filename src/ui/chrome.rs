@@ -443,7 +443,7 @@ pub fn apply_workspace_storage_override(
     workspace_id: u64,
     override_mode: Option<WorkspaceStorageMode>,
 ) {
-    if workspace_id == 0 || Workspace::is_private_id(workspace_id) {
+    if workspace_id == 0 || Workspace::is_reserved_ephemeral_id(workspace_id) {
         return;
     }
     match override_mode {
@@ -721,6 +721,7 @@ enum RailIcon {
     Shield,
     Chip,
     Private,
+    Bank,
     Globe,
     DisplayScreen,
     DisplayWindow,
@@ -909,6 +910,7 @@ pub enum CommandAction {
     SelectTab(u64),
     NewTab(Option<String>),
     NewPrivateWindow,
+    NewBankingWorkspace,
     Navigate { tab_id: u64, url: String },
     TogglePinTab(u64),
     HibernateAll,
@@ -990,6 +992,7 @@ pub struct PermissionPrompt {
     pub permissions: u32,
     pub label: String,
     pub private: bool,
+    pub bank: bool,
 }
 
 /// A native Web Notification shown in a small always-on-top window. It is
@@ -2059,7 +2062,8 @@ impl ChromeState {
         if self.settings_open {
             return;
         }
-        let editable = |workspace: &&WorkspaceInfo| !Workspace::is_private_id(workspace.id);
+        let editable =
+            |workspace: &&WorkspaceInfo| !Workspace::is_reserved_ephemeral_id(workspace.id);
         let selected = self
             .workspaces
             .iter()
@@ -3314,6 +3318,8 @@ impl ChromeRenderer {
             .map(|workspace| {
                 if Workspace::is_private_id(workspace.id) {
                     RailIcon::Private
+                } else if Workspace::is_bank_id(workspace.id) {
+                    RailIcon::Bank
                 } else {
                     workspace.icon.into()
                 }
@@ -3647,13 +3653,17 @@ impl ChromeRenderer {
                                     palette.text
                                 },
                             );
-                            let private_active = active_tab_is_private(state);
+                            let ephemeral_active = active_tab_is_ephemeral(state);
                             if bookmark_response.clicked() {
-                                if private_active {
+                                if ephemeral_active {
                                     state.show_toast(
                                         ToastKind::Error,
-                                        "Incognito",
-                                        "Bookmarks are unavailable in a private space",
+                                        if active_tab_is_bank(state) {
+                                            "Banking"
+                                        } else {
+                                            "Incognito"
+                                        },
+                                        "Bookmarks are unavailable in a private or Banking space",
                                     );
                                 } else if let Some((workspace_id, url)) = bookmark_key.clone() {
                                     actions.push(UiAction::DeleteBookmark { workspace_id, url });
@@ -3671,8 +3681,8 @@ impl ChromeRenderer {
                                     );
                                 }
                             }
-                            let bookmark_tooltip = if private_active {
-                                "Bookmarks are unavailable in Incognito".to_string()
+                            let bookmark_tooltip = if ephemeral_active {
+                                "Bookmarks are unavailable in Incognito or Banking".to_string()
                             } else if is_bookmarked {
                                 "Remove bookmark".to_string()
                             } else {
@@ -4102,17 +4112,7 @@ impl ChromeRenderer {
         } else {
             format!("Allow {} to use {}?", prompt.origin, prompt.label)
         };
-        let remember_text = if notification_prompt {
-            if prompt.private {
-                "This choice is forgotten when Incognito closes."
-            } else {
-                "Kasumi shows web notifications as native alerts and remembers your choice."
-            }
-        } else if prompt.private {
-            "This choice is forgotten when Incognito closes."
-        } else {
-            "Kasumi remembers your choice for this site."
-        };
+        let remember_text = permission_prompt_remember_text(prompt);
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             state.dismiss_permission_prompt(actions);
@@ -4160,11 +4160,9 @@ impl ChromeRenderer {
                                     .size(13.0)
                                     .color(palette.text_strong),
                             );
-                            if prompt.private {
+                            if let Some(badge) = permission_prompt_badge(prompt) {
                                 ui.label(
-                                    RichText::new("Incognito")
-                                        .size(10.0)
-                                        .color(palette.rail_accent),
+                                    RichText::new(badge).size(10.0).color(palette.rail_accent),
                                 );
                             }
                         });
@@ -6399,6 +6397,7 @@ impl ChromeRenderer {
         let mut cancel_create = false;
         let mut create_clicked = false;
         let mut open_incognito = false;
+        let mut open_banking = false;
         let mut card_rect =
             egui::Rect::from_min_size(pos2(screen.left(), screen.top()), vec2(width, 0.0));
         let anchor = Self::workspace_menu_anchor(
@@ -6451,6 +6450,8 @@ impl ChromeRenderer {
                                     let accent = Color32::from_rgb(r, g, b);
                                     let icon = if Workspace::is_private_id(workspace.id) {
                                         RailIcon::Private
+                                    } else if Workspace::is_bank_id(workspace.id) {
+                                        RailIcon::Bank
                                     } else {
                                         workspace.icon.into()
                                     };
@@ -6550,7 +6551,7 @@ impl ChromeRenderer {
                                         .clicked();
                                     });
                                 } else {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         begin_create = material_button(
                                             ui,
                                             RailIcon::Plus,
@@ -6564,6 +6565,15 @@ impl ChromeRenderer {
                                             ui,
                                             RailIcon::Private,
                                             "Incognito",
+                                            MaterialButtonStyle::Outlined,
+                                            palette,
+                                            true,
+                                        )
+                                        .clicked();
+                                        open_banking = material_button(
+                                            ui,
+                                            RailIcon::Bank,
+                                            "Banking",
                                             MaterialButtonStyle::Outlined,
                                             palette,
                                             true,
@@ -6607,6 +6617,11 @@ impl ChromeRenderer {
             state.close_workspace_menu();
             return;
         }
+        if open_banking {
+            actions.push(UiAction::NewBankingWorkspace);
+            state.close_workspace_menu();
+            return;
+        }
         if let Some(workspace_id) = clicked_workspace {
             actions.push(Self::workspace_switch_ui_action(workspace_id));
             state.close_workspace_menu();
@@ -6645,7 +6660,7 @@ impl ChromeRenderer {
         let workspaces: Vec<WorkspaceInfo> = state
             .workspaces
             .iter()
-            .filter(|workspace| !Workspace::is_private_id(workspace.id))
+            .filter(|workspace| !Workspace::is_reserved_ephemeral_id(workspace.id))
             .cloned()
             .collect();
         let active_workspace = workspaces
@@ -6904,7 +6919,7 @@ impl ChromeRenderer {
                                 });
                                 ui.label(
                                     RichText::new(
-                                        "Shared reuses one persistent session across Shared workspaces; Isolated gives each workspace its own cookies, cache, and storage. Changes apply to newly opened or woken tabs; open tabs keep their current context. Incognito always stays ephemeral.",
+                                        "Shared reuses one persistent session across Shared workspaces; Isolated gives each normal workspace its own cookies, cache, and storage. Changes apply to newly opened or woken tabs; open tabs keep their current context. Incognito always stays ephemeral; Banking is always isolated and cleared when closed or on exit.",
                                     )
                                     .size(12.5)
                                     .color(palette.text),
@@ -7240,7 +7255,7 @@ impl ChromeRenderer {
                                                 draft.workspace_storage_default.label();
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "Follow default currently uses {default_label}. Changes apply to newly opened or woken tabs; open tabs keep their current context.",
+                                                    "Follow default currently uses {default_label}. Changes apply to newly opened or woken tabs; open tabs keep their current context. Banking and Incognito are built-in temporary spaces and are not listed here."
                                                 ))
                                                 .size(11.5)
                                                 .color(palette.text),
@@ -7421,11 +7436,11 @@ impl ChromeRenderer {
         let workspaces: Vec<WorkspaceInfo> = state
             .workspaces
             .iter()
-            .filter(|workspace| !Workspace::is_private_id(workspace.id))
+            .filter(|workspace| !Workspace::is_reserved_ephemeral_id(workspace.id))
             .cloned()
             .collect();
         let active_tab_id = state.active_tab_id;
-        let can_add_bookmarks = active_tab_id.is_some() && !active_tab_is_private(state);
+        let can_add_bookmarks = active_tab_id.is_some() && !active_tab_is_ephemeral(state);
         let mut bookmark_search = state.bookmark_search_query.clone();
         let mut selected_bookmark_key = state.selected_bookmark_key.clone();
         let mut bookmark_title = state.bookmark_title_draft.clone();
@@ -8142,11 +8157,16 @@ impl ChromeRenderer {
         }
 
         let private = Workspace::is_private_id(tab.workspace_id);
+        let bank = Workspace::is_bank_id(tab.workspace_id);
         let safe_title = sanitize_chrome_text(&tab.title);
         let label = if private && tab.is_pinned {
             format!("Incognito · Pinned · {safe_title}")
         } else if private {
             format!("Incognito · {safe_title}")
+        } else if bank && tab.is_pinned {
+            format!("Banking · Pinned · {safe_title}")
+        } else if bank {
+            format!("Banking · {safe_title}")
         } else if tab.is_pinned {
             format!("Pinned · {safe_title}")
         } else {
@@ -8783,14 +8803,14 @@ impl WebNotificationRenderer {
 /// consistent, familiar icon language.
 fn rail_icon_glyph(icon: RailIcon) -> &'static str {
     use egui_material_icons::icons::{
-        ICON_ADD, ICON_ARROW_BACK, ICON_ARROW_FORWARD, ICON_BEDTIME, ICON_BOOK, ICON_BOOKMARK_ADD,
-        ICON_CHECK, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_CODE,
-        ICON_CONTENT_COPY, ICON_DELETE, ICON_DESKTOP_WINDOWS, ICON_DOWNLOAD, ICON_DRAG_HANDLE,
-        ICON_EDIT, ICON_EXPAND_MORE, ICON_FOLDER_OPEN, ICON_MEMORY, ICON_MENU, ICON_MUSIC_NOTE,
-        ICON_NEW_WINDOW, ICON_NOTIFICATIONS, ICON_OPEN_IN_NEW, ICON_PALETTE, ICON_PAUSE, ICON_PIN,
-        ICON_PLAY_ARROW, ICON_PRINT, ICON_PUBLIC, ICON_PUSH_PIN, ICON_REFRESH, ICON_ROCKET,
-        ICON_SCHOOL, ICON_SEARCH, ICON_SETTINGS, ICON_SHIELD, ICON_STAR, ICON_UPLOAD,
-        ICON_VISIBILITY_OFF, ICON_WORK,
+        ICON_ACCOUNT_BALANCE, ICON_ADD, ICON_ARROW_BACK, ICON_ARROW_FORWARD, ICON_BEDTIME,
+        ICON_BOOK, ICON_BOOKMARK_ADD, ICON_CHECK, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT,
+        ICON_CLOSE, ICON_CODE, ICON_CONTENT_COPY, ICON_DELETE, ICON_DESKTOP_WINDOWS, ICON_DOWNLOAD,
+        ICON_DRAG_HANDLE, ICON_EDIT, ICON_EXPAND_MORE, ICON_FOLDER_OPEN, ICON_MEMORY, ICON_MENU,
+        ICON_MUSIC_NOTE, ICON_NEW_WINDOW, ICON_NOTIFICATIONS, ICON_OPEN_IN_NEW, ICON_PALETTE,
+        ICON_PAUSE, ICON_PIN, ICON_PLAY_ARROW, ICON_PRINT, ICON_PUBLIC, ICON_PUSH_PIN,
+        ICON_REFRESH, ICON_ROCKET, ICON_SCHOOL, ICON_SEARCH, ICON_SETTINGS, ICON_SHIELD, ICON_STAR,
+        ICON_UPLOAD, ICON_VISIBILITY_OFF, ICON_WORK,
     };
 
     match icon {
@@ -8807,6 +8827,7 @@ fn rail_icon_glyph(icon: RailIcon) -> &'static str {
         RailIcon::Shield => ICON_SHIELD.into(),
         RailIcon::Chip => ICON_MEMORY.into(),
         RailIcon::Private => ICON_VISIBILITY_OFF.into(),
+        RailIcon::Bank => ICON_ACCOUNT_BALANCE.into(),
         RailIcon::Globe => ICON_PUBLIC.into(),
         RailIcon::DisplayScreen => ICON_DESKTOP_WINDOWS.into(),
         RailIcon::DisplayWindow => ICON_NEW_WINDOW.into(),
@@ -8894,6 +8915,39 @@ fn paint_bookmark_toggle(ui: &Ui, rect: egui::Rect, bookmarked: bool, color: Col
 /// A compact Material-style button: a registered Symbols glyph followed by a
 /// text label. Shared by Settings actions so create/save/delete never look like
 /// ambiguous text-only links.
+/// Copy shown under a native permission request. Banking and Incognito
+/// choices are memory-only; only Banking gets its own explicit badge.
+fn permission_prompt_remember_text(prompt: &PermissionPrompt) -> &'static str {
+    let notification_prompt = prompt.kind == PermissionPromptKind::Notifications;
+    if prompt.bank {
+        if notification_prompt {
+            "Kasumi shows web notifications as native alerts and remembers this choice only while Banking is open."
+        } else {
+            "This choice is remembered only while Banking is open."
+        }
+    } else if notification_prompt {
+        if prompt.private {
+            "This choice is forgotten when Incognito closes."
+        } else {
+            "Kasumi shows web notifications as native alerts and remembers your choice."
+        }
+    } else if prompt.private {
+        "This choice is forgotten when Incognito closes."
+    } else {
+        "Kasumi remembers your choice for this site."
+    }
+}
+
+fn permission_prompt_badge(prompt: &PermissionPrompt) -> Option<&'static str> {
+    if prompt.bank {
+        Some("Banking · not saved")
+    } else if prompt.private {
+        Some("Incognito")
+    } else {
+        None
+    }
+}
+
 fn permission_prompt_action(
     kind: PermissionPromptKind,
     request_id: u64,
@@ -9353,13 +9407,22 @@ pub fn rail_menu_items(state: &ChromeState, tab_id: u64) -> Vec<RailMenuItem> {
         ));
         return items;
     }
+    if Workspace::is_bank_id(current_workspace_id) {
+        items.push(item(
+            "Banking tabs stay in Banking",
+            RailMenuAction::MoveTabToHeader,
+            false,
+        ));
+        return items;
+    }
 
     items.push(item("MOVE TAB TO", RailMenuAction::MoveTabToHeader, false));
     let mut targets: Vec<&WorkspaceInfo> = state
         .workspaces
         .iter()
         .filter(|workspace| {
-            workspace.id != current_workspace_id && !Workspace::is_private_id(workspace.id)
+            workspace.id != current_workspace_id
+                && !Workspace::is_reserved_ephemeral_id(workspace.id)
         })
         .collect();
     targets.sort_by_key(|workspace| workspace.name.clone());
@@ -9587,9 +9650,9 @@ pub fn command_palette_items(
     preferences: &BrowserPreferences,
 ) -> Vec<CommandPaletteItem> {
     use egui_material_icons::icons::{
-        ICON_ADD, ICON_BEDTIME, ICON_BOOKMARK_ADD, ICON_BOOKMARK_MANAGER, ICON_DOWNLOAD,
-        ICON_HISTORY, ICON_MENU, ICON_OPEN_IN_NEW, ICON_PRINT, ICON_PUSH_PIN, ICON_SETTINGS,
-        ICON_TAB, ICON_TERMINAL, ICON_UPLOAD, ICON_VISIBILITY_OFF,
+        ICON_ACCOUNT_BALANCE, ICON_ADD, ICON_BEDTIME, ICON_BOOKMARK_ADD, ICON_BOOKMARK_MANAGER,
+        ICON_DOWNLOAD, ICON_HISTORY, ICON_MENU, ICON_OPEN_IN_NEW, ICON_PRINT, ICON_PUSH_PIN,
+        ICON_SETTINGS, ICON_TAB, ICON_TERMINAL, ICON_UPLOAD, ICON_VISIBILITY_OFF,
     };
 
     let trimmed = query.trim();
@@ -9604,6 +9667,8 @@ pub fn command_palette_items(
         CommandPaletteItem {
             icon: if Workspace::is_private_id(tab.workspace_id) {
                 ICON_VISIBILITY_OFF.into()
+            } else if Workspace::is_bank_id(tab.workspace_id) {
+                ICON_ACCOUNT_BALANCE.into()
             } else if tab.is_pinned {
                 ICON_PUSH_PIN.into()
             } else if tab.display_state == TabDisplayState::Hibernated {
@@ -9731,6 +9796,13 @@ pub fn command_palette_items(
             subtitle: "Private space with no history, cookies, or session writes".to_string(),
             action: CommandAction::NewPrivateWindow,
         });
+        items.push(CommandPaletteItem {
+            icon: ICON_ACCOUNT_BALANCE.into(),
+            label: "New Banking workspace".to_string(),
+            subtitle: "Isolated space with credential saving off; cleared when closed or on exit"
+                .to_string(),
+            action: CommandAction::NewBankingWorkspace,
+        });
         return items;
     }
 
@@ -9853,6 +9925,16 @@ pub fn command_palette_items(
         });
     }
 
+    if needle.contains("bank") {
+        items.push(CommandPaletteItem {
+            icon: ICON_ACCOUNT_BALANCE.into(),
+            label: "New Banking workspace".to_string(),
+            subtitle: "Isolated space with credential saving off; cleared when closed or on exit"
+                .to_string(),
+            action: CommandAction::NewBankingWorkspace,
+        });
+    }
+
     items
 }
 
@@ -9865,6 +9947,7 @@ fn apply_command_item(
         CommandAction::SelectTab(tab_id) => actions.push(UiAction::SelectTab { tab_id: *tab_id }),
         CommandAction::NewTab(url) => actions.push(UiAction::NewTab { url: url.clone() }),
         CommandAction::NewPrivateWindow => actions.push(UiAction::NewPrivateWindow),
+        CommandAction::NewBankingWorkspace => actions.push(UiAction::NewBankingWorkspace),
         CommandAction::Navigate { tab_id, url } => actions.push(UiAction::Navigate {
             tab_id: *tab_id,
             url: url.clone(),
@@ -9898,11 +9981,15 @@ fn apply_command_item(
         CommandAction::OpenHistory => actions.push(UiAction::OpenHistory),
         CommandAction::OpenBookmarkManager => state.open_bookmark_manager(),
         CommandAction::BookmarkActiveTab => {
-            if active_tab_is_private(state) {
+            if active_tab_is_ephemeral(state) {
                 state.show_toast(
                     ToastKind::Error,
-                    "Incognito",
-                    "Bookmarks are unavailable in a private space",
+                    if active_tab_is_bank(state) {
+                        "Banking"
+                    } else {
+                        "Incognito"
+                    },
+                    "Bookmarks are unavailable in a private or Banking space",
                 );
             } else if let Some((workspace_id, url)) = active_bookmark_key(state) {
                 actions.push(UiAction::DeleteBookmark { workspace_id, url });
@@ -9954,7 +10041,7 @@ fn apply_menu_item(
 /// by workspace and URL so new in-memory rows never need a database id.
 pub fn active_bookmark_key(state: &ChromeState) -> Option<(u64, String)> {
     let tab = active_tab(state)?;
-    if Workspace::is_private_id(tab.workspace_id) {
+    if Workspace::is_reserved_ephemeral_id(tab.workspace_id) {
         return None;
     }
     state
@@ -9967,6 +10054,17 @@ pub fn active_bookmark_key(state: &ChromeState) -> Option<(u64, String)> {
 /// True when the selected tab belongs to the ephemeral incognito workspace.
 pub fn active_tab_is_private(state: &ChromeState) -> bool {
     active_tab(state).is_some_and(|tab| Workspace::is_private_id(tab.workspace_id))
+}
+
+/// True when the selected tab belongs to the built-in Banking workspace.
+pub fn active_tab_is_bank(state: &ChromeState) -> bool {
+    active_tab(state).is_some_and(|tab| Workspace::is_bank_id(tab.workspace_id))
+}
+
+/// True when the selected tab belongs to any built-in ephemeral workspace
+/// whose persisted surfaces (bookmarks, history, downloads) are disabled.
+pub fn active_tab_is_ephemeral(state: &ChromeState) -> bool {
+    active_tab_is_private(state) || active_tab_is_bank(state)
 }
 
 /// Shared lookup for helpers that need the active tab's metadata.

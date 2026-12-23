@@ -504,3 +504,357 @@ fn deleting_cache_dir_refuses_symlink_targets() {
     assert!(resolve_context_spec(&root, ContextBucket::Isolated(2)).is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn banking_bucket_is_distinct_root_bound_private_dir_and_policy_is_forced() {
+    let root = temp_cache_root("kasumi-ws-context-bank");
+    let prefs = BrowserPreferences {
+        workspace_storage_default: WorkspaceStorageMode::Shared,
+        ..BrowserPreferences::default()
+    }
+    .normalized();
+    let bank = Workspace::bank_workspace();
+    assert_eq!(bank.id, Workspace::BANK_ID);
+    assert!(Workspace::is_bank_id(bank.id));
+    assert!(Workspace::is_reserved_ephemeral_id(bank.id));
+    assert_eq!(resolve_workspace_bucket(&bank, &prefs), ContextBucket::Bank);
+    assert_eq!(
+        resolve_storage_bucket(
+            Workspace::BANK_ID,
+            false,
+            Some(WorkspaceStorageMode::Shared),
+            WorkspaceStorageMode::Shared
+        ),
+        ContextBucket::Bank
+    );
+    assert_eq!(
+        bucket_for_workspace(Workspace::BANK_ID, WorkspaceStorageMode::Shared),
+        ContextBucket::Bank
+    );
+    // Normal workspace policy stays Shared/Isolated only.
+    assert_eq!(
+        resolve_storage_bucket(
+            2,
+            false,
+            Some(WorkspaceStorageMode::Shared),
+            WorkspaceStorageMode::Shared
+        ),
+        ContextBucket::Shared
+    );
+    assert_eq!(
+        resolve_storage_bucket(
+            2,
+            false,
+            Some(WorkspaceStorageMode::Isolated),
+            WorkspaceStorageMode::Shared
+        ),
+        ContextBucket::Isolated(2)
+    );
+
+    let spec = resolve_context_spec(&root, ContextBucket::Bank)
+        .unwrap_or_else(|error| panic!("bank spec: {error}"));
+    let path = spec.cache_path.clone().expect("bank cache path");
+    assert_eq!(path, root.join("bank"));
+    assert!(path.is_absolute() && path.starts_with(&root));
+    assert!(spec.persist_session_cookies);
+    assert!(!spec.is_ephemeral());
+    assert!(path.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    // A bank context never creates shared or isolated cache directories.
+    let entries: Vec<String> = std::fs::read_dir(&root)
+        .expect("root readable")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["bank".to_string()]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_startup_purge_and_removal_only_touch_bank_and_refuse_symlinks() {
+    let root = temp_cache_root("kasumi-ws-context-bank-purge");
+    let bank = root.join("bank");
+    let shared = root.join("shared");
+    let isolated = root.join("workspace-2");
+    for dir in [&bank, &shared, &isolated] {
+        std::fs::create_dir(dir).expect("seed cache dir");
+        std::fs::write(dir.join("keep.txt"), b"keep").expect("seed cache file");
+    }
+    assert!(purge_stale_bank_cache(&root).expect("purge bank"));
+    assert!(!bank.exists());
+    assert!(shared.join("keep.txt").is_file());
+    assert!(isolated.join("keep.txt").is_file());
+    assert!(!purge_stale_bank_cache(&root).expect("second purge is a no-op"));
+
+    // Removing the bank cache directory preserves other workspace buckets.
+    std::fs::create_dir(&bank).expect("reseed bank");
+    std::fs::write(bank.join("cookie"), b"secret").expect("seed bank file");
+    remove_bank_cache_dir(&root).expect("remove bank cache");
+    assert!(!bank.exists());
+    assert!(shared.join("keep.txt").is_file());
+    assert!(isolated.join("keep.txt").is_file());
+
+    #[cfg(unix)]
+    {
+        let outside = root.join("outside-target");
+        std::fs::create_dir(&outside).expect("seed outside");
+        std::fs::write(outside.join("keep.txt"), b"keep").expect("seed outside file");
+        let link = root.join("bank");
+        std::os::unix::fs::symlink(&outside, &link).expect("seed symlink");
+        assert!(purge_stale_bank_cache(&root).is_err());
+        assert!(remove_bank_cache_dir(&root).is_err());
+        assert!(outside.join("keep.txt").is_file());
+        assert!(std::fs::symlink_metadata(&link)
+            .expect("symlink remains")
+            .file_type()
+            .is_symlink());
+        std::fs::remove_file(&link).expect("remove symlink");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_failure_report_round_trips_and_refuses_non_files() {
+    let root = temp_cache_root("kasumi-ws-context-bank-report");
+    assert_eq!(take_bank_failure_report(&root).expect("no report"), None);
+    persist_bank_failure_report(&root, "cleanup failed at FlushStore").expect("persist report");
+    let path = bank_failure_report_path(&root);
+    assert!(path.is_file());
+    assert_eq!(
+        take_bank_failure_report(&root).expect("take report"),
+        Some("cleanup failed at FlushStore".to_string())
+    );
+    assert!(!path.exists());
+    assert_eq!(
+        take_bank_failure_report(&root).expect("removed report"),
+        None
+    );
+
+    std::fs::create_dir(&path).expect("seed directory at report path");
+    assert!(persist_bank_failure_report(&root, "should fail").is_err());
+    assert!(take_bank_failure_report(&root).is_err());
+    std::fs::remove_dir(&path).expect("remove directory");
+
+    #[cfg(unix)]
+    {
+        let outside = root.join("outside-report");
+        std::fs::write(&outside, b"untouched").expect("seed outside");
+        std::os::unix::fs::symlink(&outside, &path).expect("seed report symlink");
+        assert!(persist_bank_failure_report(&root, "must not write").is_err());
+        assert!(take_bank_failure_report(&root).is_err());
+        assert_eq!(
+            std::fs::read(&outside).expect("outside readable"),
+            b"untouched"
+        );
+        std::fs::remove_file(&path).expect("remove symlink");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+struct FakeCredentialSink {
+    available: Vec<&'static str>,
+    fail: Vec<&'static str>,
+    set_calls: Vec<(String, bool)>,
+}
+
+impl CredentialPreferenceSink for FakeCredentialSink {
+    fn has_preference(&mut self, name: &str) -> bool {
+        self.available.iter().any(|candidate| *candidate == name)
+    }
+
+    fn set_bool_preference(&mut self, name: &str, value: bool) -> Result<(), String> {
+        self.set_calls.push((name.to_string(), value));
+        if self.fail.iter().any(|candidate| *candidate == name) {
+            Err(format!("{name} rejected"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn banking_credential_lockdown_requires_all_required_prefs_and_is_best_effort_for_optional() {
+    assert_eq!(
+        BANKING_REQUIRED_CREDENTIAL_PREFERENCES,
+        [
+            "credentials_enable_service",
+            "autofill.profile_enabled",
+            "autofill.credit_card_enabled",
+        ]
+    );
+    assert_eq!(
+        BANKING_OPTIONAL_CREDENTIAL_PREFERENCES,
+        [
+            "credentials_enable_autosignin",
+            "credentials_enable_passkeys",
+        ]
+    );
+
+    let mut all_available = FakeCredentialSink {
+        available: BANKING_REQUIRED_CREDENTIAL_PREFERENCES
+            .into_iter()
+            .chain(BANKING_OPTIONAL_CREDENTIAL_PREFERENCES)
+            .collect(),
+        fail: Vec::new(),
+        set_calls: Vec::new(),
+    };
+    let report = apply_banking_credential_lockdown(&mut all_available);
+    assert!(report.ready());
+    assert_eq!(report.required.len(), 3);
+    assert_eq!(report.optional.len(), 2);
+    assert!(report
+        .required
+        .iter()
+        .all(|(_, status)| { *status == CredentialPreferenceStatus::Applied }));
+    assert!(report
+        .optional
+        .iter()
+        .all(|(_, status)| *status == CredentialPreferenceStatus::Applied));
+    assert_eq!(all_available.set_calls.len(), 5);
+    assert!(all_available.set_calls.iter().all(|(_, value)| !*value));
+
+    // Missing optional prefs are ignored.
+    let mut optional_missing = FakeCredentialSink {
+        available: BANKING_REQUIRED_CREDENTIAL_PREFERENCES.to_vec(),
+        fail: Vec::new(),
+        set_calls: Vec::new(),
+    };
+    let report = apply_banking_credential_lockdown(&mut optional_missing);
+    assert!(report.ready());
+    assert_eq!(report.optional.len(), 2);
+    assert!(report
+        .optional
+        .iter()
+        .all(|(_, status)| { *status == CredentialPreferenceStatus::Missing }));
+    assert_eq!(optional_missing.set_calls.len(), 3);
+
+    // Optional failures do not block Banking spawns.
+    let mut optional_fail = FakeCredentialSink {
+        available: BANKING_REQUIRED_CREDENTIAL_PREFERENCES
+            .into_iter()
+            .chain(BANKING_OPTIONAL_CREDENTIAL_PREFERENCES)
+            .collect(),
+        fail: vec!["credentials_enable_passkeys"],
+        set_calls: Vec::new(),
+    };
+    let report = apply_banking_credential_lockdown(&mut optional_fail);
+    assert!(report.ready());
+    assert!(report.optional.iter().any(|(name, status)| {
+        *name == "credentials_enable_passkeys"
+            && matches!(status, CredentialPreferenceStatus::Failed(_))
+    }));
+
+    // Missing or failed required prefs fail closed with a clear summary.
+    let mut missing_required = FakeCredentialSink {
+        available: vec!["credentials_enable_service", "autofill.profile_enabled"],
+        fail: Vec::new(),
+        set_calls: Vec::new(),
+    };
+    let report = apply_banking_credential_lockdown(&mut missing_required);
+    assert!(!report.ready());
+    let summary = report.error_summary().expect("required failure summary");
+    assert!(summary.contains("autofill.credit_card_enabled"));
+
+    let mut failed_required = FakeCredentialSink {
+        available: BANKING_REQUIRED_CREDENTIAL_PREFERENCES.to_vec(),
+        fail: vec!["credentials_enable_service"],
+        set_calls: Vec::new(),
+    };
+    let report = apply_banking_credential_lockdown(&mut failed_required);
+    assert!(!report.ready());
+    let summary = report.error_summary().expect("failed required summary");
+    assert!(summary.contains("credentials_enable_service"));
+}
+
+#[test]
+fn banking_cleanup_coordinator_runs_steps_in_order_and_is_callback_driven() {
+    let start = Instant::now();
+    let mut coordinator = BankCleanupCoordinator::new(true);
+    assert_eq!(coordinator.steps(), &BankClearStep::ALL);
+    assert_eq!(
+        coordinator.current_step(),
+        Some(BankClearStep::CloseAllConnections)
+    );
+    assert!(!coordinator.is_complete());
+    assert!(!coordinator.on_step_success(BankClearStep::CloseAllConnections, start));
+
+    for (index, step) in BankClearStep::ALL.iter().enumerate() {
+        let now = start + Duration::from_millis(index as u64);
+        assert_eq!(coordinator.take_ready_step(now), Some(*step));
+        assert!(
+            coordinator.take_ready_step(now).is_none(),
+            "step must not run twice while awaiting its callback"
+        );
+        let completed = coordinator.on_step_success(*step, now);
+        assert_eq!(completed, index + 1 == BankClearStep::ALL.len());
+    }
+    assert!(coordinator.is_complete());
+    assert_eq!(coordinator.current_step(), None);
+    assert_eq!(coordinator.take_ready_step(start), None);
+    assert_eq!(coordinator.next_deadline(), None);
+    // Stale results are ignored after completion.
+    assert!(!coordinator.on_step_success(BankClearStep::FlushStore, start));
+    assert_eq!(
+        coordinator.on_step_failure(BankClearStep::FlushStore, "late", start),
+        None
+    );
+
+    let cache_only = BankCleanupCoordinator::new(false);
+    assert_eq!(cache_only.steps(), &[BankClearStep::RemoveCacheDir]);
+}
+
+#[test]
+fn banking_cleanup_coordinator_retries_with_backoff_and_expires_missing_callbacks() {
+    let start = Instant::now();
+    assert_eq!(bank_clear_retry_delay(0), BANK_CLEAR_RETRY_BASE);
+    assert_eq!(bank_clear_retry_delay(1), BANK_CLEAR_RETRY_BASE);
+    assert_eq!(bank_clear_retry_delay(2), BANK_CLEAR_RETRY_BASE * 2);
+    assert_eq!(bank_clear_retry_delay(64), BANK_CLEAR_RETRY_MAX);
+
+    let mut coordinator = BankCleanupCoordinator::new(true);
+    let step = coordinator
+        .take_ready_step(start)
+        .expect("first step ready");
+    assert_eq!(step, BankClearStep::CloseAllConnections);
+    let delay = coordinator
+        .on_step_failure(step, "schedule failed", start)
+        .expect("failure schedules retry");
+    assert_eq!(delay, bank_clear_retry_delay(1));
+    assert_eq!(coordinator.attempts(), 1);
+    assert_eq!(coordinator.last_error(), Some("schedule failed"));
+    assert!(coordinator
+        .take_ready_step(start + delay - Duration::from_millis(1))
+        .is_none());
+    assert_eq!(
+        coordinator.take_ready_step(start + delay),
+        Some(step),
+        "retry must target the same step"
+    );
+    assert!(coordinator.is_awaiting());
+
+    // A callback that never arrives fails the step on timeout and backs off.
+    let timed_out_at = start + delay + BANK_CLEAR_STEP_TIMEOUT;
+    let (expired_step, retry_delay, error) = coordinator
+        .expire_awaiting(timed_out_at, BANK_CLEAR_STEP_TIMEOUT)
+        .expect("timeout expires the awaited callback");
+    assert_eq!(expired_step, step);
+    assert_eq!(retry_delay, bank_clear_retry_delay(2));
+    assert!(error.contains("timed out"));
+    assert_eq!(coordinator.attempts(), 2);
+    assert!(coordinator
+        .expire_awaiting(timed_out_at, BANK_CLEAR_STEP_TIMEOUT)
+        .is_none());
+    assert_eq!(
+        coordinator.next_deadline(),
+        Some(timed_out_at + retry_delay)
+    );
+}

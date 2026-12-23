@@ -14,10 +14,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use cef::rc::Rc;
 use cef::{
-    CefString, ContentSettingTypes, ContentSettingValues, ImplBrowser, ImplBrowserHost,
+    wrap_completion_callback, wrap_delete_cookies_callback, CefString, CompletionCallback,
+    ContentSettingTypes, ContentSettingValues, CookieManager, DeleteCookiesCallback, ImplBrowser,
+    ImplBrowserHost, ImplCompletionCallback, ImplCookieManager, ImplDeleteCookiesCallback,
     ImplDownloadItemCallback, ImplFrame, ImplPrintDialogCallback, ImplPrintJobCallback,
-    ImplRequestContext, ImplUrlrequest,
+    ImplRequestContext, ImplUrlrequest, RequestContextHandler, WrapCompletionCallback,
+    WrapDeleteCookiesCallback,
 };
 use crossbeam_channel::{Receiver, Sender};
 use sysinfo::{ProcessesToUpdate, System};
@@ -27,7 +31,10 @@ use crate::browser::find;
 use crate::browser::parallel_download::{
     self, part_path_for_id, safe_file_name, DownloadWriter, SegmentRange,
 };
-use crate::browser::workspace_context::{ContextBucket, ContextCache, ContextSpec};
+use crate::browser::workspace_context::{
+    bank_clear_retry_delay, BankCleanupCoordinator, BankClearBackend, BankClearStep, ContextBucket,
+    ContextCache, ContextSpec,
+};
 use crate::browser::{adblocker, client, display_capture, print, workspace_context};
 use crate::config::{
     default_download_directory, BrowserPreferences, Workspace, WorkspaceColor, WorkspaceIcon,
@@ -455,6 +462,7 @@ struct PendingMediaPermission {
     origin: String,
     permissions: u32,
     private: bool,
+    bank: bool,
     callback: MediaPermissionCallback,
     prompt_id: Option<u64>,
     /// A remembered audio grant waits briefly so a simultaneous video request
@@ -474,6 +482,7 @@ impl std::fmt::Debug for PendingMediaPermission {
             .field("origin", &self.origin)
             .field("permissions", &self.permissions)
             .field("private", &self.private)
+            .field("bank", &self.bank)
             .field("prompt_id", &self.prompt_id)
             .field("auto_resolve", &self.auto_resolve)
             .finish_non_exhaustive()
@@ -488,6 +497,7 @@ struct PendingNotificationPermission {
     origin: String,
     token: String,
     private: bool,
+    bank: bool,
 }
 
 /// A native display picker awaiting a user choice. The renderer's pending
@@ -583,6 +593,169 @@ struct PrintJobToast {
 struct ExportToast {
     success: bool,
     message: String,
+}
+
+/// Lifecycle state of the dedicated Banking request context. Creation and
+/// credential lock-down happen asynchronously on CEF's UI thread through
+/// `BankRequestContextHandler`; browsers may spawn only in `Ready`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BankContextState {
+    Uninitialized,
+    Pending {
+        token: u64,
+        since: Instant,
+    },
+    Ready,
+    Failed {
+        error: String,
+        retry_at: Instant,
+        attempts: u32,
+    },
+}
+
+/// One active Banking cleanup job. The coordinator owns step/retry state; the
+/// token isolates late CEF callbacks from older jobs.
+struct BankCleanupJob {
+    token: u64,
+    coordinator: BankCleanupCoordinator,
+}
+
+/// How long a Banking context may wait for `on_request_context_initialized`
+/// before the attempt is failed and made retryable.
+const BANK_CONTEXT_INIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+// Completion callback shared by the CEF Banking cleanup operations that use
+// `CefCompletionCallback`.
+wrap_completion_callback! {
+    struct BankCleanupCompletionCallback {
+        token: u64,
+        step: BankClearStep,
+        event_sender: BrowserEventSender,
+    }
+
+    impl CompletionCallback {
+        fn on_complete(&self) {
+            let _ = self.event_sender.send(BrowserEvent::BankCleanupProgress {
+                token: self.token,
+                step: self.step,
+                success: true,
+                error: String::new(),
+            });
+        }
+    }
+}
+
+// Completion callback for `CookieManager::delete_cookies`. CEF reports a
+// negative deleted count on failure.
+wrap_delete_cookies_callback! {
+    struct BankDeleteCookiesCompletion {
+        token: u64,
+        step: BankClearStep,
+        event_sender: BrowserEventSender,
+    }
+
+    impl DeleteCookiesCallback {
+        fn on_complete(&self, num_deleted: i32) {
+            let (success, error) = if num_deleted < 0 {
+                (
+                    false,
+                    format!("delete_cookies reported failure ({num_deleted})"),
+                )
+            } else {
+                (true, String::new())
+            };
+            let _ = self.event_sender.send(BrowserEvent::BankCleanupProgress {
+                token: self.token,
+                step: self.step,
+                success,
+                error,
+            });
+        }
+    }
+}
+
+/// Production Banking cleanup backend. It owns the dedicated on-disk CEF
+/// request context until cleanup callbacks complete, then drops it before the
+/// cache directory is removed.
+struct CefBankClearBackend {
+    context: Option<cef::RequestContext>,
+    event_sender: BrowserEventSender,
+}
+
+impl CefBankClearBackend {
+    fn new(context: cef::RequestContext, event_sender: BrowserEventSender) -> Self {
+        Self {
+            context: Some(context),
+            event_sender,
+        }
+    }
+
+    fn cookie_manager(context: &cef::RequestContext) -> Result<CookieManager, String> {
+        context
+            .cookie_manager(None)
+            .ok_or_else(|| "missing cookie manager".to_string())
+    }
+}
+
+impl BankClearBackend for CefBankClearBackend {
+    fn start_step(&mut self, step: BankClearStep, token: u64) -> Result<(), String> {
+        let Some(context) = self.context.as_ref() else {
+            return Err("Banking request context unavailable".to_string());
+        };
+        match step {
+            BankClearStep::CloseAllConnections => {
+                let mut callback =
+                    BankCleanupCompletionCallback::new(token, step, self.event_sender.clone());
+                context.close_all_connections(Some(&mut callback));
+                Ok(())
+            }
+            BankClearStep::ClearHttpCache => {
+                let mut callback =
+                    BankCleanupCompletionCallback::new(token, step, self.event_sender.clone());
+                context.clear_http_cache(Some(&mut callback));
+                Ok(())
+            }
+            BankClearStep::ClearHttpAuthCredentials => {
+                let mut callback =
+                    BankCleanupCompletionCallback::new(token, step, self.event_sender.clone());
+                context.clear_http_auth_credentials(Some(&mut callback));
+                Ok(())
+            }
+            BankClearStep::ClearCertificateExceptions => {
+                let mut callback =
+                    BankCleanupCompletionCallback::new(token, step, self.event_sender.clone());
+                context.clear_certificate_exceptions(Some(&mut callback));
+                Ok(())
+            }
+            BankClearStep::DeleteCookies => {
+                let manager = Self::cookie_manager(context)?;
+                let mut callback =
+                    BankDeleteCookiesCompletion::new(token, step, self.event_sender.clone());
+                if manager.delete_cookies(None, None, Some(&mut callback)) == 0 {
+                    Err("delete_cookies could not be scheduled".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            BankClearStep::FlushStore => {
+                let manager = Self::cookie_manager(context)?;
+                let mut callback =
+                    BankCleanupCompletionCallback::new(token, step, self.event_sender.clone());
+                if manager.flush_store(Some(&mut callback)) == 0 {
+                    Err("flush_store could not be scheduled".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            BankClearStep::RemoveCacheDir => {
+                Err("RemoveCacheDir is a local step, not a CEF callback".to_string())
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        self.context = None;
+    }
 }
 
 /// Resolve a one-shot CEF callback on the UI thread. MediaAccess callbacks need
@@ -832,6 +1005,28 @@ pub struct TabManager {
     // to browsers spawned afterward; live tabs keep their current context.
     workspace_storage_default: WorkspaceStorageMode,
     workspace_storage_overrides: BTreeMap<u64, WorkspaceStorageMode>,
+    // Banking workspace lifecycle. Bank tabs/downloads/permissions never
+    // persist; the dedicated context is cleared asynchronously after the last
+    // bank tab closes or during shutdown.
+    bank_context_state: BankContextState,
+    bank_context_token: u64,
+    bank_context_failures: u32,
+    bank_context_failure_toasted: bool,
+    bank_cleanup: Option<BankCleanupJob>,
+    bank_clear_backend: Option<Box<dyn BankClearBackend>>,
+    bank_clear_token: u64,
+    bank_cleanup_failure_toast_sent: bool,
+    bank_exit_failure: Option<String>,
+    bank_startup_failure: Option<String>,
+    bank_tab_ids: HashSet<u64>,
+    bank_download_ids: HashSet<u32>,
+    bank_spawn_tabs: HashSet<u64>,
+    bank_pending_creates: u32,
+    bank_live_browsers: HashSet<i32>,
+    bank_main_browsers: HashMap<u64, i32>,
+    bank_devtools_browsers: HashMap<u64, HashSet<i32>>,
+    bank_site_permissions: BTreeMap<(String, String), bool>,
+    bank_toasts: VecDeque<(ToastKind, String, String)>,
     // Normal space to restore on the next launch when the user leaves the
     // incognito space visible. Private state is never persisted.
     last_normal_workspace_id: u64,
@@ -1036,9 +1231,9 @@ impl TabManager {
             height: DEVTOOLS_DEFAULT_HEIGHT as u32,
             scale_factor: content_rect.scale_factor,
         };
-        workspaces.retain(|workspace| !Workspace::is_private_id(workspace.id));
+        workspaces.retain(|workspace| !Workspace::is_reserved_ephemeral_id(workspace.id));
         let mut bookmarks = bookmarks;
-        bookmarks.retain(|bookmark| !Workspace::is_private_id(bookmark.workspace_id));
+        bookmarks.retain(|bookmark| !Workspace::is_reserved_ephemeral_id(bookmark.workspace_id));
         if workspaces.is_empty() {
             workspaces.push(Workspace::default_workspace());
         }
@@ -1052,7 +1247,52 @@ impl TabManager {
         let active_workspace_id =
             normalize_workspace_selection(&mut workspaces, preferences.workspace_startup);
 
-        Self {
+        // Startup Bank hygiene runs before any Banking tab can spawn: surface a
+        // prior exit failure report, then purge crash-residue cache residue.
+        // A report-read or purge failure is reported and fails closed for
+        // Banking spawns.
+        let mut startup_events: Vec<BrowserEvent> = Vec::new();
+        let mut bank_startup_failure: Option<String> = None;
+        match workspace_context::take_bank_failure_report(&workspace_cache_root) {
+            Ok(Some(message)) => {
+                let trimmed = message.trim();
+                let report = if trimmed.is_empty() {
+                    "Previous Banking cleanup failed before exit".to_string()
+                } else {
+                    format!("Previous Banking cleanup failed before exit: {trimmed}")
+                };
+                tracing::error!("{report}");
+                startup_events.push(BrowserEvent::BankStartupReport { message: report });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let report = format!(
+                    "Could not read previous Banking cleanup report; Banking is disabled for this launch: {error}"
+                );
+                tracing::error!("{report}");
+                startup_events.push(BrowserEvent::BankStartupReport {
+                    message: report.clone(),
+                });
+                bank_startup_failure = Some(report);
+            }
+        }
+        if let Err(error) = workspace_context::purge_stale_bank_cache(&workspace_cache_root) {
+            let report = format!(
+                "Banking startup purge failed; Banking is disabled for this launch: {error}"
+            );
+            tracing::error!("{report}");
+            startup_events.push(BrowserEvent::BankStartupReport {
+                message: report.clone(),
+            });
+            bank_startup_failure = Some(match bank_startup_failure {
+                Some(previous) => format!("{previous}; {report}"),
+                None => report,
+            });
+        } else {
+            tracing::info!("Banking startup cache hygiene completed");
+        }
+
+        let manager = Self {
             tabs: Vec::new(),
             active_tab_id: None,
             workspaces,
@@ -1096,6 +1336,25 @@ impl TabManager {
             pending_workspace_context_cleanups: Vec::new(),
             workspace_storage_default,
             workspace_storage_overrides,
+            bank_context_state: BankContextState::Uninitialized,
+            bank_context_token: 0,
+            bank_context_failures: 0,
+            bank_context_failure_toasted: false,
+            bank_cleanup: None,
+            bank_clear_backend: None,
+            bank_clear_token: 0,
+            bank_cleanup_failure_toast_sent: false,
+            bank_exit_failure: None,
+            bank_startup_failure,
+            bank_tab_ids: HashSet::new(),
+            bank_download_ids: HashSet::new(),
+            bank_spawn_tabs: HashSet::new(),
+            bank_pending_creates: 0,
+            bank_live_browsers: HashSet::new(),
+            bank_main_browsers: HashMap::new(),
+            bank_devtools_browsers: HashMap::new(),
+            bank_site_permissions: BTreeMap::new(),
+            bank_toasts: VecDeque::new(),
             last_normal_workspace_id: active_workspace_id,
             private_download_ids: HashSet::new(),
             private_tab_ids: HashSet::new(),
@@ -1145,7 +1404,11 @@ impl TabManager {
             resolved_favicons: HashSet::new(),
             last_favicon_urls: HashMap::new(),
             favicon_preferences: HashMap::new(),
+        };
+        for event in startup_events {
+            let _ = manager.event_sender.send(event);
         }
+        manager
     }
 
     /// Apply live preference changes. Shared CEF state uses atomics so no CEF
@@ -1166,7 +1429,7 @@ impl TabManager {
 
     fn sync_workspace_storage_modes(&mut self) {
         for workspace in &mut self.workspaces {
-            if Self::is_private_workspace(workspace.id) {
+            if Self::is_ephemeral_workspace(workspace.id) {
                 workspace.storage_mode = None;
             } else {
                 workspace.storage_mode =
@@ -1176,6 +1439,9 @@ impl TabManager {
     }
 
     fn context_bucket_for_workspace(&self, workspace_id: u64) -> ContextBucket {
+        if Self::is_bank_workspace(workspace_id) {
+            return ContextBucket::Bank;
+        }
         let is_private = Self::is_private_workspace(workspace_id);
         let override_mode = self
             .workspaces
@@ -1236,13 +1502,13 @@ impl TabManager {
         }
         let root = self.workspace_cache_root.clone();
         let spec = workspace_context::resolve_context_spec(&root, bucket)?;
-        let saved_masks = if matches!(bucket, ContextBucket::Private) {
+        let saved_masks = if matches!(bucket, ContextBucket::Private | ContextBucket::Bank) {
             Vec::new()
         } else {
             self.saved_content_setting_masks()
         };
         self.workspace_contexts.get_or_create(bucket, |_| {
-            let context = Self::create_cef_request_context(&spec)?;
+            let context = Self::create_cef_request_context(&spec, None)?;
             Self::apply_content_setting_masks(&context, &saved_masks);
             Ok(context)
         })
@@ -1250,6 +1516,7 @@ impl TabManager {
 
     fn create_cef_request_context(
         spec: &ContextSpec,
+        handler: Option<&mut RequestContextHandler>,
     ) -> Result<cef::RequestContext, workspace_context::WorkspaceContextError> {
         let mut settings = cef::RequestContextSettings::default();
         match spec.cache_path.as_ref() {
@@ -1268,12 +1535,139 @@ impl TabManager {
                 settings.persist_session_cookies = 0;
             }
         }
-        cef::request_context_create_context(Some(&settings), None).ok_or_else(|| {
+        cef::request_context_create_context(Some(&settings), handler).ok_or_else(|| {
             workspace_context::WorkspaceContextError::CreateContext {
                 bucket: spec.bucket,
                 reason: "request_context_create_context returned null".to_string(),
             }
         })
+    }
+
+    fn create_bank_context(
+        &mut self,
+        now: Instant,
+    ) -> Result<(), workspace_context::WorkspaceContextError> {
+        if let Some(error) = self.bank_startup_failure.clone() {
+            return Err(workspace_context::WorkspaceContextError::CreateContext {
+                bucket: ContextBucket::Bank,
+                reason: error,
+            });
+        }
+        let root = self.workspace_cache_root.clone();
+        let spec = workspace_context::resolve_context_spec(&root, ContextBucket::Bank)?;
+        self.workspace_contexts.remove(ContextBucket::Bank);
+        self.bank_context_token = self.bank_context_token.wrapping_add(1);
+        let token = self.bank_context_token;
+        let mut handler =
+            client::create_bank_request_context_handler(token, self.event_sender.clone());
+        let context = Self::create_cef_request_context(&spec, Some(&mut handler))?;
+        self.workspace_contexts.insert(ContextBucket::Bank, context);
+        self.bank_context_state = BankContextState::Pending { token, since: now };
+        tracing::info!("Requested Banking request context {token} initialization");
+        Ok(())
+    }
+
+    fn record_bank_context_failure(&mut self, message: String, now: Instant) {
+        self.workspace_contexts.remove(ContextBucket::Bank);
+        self.bank_context_failures = self.bank_context_failures.saturating_add(1);
+        let delay = bank_clear_retry_delay(self.bank_context_failures);
+        self.bank_context_state = BankContextState::Failed {
+            error: message.clone(),
+            retry_at: now + delay,
+            attempts: self.bank_context_failures,
+        };
+        tracing::error!("Banking context initialization failed: {message}; retrying in {delay:?}");
+        if !self.bank_context_failure_toasted {
+            self.bank_context_failure_toasted = true;
+            self.queue_bank_toast(ToastKind::Error, "Banking unavailable", message);
+        }
+    }
+
+    /// Acquire the initialized Banking context for a spawn. `Ok(None)` means
+    /// initialization is pending or waiting for retry; the spawn stays queued
+    /// and retryable while never exposing an unguarded browser.
+    fn acquire_bank_context(
+        &mut self,
+        now: Instant,
+    ) -> Result<Option<cef::RequestContext>, String> {
+        if self.bank_cleanup.is_some() {
+            return Ok(None);
+        }
+        match self.bank_context_state.clone() {
+            BankContextState::Ready => match self.workspace_contexts.get(ContextBucket::Bank) {
+                Some(context) => Ok(Some(context)),
+                None => {
+                    self.record_bank_context_failure(
+                        "Banking request context disappeared after initialization".to_string(),
+                        now,
+                    );
+                    Ok(None)
+                }
+            },
+            BankContextState::Pending { token, since } => {
+                if now.saturating_duration_since(since) >= BANK_CONTEXT_INIT_TIMEOUT {
+                    self.record_bank_context_failure(
+                        format!(
+                            "timed out waiting for Banking request context {token} to initialize"
+                        ),
+                        now,
+                    );
+                }
+                Ok(None)
+            }
+            BankContextState::Failed { retry_at, .. } if now < retry_at => Ok(None),
+            BankContextState::Uninitialized | BankContextState::Failed { .. } => {
+                match self.create_bank_context(now) {
+                    Ok(()) => Ok(None),
+                    Err(error) => {
+                        self.record_bank_context_failure(error.to_string(), now);
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    fn advance_bank_context(&mut self, now: Instant) {
+        self.discard_orphaned_bank_context();
+        if let BankContextState::Pending { token, since } = self.bank_context_state {
+            if now.saturating_duration_since(since) >= BANK_CONTEXT_INIT_TIMEOUT {
+                self.record_bank_context_failure(
+                    format!("timed out waiting for Banking request context {token} to initialize"),
+                    now,
+                );
+            }
+        }
+    }
+
+    fn handle_bank_context_initialized(
+        &mut self,
+        token: u64,
+        ready: bool,
+        error: String,
+        now: Instant,
+    ) {
+        let current = matches!(
+            self.bank_context_state,
+            BankContextState::Pending { token: current, .. } if current == token
+        );
+        if !current {
+            tracing::info!("Ignoring stale Banking context initialization {token}");
+            return;
+        }
+        if ready {
+            self.bank_context_state = BankContextState::Ready;
+            self.bank_context_failures = 0;
+            self.bank_context_failure_toasted = false;
+            tracing::info!("Banking request context {token} initialized with credential lock-down");
+        } else {
+            let message = if error.trim().is_empty() {
+                "required credential preferences could not be applied".to_string()
+            } else {
+                error
+            };
+            self.record_bank_context_failure(message, now);
+        }
     }
 
     /// Replace startup metadata from SQLite. Active CEF callbacks never survive
@@ -1317,7 +1711,7 @@ impl TabManager {
         let contexts: Vec<cef::RequestContext> = self
             .workspace_contexts
             .iter()
-            .filter(|(bucket, _)| !matches!(bucket, ContextBucket::Private))
+            .filter(|(bucket, _)| !matches!(bucket, ContextBucket::Private | ContextBucket::Bank))
             .map(|(_, context)| context.clone())
             .collect();
         for context in contexts {
@@ -1360,6 +1754,9 @@ impl TabManager {
         // arriving after `on_before_close` and must still bypass SQLite.
         if self.is_private_download(&info) {
             self.private_download_ids.insert(info.id);
+        }
+        if self.is_bank_download(&info) {
+            self.bank_download_ids.insert(info.id);
         }
 
         let is_new = !self.downloads.iter().any(|download| download.id == info.id);
@@ -1446,11 +1843,19 @@ impl TabManager {
             .unwrap_or_default()
     }
 
-    /// Reserved incognito space is the only workspace that must never touch
-    /// SQLite. Keeping the check in one place avoids accidental persistence
-    /// when new tab actions are added.
+    /// Reserved incognito and Banking spaces must never touch SQLite. Keeping
+    /// the checks in one place avoids accidental persistence when new tab
+    /// actions are added.
     fn is_private_workspace(workspace_id: u64) -> bool {
         Workspace::is_private_id(workspace_id)
+    }
+
+    fn is_bank_workspace(workspace_id: u64) -> bool {
+        Workspace::is_bank_id(workspace_id)
+    }
+
+    fn is_ephemeral_workspace(workspace_id: u64) -> bool {
+        Self::is_private_workspace(workspace_id) || Self::is_bank_workspace(workspace_id)
     }
 
     fn is_private_tab(&self, tab_id: u64) -> bool {
@@ -1460,6 +1865,19 @@ impl TabManager {
                 .iter()
                 .find(|tab| tab.id == tab_id)
                 .is_some_and(|tab| Self::is_private_workspace(tab.workspace_id))
+    }
+
+    fn is_bank_tab(&self, tab_id: u64) -> bool {
+        self.bank_tab_ids.contains(&tab_id)
+            || self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .is_some_and(|tab| Self::is_bank_workspace(tab.workspace_id))
+    }
+
+    fn is_ephemeral_tab(&self, tab_id: u64) -> bool {
+        self.is_private_tab(tab_id) || self.is_bank_tab(tab_id)
     }
 
     /// Lazily create CEF's in-memory incognito request context. An empty cache
@@ -1476,12 +1894,19 @@ impl TabManager {
     }
 
     /// Return the request context actually owned by a live browser, or the
-    /// ephemeral private context for an incognito origin. Non-private tabs
+    /// ephemeral private/banking context for their origins. Normal tabs
     /// without a live browser return `None` so downloads and permission syncs
     /// fail closed instead of falling back to CEF's global context.
     fn live_request_context_for_tab(&self, tab_id: u64) -> Option<cef::RequestContext> {
         if self.is_private_tab(tab_id) {
             return self.workspace_contexts.get(ContextBucket::Private);
+        }
+        if self.is_bank_tab(tab_id) {
+            return if self.bank_context_ready() {
+                self.workspace_contexts.get(ContextBucket::Bank)
+            } else {
+                None
+            };
         }
         self.tabs
             .iter()
@@ -1567,6 +1992,438 @@ impl TabManager {
                 .downloads
                 .iter()
                 .any(|info| info.id == download_id && self.is_private_tab(info.tab_id))
+    }
+
+    fn is_bank_download(&self, info: &DownloadInfo) -> bool {
+        self.bank_download_ids.contains(&info.id) || self.is_bank_tab(info.tab_id)
+    }
+
+    fn is_bank_download_id(&self, download_id: u32) -> bool {
+        self.bank_download_ids.contains(&download_id)
+            || self
+                .downloads
+                .iter()
+                .any(|info| info.id == download_id && self.is_bank_tab(info.tab_id))
+    }
+
+    fn is_ephemeral_download(&self, info: &DownloadInfo) -> bool {
+        self.is_private_download(info) || self.is_bank_download(info)
+    }
+
+    fn bank_context_ready(&self) -> bool {
+        self.bank_cleanup.is_none()
+            && self.bank_startup_failure.is_none()
+            && self.bank_context_state == BankContextState::Ready
+            && self.workspace_contexts.get(ContextBucket::Bank).is_some()
+    }
+
+    fn bank_has_active_session(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| Self::is_bank_workspace(tab.workspace_id))
+            || !self.bank_main_browsers.is_empty()
+            || !self.bank_devtools_browsers.is_empty()
+            || self
+                .pending_browser_spawns
+                .iter()
+                .any(|(tab_id, _, _)| self.bank_tab_ids.contains(tab_id))
+            || self.bank_pending_creates > 0
+    }
+
+    fn track_bank_main_browser(&mut self, tab_id: u64, browser_id: i32) {
+        self.bank_live_browsers.insert(browser_id);
+        self.bank_main_browsers.insert(tab_id, browser_id);
+    }
+
+    fn untrack_bank_main_browser(&mut self, tab_id: u64, browser_id: Option<i32>) {
+        let tracked = match browser_id {
+            Some(id) => self
+                .bank_main_browsers
+                .get(&tab_id)
+                .copied()
+                .filter(|tracked| *tracked == id),
+            None => self.bank_main_browsers.get(&tab_id).copied(),
+        };
+        if let Some(id) = tracked {
+            self.bank_main_browsers.remove(&tab_id);
+            self.bank_live_browsers.remove(&id);
+        }
+        self.bank_spawn_tabs.remove(&tab_id);
+    }
+
+    fn track_bank_devtools_browser(&mut self, tab_id: u64, browser_id: i32) {
+        self.bank_live_browsers.insert(browser_id);
+        self.bank_devtools_browsers
+            .entry(tab_id)
+            .or_default()
+            .insert(browser_id);
+    }
+
+    fn untrack_bank_devtools_browser(&mut self, tab_id: u64, browser_id: Option<i32>) {
+        match browser_id {
+            Some(id) => {
+                let mut remove_entry = false;
+                if let Some(tracked) = self.bank_devtools_browsers.get_mut(&tab_id) {
+                    if tracked.remove(&id) {
+                        self.bank_live_browsers.remove(&id);
+                    }
+                    remove_entry = tracked.is_empty();
+                }
+                if remove_entry {
+                    self.bank_devtools_browsers.remove(&tab_id);
+                }
+            }
+            None => {
+                if let Some(tracked) = self.bank_devtools_browsers.remove(&tab_id) {
+                    for id in tracked {
+                        self.bank_live_browsers.remove(&id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn discard_orphaned_bank_context(&mut self) {
+        if matches!(
+            self.bank_context_state,
+            BankContextState::Pending { .. } | BankContextState::Ready
+        ) && !self.bank_has_active_session()
+            && self.bank_cleanup.is_none()
+        {
+            tracing::info!("Discarding orphaned Banking request context");
+            self.workspace_contexts.remove(ContextBucket::Bank);
+            self.bank_context_state = BankContextState::Uninitialized;
+        }
+    }
+
+    /// Cancel and finalize every Banking download before Banking cleanup or
+    /// shutdown can wait on resource release. Banking rows remain memory-only.
+    fn cancel_bank_downloads_for_cleanup(&mut self) {
+        let mut ids: Vec<u32> = self
+            .parallel_downloads
+            .iter()
+            .filter(|(id, runtime)| {
+                self.is_bank_download_id(**id) || self.is_bank_tab(runtime.tab_id)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for info in &self.downloads {
+            if self.is_bank_download(info) && !ids.contains(&info.id) {
+                ids.push(info.id);
+            }
+        }
+        for download_id in ids {
+            self.bank_download_ids.insert(download_id);
+            self.cancel_native_requests(download_id);
+            self.download_writer.cancel(download_id);
+            self.parallel_downloads.remove(&download_id);
+            self.finalizing_downloads.remove(&download_id);
+            self.finalizing_paths.remove(&download_id);
+            if let Some(callback) = self.download_callbacks.remove(&download_id) {
+                callback.cancel();
+            }
+            self.superseded_cef_downloads.insert(download_id);
+            if let Some(info) = self
+                .downloads
+                .iter_mut()
+                .find(|info| info.id == download_id)
+            {
+                if !info.is_finished() {
+                    info.state = DownloadState::Canceled;
+                    info.current_speed = 0;
+                    info.updated_at = Self::now_unix_secs();
+                }
+            }
+        }
+    }
+
+    /// True while any live Banking browser, DevTools browser, pending creation,
+    /// queued spawn, or in-flight Banking download can still reference the
+    /// Banking bucket. The check is scoped to the Bank bucket so unrelated
+    /// workspaces never block or endanger Banking cleanup.
+    fn bank_context_in_use(&self) -> bool {
+        if self.bank_pending_creates > 0 || !self.bank_live_browsers.is_empty() {
+            return true;
+        }
+        if !self.bank_main_browsers.is_empty() || !self.bank_devtools_browsers.is_empty() {
+            return true;
+        }
+        if self
+            .tab_context_buckets
+            .values()
+            .any(|bucket| *bucket == ContextBucket::Bank)
+        {
+            return true;
+        }
+        if self.pending_browser_spawns.iter().any(|(tab_id, _, _)| {
+            self.bank_spawn_tabs.contains(tab_id)
+                || self.bank_tab_ids.contains(tab_id)
+                || self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.id == *tab_id && Self::is_bank_workspace(tab.workspace_id))
+        }) {
+            return true;
+        }
+        if self
+            .parallel_downloads
+            .keys()
+            .any(|id| self.is_bank_download_id(*id))
+        {
+            return true;
+        }
+        if self
+            .downloads
+            .iter()
+            .any(|info| !info.is_finished() && self.is_bank_download(info))
+        {
+            return true;
+        }
+        self.tabs.iter().any(|tab| {
+            Self::is_bank_workspace(tab.workspace_id)
+                && (tab.browser.is_some() || tab.devtools.docked_browser.is_some())
+        })
+    }
+
+    fn queue_bank_toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let title = title.into();
+        let message = message.into();
+        if self
+            .bank_toasts
+            .iter()
+            .any(|(queued_kind, queued_title, queued_message)| {
+                *queued_kind == kind && *queued_title == title && *queued_message == message
+            })
+        {
+            return;
+        }
+        self.bank_toasts.push_back((kind, title, message));
+    }
+
+    /// Consume native Banking cleanup/availability toasts for the shell.
+    pub fn consume_bank_toasts(&mut self) -> Vec<(ToastKind, String, String)> {
+        self.bank_toasts.drain(..).collect()
+    }
+
+    fn report_bank_cleanup_failure(
+        &mut self,
+        token: u64,
+        step: BankClearStep,
+        error: String,
+        delay: Duration,
+    ) {
+        tracing::error!(
+            "Banking cleanup {token} failed at {}: {error}; retrying in {delay:?}",
+            step.label()
+        );
+        let message = format!("{} failed: {error}", step.label());
+        let _ = self
+            .event_sender
+            .send(BrowserEvent::BankCleanupFailure { token, message });
+    }
+
+    fn begin_bank_cleanup_job(
+        &mut self,
+        now: Instant,
+        include_context_steps: bool,
+        backend: Option<Box<dyn BankClearBackend>>,
+    ) {
+        if self.bank_cleanup.is_some() {
+            return;
+        }
+        self.bank_cleanup_failure_toast_sent = false;
+        self.bank_clear_token = self.bank_clear_token.wrapping_add(1);
+        let token = self.bank_clear_token;
+        self.bank_clear_backend = backend;
+        let coordinator = BankCleanupCoordinator::new(include_context_steps);
+        if include_context_steps && self.bank_clear_backend.is_none() {
+            tracing::error!(
+                "Banking cleanup {token} requires a backend but none is available; failing closed"
+            );
+            self.bank_clear_backend = None;
+        }
+        self.bank_cleanup = Some(BankCleanupJob { token, coordinator });
+        tracing::info!("Started Banking cleanup {token} (context_steps={include_context_steps})");
+        let _ = self.advance_bank_cleanup(now);
+    }
+
+    /// Start asynchronous cleanup of the dedicated Banking context and cache
+    /// directory. Safe to call from close-last-tab or shutdown paths.
+    fn start_bank_cleanup(&mut self, now: Instant) {
+        self.cancel_bank_downloads_for_cleanup();
+        if self.bank_cleanup.is_some() {
+            return;
+        }
+        self.bank_context_state = BankContextState::Uninitialized;
+        let context = self.workspace_contexts.remove(ContextBucket::Bank);
+        let backend: Option<Box<dyn BankClearBackend>> = match self.bank_clear_backend.take() {
+            Some(existing) => Some(existing),
+            None => context.map(|context| {
+                Box::new(CefBankClearBackend::new(context, self.event_sender.clone()))
+                    as Box<dyn BankClearBackend>
+            }),
+        };
+        let include_context_steps = backend.is_some();
+        self.begin_bank_cleanup_job(now, include_context_steps, backend);
+    }
+
+    fn finish_bank_cleanup_success(&mut self, token: u64) {
+        if !self
+            .bank_cleanup
+            .as_ref()
+            .is_some_and(|job| job.token == token)
+        {
+            return;
+        }
+        self.bank_cleanup = None;
+        if let Some(mut backend) = self.bank_clear_backend.take() {
+            backend.release();
+        }
+        self.bank_cleanup_failure_toast_sent = false;
+        self.bank_context_failures = 0;
+        self.bank_context_failure_toasted = false;
+        tracing::info!("Banking cleanup {token} completed; Banking cache removed");
+        let _ = self
+            .event_sender
+            .send(BrowserEvent::BankCleanupComplete { token });
+    }
+
+    /// Drive the Banking cleanup state machine from the UI thread. Called
+    /// after event draining and from watchdog ticks; also runs during shutdown.
+    fn advance_bank_cleanup(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        loop {
+            let Some(job) = self.bank_cleanup.as_ref() else {
+                break;
+            };
+            if job.coordinator.is_complete() {
+                let token = job.token;
+                self.finish_bank_cleanup_success(token);
+                changed = true;
+                continue;
+            }
+            let expired = self.bank_cleanup.as_mut().and_then(|job| {
+                job.coordinator
+                    .expire_awaiting(now, workspace_context::BANK_CLEAR_STEP_TIMEOUT)
+            });
+            if let Some((step, delay, error)) = expired {
+                let token = self.bank_cleanup.as_ref().map_or(0, |job| job.token);
+                self.report_bank_cleanup_failure(token, step, error, delay);
+                changed = true;
+                break;
+            }
+            let awaiting = self
+                .bank_cleanup
+                .as_ref()
+                .is_some_and(|job| job.coordinator.is_awaiting());
+            if !awaiting && self.bank_context_in_use() {
+                // Defer even the first CEF cleanup step until every Bank
+                // browser/DevTools browser/spawn/download has released its
+                // reference to the dedicated context.
+                break;
+            }
+            let Some(job) = self.bank_cleanup.as_mut() else {
+                break;
+            };
+            let Some(step) = job.coordinator.take_ready_step(now) else {
+                break;
+            };
+            let token = job.token;
+            changed = true;
+            if step.is_cef_step() {
+                let result = match self.bank_clear_backend.as_mut() {
+                    Some(backend) => backend.start_step(step, token),
+                    None => Err("Banking cleanup backend unavailable".to_string()),
+                };
+                if let Err(error) = result {
+                    let delay = self
+                        .bank_cleanup
+                        .as_mut()
+                        .and_then(|job| job.coordinator.on_step_failure(step, error.clone(), now))
+                        .unwrap_or(workspace_context::BANK_CLEAR_RETRY_BASE);
+                    self.report_bank_cleanup_failure(token, step, error, delay);
+                }
+                break;
+            }
+            if let Some(backend) = self.bank_clear_backend.as_mut() {
+                backend.release();
+            }
+            match workspace_context::remove_bank_cache_dir(&self.workspace_cache_root) {
+                Ok(()) => {
+                    let completed = self
+                        .bank_cleanup
+                        .as_mut()
+                        .is_some_and(|job| job.coordinator.on_step_success(step, now));
+                    if completed {
+                        self.finish_bank_cleanup_success(token);
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    let delay = self
+                        .bank_cleanup
+                        .as_mut()
+                        .and_then(|job| job.coordinator.on_step_failure(step, message.clone(), now))
+                        .unwrap_or(workspace_context::BANK_CLEAR_RETRY_BASE);
+                    self.report_bank_cleanup_failure(token, step, message, delay);
+                    break;
+                }
+            }
+        }
+        changed
+    }
+
+    /// True while a Banking cleanup job (including retry/backoff) has not
+    /// completed or been reported as an exit failure.
+    pub fn bank_cleanup_pending(&self) -> bool {
+        self.bank_cleanup.is_some()
+    }
+
+    /// Called at the bounded end of shutdown when Banking cleanup did not
+    /// finish. Persists a failure report for the next launch and keeps the
+    /// residue fail-closed so the shell exits nonzero.
+    pub fn fail_incomplete_bank_cleanup_on_exit(&mut self) -> Option<String> {
+        let job = self.bank_cleanup.as_ref()?;
+        let step = job.coordinator.current_step();
+        let last_error = job.coordinator.last_error().map(str::to_string);
+        let message = match (step, last_error) {
+            (Some(step), Some(error)) => format!(
+                "Banking cleanup did not complete before exit at {}: {error}",
+                step.label()
+            ),
+            (Some(step), None) => format!(
+                "Banking cleanup did not complete before exit at {}",
+                step.label()
+            ),
+            (None, Some(error)) => {
+                format!("Banking cleanup did not complete before exit: {error}")
+            }
+            (None, None) => "Banking cleanup did not complete before exit".to_string(),
+        };
+        tracing::error!("{message}");
+        match workspace_context::persist_bank_failure_report(&self.workspace_cache_root, &message) {
+            Ok(()) => tracing::error!("Persisted Banking cleanup failure report for next launch"),
+            Err(error) => {
+                tracing::error!("Could not persist Banking cleanup failure report: {error}")
+            }
+        }
+        if let Some(mut backend) = self.bank_clear_backend.take() {
+            backend.release();
+        }
+        self.bank_cleanup = None;
+        self.bank_context_state = BankContextState::Uninitialized;
+        self.bank_exit_failure = Some(message.clone());
+        Some(message)
+    }
+
+    pub fn bank_exit_failure(&self) -> Option<&str> {
+        self.bank_exit_failure.as_deref()
     }
 
     fn active_media_permission_request_id(&self) -> Option<u64> {
@@ -1658,16 +2515,29 @@ impl TabManager {
         }
 
         // Persist before moving the one-shot callbacks out of `pending`.
+        let bank = tab_id.is_some_and(|id| self.is_bank_tab(id));
         if persist {
-            record_media_permission(
-                &mut self.saved_site_permissions,
-                &mut self.private_site_permissions,
-                self.storage.as_ref(),
-                &origin,
-                permissions,
-                private,
-                granted,
-            );
+            if bank {
+                record_media_permission(
+                    &mut self.saved_site_permissions,
+                    &mut self.bank_site_permissions,
+                    None,
+                    &origin,
+                    permissions,
+                    true,
+                    granted,
+                );
+            } else {
+                record_media_permission(
+                    &mut self.saved_site_permissions,
+                    &mut self.private_site_permissions,
+                    self.storage.as_ref(),
+                    &origin,
+                    permissions,
+                    private,
+                    granted,
+                );
+            }
         }
 
         // Incognito decisions stay in memory and never reach the shared CEF
@@ -1720,16 +2590,29 @@ impl TabManager {
             tracing::warn!("Ignoring stale notification permission resolution {request_id}");
             return;
         };
+        let bank = self.is_bank_tab(pending.tab_id);
         if persist {
-            record_site_permission_decision(
-                &mut self.saved_site_permissions,
-                &mut self.private_site_permissions,
-                self.storage.as_ref(),
-                &pending.origin,
-                "notifications",
-                pending.private,
-                granted,
-            );
+            if bank {
+                record_site_permission_decision(
+                    &mut self.saved_site_permissions,
+                    &mut self.bank_site_permissions,
+                    None,
+                    &pending.origin,
+                    "notifications",
+                    true,
+                    granted,
+                );
+            } else {
+                record_site_permission_decision(
+                    &mut self.saved_site_permissions,
+                    &mut self.private_site_permissions,
+                    self.storage.as_ref(),
+                    &pending.origin,
+                    "notifications",
+                    pending.private,
+                    granted,
+                );
+            }
         }
         // A transient dismissal leaves the page in the askable "default" state;
         // only an explicit Allow/Deny becomes a remembered permission.
@@ -1958,10 +2841,11 @@ impl TabManager {
         }
     }
 
-    /// Single storage boundary for download snapshots. Private downloads are
-    /// shown in the native bubble for the session but never reach the WAL.
+    /// Single storage boundary for download snapshots. Private and Banking
+    /// downloads are shown in the native bubble for the session but never
+    /// reach the WAL.
     fn persist_download(&self, info: DownloadInfo) {
-        if self.is_private_download(&info) {
+        if self.is_ephemeral_download(&info) {
             return;
         }
         if let Some(ref storage) = self.storage {
@@ -1970,7 +2854,7 @@ impl TabManager {
     }
 
     fn normal_workspace_fallback(&self) -> u64 {
-        if !Self::is_private_workspace(self.last_normal_workspace_id)
+        if !Self::is_ephemeral_workspace(self.last_normal_workspace_id)
             && self
                 .workspaces
                 .iter()
@@ -1980,13 +2864,13 @@ impl TabManager {
         }
         self.workspaces
             .iter()
-            .find(|workspace| !Self::is_private_workspace(workspace.id))
+            .find(|workspace| !Self::is_ephemeral_workspace(workspace.id))
             .map(|workspace| workspace.id)
             .unwrap_or(Workspace::DEFAULT_ID)
     }
 
     fn remember_normal_workspace(&mut self, workspace_id: u64) {
-        if !Self::is_private_workspace(workspace_id) {
+        if !Self::is_ephemeral_workspace(workspace_id) {
             self.last_normal_workspace_id = workspace_id;
         }
     }
@@ -2000,6 +2884,68 @@ impl TabManager {
             self.workspaces.push(Workspace::private_workspace());
             self.regroup_tabs();
         }
+    }
+
+    fn ensure_bank_workspace(&mut self) {
+        if !self
+            .workspaces
+            .iter()
+            .any(|workspace| Self::is_bank_workspace(workspace.id))
+        {
+            self.workspaces.push(Workspace::bank_workspace());
+            self.regroup_tabs();
+        }
+    }
+
+    /// Remove the Banking workspace metadata when its last tab closes and
+    /// start asynchronous cleanup of its dedicated context/cache directory.
+    fn cleanup_bank_workspace_if_empty(&mut self, workspace_id: u64) -> bool {
+        if !Self::is_bank_workspace(workspace_id)
+            || self
+                .tabs
+                .iter()
+                .any(|tab| Self::is_bank_workspace(tab.workspace_id))
+        {
+            return false;
+        }
+        self.workspaces
+            .retain(|workspace| !Self::is_bank_workspace(workspace.id));
+        self.bank_site_permissions.clear();
+        self.active_tab_by_workspace.remove(&Workspace::BANK_ID);
+        self.recently_closed
+            .retain(|closed| !Self::is_bank_workspace(closed.workspace_id));
+        if Self::is_bank_workspace(self.active_workspace_id) {
+            self.active_workspace_id = self.normal_workspace_fallback();
+        }
+        self.start_bank_cleanup(Instant::now());
+        true
+    }
+
+    /// Open the built-in Banking workspace from the workspace dropdown or
+    /// command palette. Like Incognito it is ephemeral; unlike Incognito its
+    /// dedicated on-disk context is cleared asynchronously when the last tab
+    /// closes or on exit.
+    pub fn new_banking_workspace(&mut self) {
+        if let Some(error) = self.bank_startup_failure.clone() {
+            tracing::error!("Refusing to open Banking: {error}");
+            self.queue_bank_toast(ToastKind::Error, "Banking unavailable", error);
+            return;
+        }
+        if self.bank_cleanup.is_some() {
+            let message =
+                "Banking cleanup is still pending; try again after cleanup completes".to_string();
+            tracing::warn!("Refusing to open Banking: {message}");
+            self.queue_bank_toast(ToastKind::Error, "Banking unavailable", message);
+            return;
+        }
+        self.ensure_bank_workspace();
+        if Workspace::is_bank_id(self.active_workspace_id) {
+            tracing::info!("Opening another tab in the Banking workspace");
+            self.create_tab(None, true);
+            return;
+        }
+        tracing::info!("Opening Banking workspace with dedicated isolated request context");
+        self.switch_workspace(Workspace::BANK_ID);
     }
 
     /// Remove the ephemeral workspace and CEF request context after the last
@@ -2170,6 +3116,22 @@ impl TabManager {
         self.cancel_native_requests(download_id);
         self.download_writer.cancel(download_id);
         self.finalizing_downloads.remove(&download_id);
+        if self.is_bank_download(&info) && !self.bank_context_ready() {
+            tracing::error!(
+                "Refusing to start Banking download {download_id}: Banking request context is not ready"
+            );
+            self.parallel_downloads.remove(&download_id);
+            if let Some(callback) = self.download_callbacks.remove(&download_id) {
+                callback.cancel();
+            }
+            info.engine = DownloadEngine::Parallel;
+            info.state = DownloadState::Interrupted;
+            info.current_speed = 0;
+            info.updated_at = Self::now_unix_secs();
+            self.record_download(info.clone(), None);
+            self.queue_download_notification(&info, DownloadNotificationKind::Failed);
+            return;
+        }
         let Some((final_path, allow_replace)) = self.resolve_download_path(&info) else {
             tracing::error!(
                 "No usable download destination is available for download {download_id}"
@@ -2926,6 +3888,7 @@ impl TabManager {
 
     /// Cancel live transfers and let the writer flush queued bytes before exit.
     pub fn shutdown_downloads(&mut self) {
+        self.cancel_bank_downloads_for_cleanup();
         let ids: Vec<u32> = self.parallel_downloads.keys().copied().collect();
         for download_id in ids {
             self.cancel_native_requests(download_id);
@@ -2963,11 +3926,11 @@ impl TabManager {
     }
 
     pub fn restore_session(&mut self, restored: Vec<SessionTabSnapshot>) {
-        // Defensive guard: a stale/corrupt database must never resurrect private
-        // navigation into a normal workspace on startup.
+        // Defensive guard: a stale/corrupt database must never resurrect
+        // private or Banking navigation into a normal workspace on startup.
         let mut ordered: Vec<SessionTabSnapshot> = restored
             .into_iter()
-            .filter(|snapshot| !Self::is_private_workspace(snapshot.workspace_id))
+            .filter(|snapshot| !Self::is_ephemeral_workspace(snapshot.workspace_id))
             .collect();
         if ordered.is_empty() {
             self.create_tab(None, true);
@@ -3094,7 +4057,7 @@ impl TabManager {
 
     /// Generate session snapshot for SQLite persistence.
     pub fn session_snapshots(&self) -> Vec<SessionTabSnapshot> {
-        let active_id = if Self::is_private_workspace(self.active_workspace_id) {
+        let active_id = if Self::is_ephemeral_workspace(self.active_workspace_id) {
             self.active_tab_by_workspace
                 .get(&self.normal_workspace_fallback())
                 .copied()
@@ -3103,7 +4066,7 @@ impl TabManager {
         };
         self.tabs
             .iter()
-            .filter(|tab| !Self::is_private_workspace(tab.workspace_id))
+            .filter(|tab| !Self::is_ephemeral_workspace(tab.workspace_id))
             .map(|t| SessionTabSnapshot {
                 workspace_id: t.workspace_id,
                 url: t.url.clone(),
@@ -3116,7 +4079,7 @@ impl TabManager {
     }
 
     fn workspace_snapshots(&self) -> Vec<Workspace> {
-        let active_id = if Self::is_private_workspace(self.active_workspace_id) {
+        let active_id = if Self::is_ephemeral_workspace(self.active_workspace_id) {
             self.normal_workspace_fallback()
         } else {
             self.active_workspace_id
@@ -3124,7 +4087,7 @@ impl TabManager {
         let snapshots: Vec<Workspace> = self
             .workspaces
             .iter()
-            .filter(|workspace| !Self::is_private_workspace(workspace.id))
+            .filter(|workspace| !Self::is_ephemeral_workspace(workspace.id))
             .map(|workspace| Workspace {
                 is_active: workspace.id == active_id,
                 ..workspace.clone()
@@ -3195,6 +4158,20 @@ impl TabManager {
             pending.callback.cancel();
         }
         self.discard_all_media_permissions();
+        let has_bank = self
+            .workspaces
+            .iter()
+            .any(|workspace| Self::is_bank_workspace(workspace.id))
+            || self
+                .tabs
+                .iter()
+                .any(|tab| Self::is_bank_workspace(tab.workspace_id))
+            || self.workspace_contexts.contains(ContextBucket::Bank)
+            || self.bank_cleanup.is_some()
+            || self.bank_clear_backend.is_some();
+        if has_bank {
+            self.cancel_bank_downloads_for_cleanup();
+        }
         for tab in &mut self.tabs {
             if let Some(devtools_browser) = tab.devtools.docked_browser.take() {
                 Self::hide_devtools_browser_view(&devtools_browser);
@@ -3209,6 +4186,21 @@ impl TabManager {
                     host.close_browser(1);
                 }
             }
+        }
+        if has_bank {
+            // Banking is discarded like Incognito on exit; its context/cache
+            // cleanup runs asynchronously and is awaited (bounded) by the
+            // shell shutdown loop before CEF shutdown.
+            self.tabs
+                .retain(|tab| !Self::is_bank_workspace(tab.workspace_id));
+            self.workspaces
+                .retain(|workspace| !Self::is_bank_workspace(workspace.id));
+            self.bank_site_permissions.clear();
+            self.active_tab_by_workspace.remove(&Workspace::BANK_ID);
+            if Self::is_bank_workspace(self.active_workspace_id) {
+                self.active_workspace_id = self.normal_workspace_fallback();
+            }
+            self.start_bank_cleanup(Instant::now());
         }
     }
 
@@ -3284,6 +4276,9 @@ impl TabManager {
         if Self::is_private_workspace(workspace_id) {
             self.private_tab_ids.insert(id);
         }
+        if Self::is_bank_workspace(workspace_id) {
+            self.bank_tab_ids.insert(id);
+        }
 
         let target_url = url.unwrap_or_else(|| self.home_url.clone());
         let at = insertion_index(&self.tabs, workspace_id, index, pinned);
@@ -3349,8 +4344,8 @@ impl TabManager {
         };
         if self.tabs[index].pinned
             || self.tabs[index].workspace_id == workspace_id
-            || Self::is_private_workspace(self.tabs[index].workspace_id)
-            || Self::is_private_workspace(workspace_id)
+            || Self::is_ephemeral_workspace(self.tabs[index].workspace_id)
+            || Self::is_ephemeral_workspace(workspace_id)
         {
             return;
         }
@@ -3500,9 +4495,11 @@ impl TabManager {
         if Self::is_private_workspace(workspace_id) {
             self.private_tab_ids.insert(id);
         }
+        if Self::is_bank_workspace(workspace_id) {
+            self.bank_tab_ids.insert(id);
+        }
         let mut tab = self.tabs.remove(index);
         self.tab_context_buckets.remove(&id);
-        let private_workspace_closed = self.cleanup_private_workspace_if_empty(workspace_id);
         self.recently_closed.push(closed_tab_from(&tab, index));
         if self.active_tab_by_workspace.get(&tab.workspace_id) == Some(&id) {
             self.active_tab_by_workspace.remove(&tab.workspace_id);
@@ -3533,6 +4530,12 @@ impl TabManager {
             }
         }
 
+        // Start ephemeral-workspace cleanup only after the tab's pending spawn
+        // and browser/DevTools closes have been initiated, so the first CEF
+        // cleanup step is deferred until those resources actually release.
+        let private_workspace_closed = self.cleanup_private_workspace_if_empty(workspace_id);
+        let bank_workspace_closed = self.cleanup_bank_workspace_if_empty(workspace_id);
+
         if self.active_tab_id == Some(id) {
             self.active_tab_id = None;
             if self.tabs.is_empty() {
@@ -3549,9 +4552,10 @@ impl TabManager {
                     .filter(|(_, tab)| tab.workspace_id == workspace_id)
                     .map(|(i, tab)| (i, tab.id))
                     .collect();
-                if same_workspace.is_empty() && private_workspace_closed {
-                    // Incognito is gone, so return to the normal space that was
-                    // visible before it rather than opening a private tab.
+                if same_workspace.is_empty() && (private_workspace_closed || bank_workspace_closed)
+                {
+                    // Incognito/Banking is gone, so return to the normal space
+                    // that was visible before it rather than opening there.
                     let fallback = self
                         .tabs
                         .iter()
@@ -3709,7 +4713,7 @@ impl TabManager {
     /// Choose the workspace that opens at startup. This does not change which
     /// workspace is visible in the current session.
     pub fn set_default_workspace(&mut self, workspace_id: u64) {
-        if Self::is_private_workspace(workspace_id)
+        if Self::is_ephemeral_workspace(workspace_id)
             || !self
                 .workspaces
                 .iter()
@@ -3756,7 +4760,7 @@ impl TabManager {
         let existing_ids: Vec<u64> = self
             .workspaces
             .iter()
-            .filter(|workspace| !Self::is_private_workspace(workspace.id))
+            .filter(|workspace| !Self::is_ephemeral_workspace(workspace.id))
             .map(|workspace| workspace.id)
             .collect();
         let Some(id) = workspace_context::next_available_workspace_id(
@@ -3790,7 +4794,7 @@ impl TabManager {
         icon: WorkspaceIcon,
         color: WorkspaceColor,
     ) {
-        if Self::is_private_workspace(workspace_id) {
+        if Self::is_ephemeral_workspace(workspace_id) {
             return;
         }
         let name = self.unique_workspace_name(&name, Some(workspace_id));
@@ -3823,11 +4827,11 @@ impl TabManager {
     /// True when `delete_workspace` will accept the request: the workspace
     /// exists, is not the private space, and another normal workspace remains.
     pub fn can_delete_workspace(&self, workspace_id: u64) -> bool {
-        !Self::is_private_workspace(workspace_id)
+        !Self::is_ephemeral_workspace(workspace_id)
             && self
                 .workspaces
                 .iter()
-                .filter(|workspace| !Self::is_private_workspace(workspace.id))
+                .filter(|workspace| !Self::is_ephemeral_workspace(workspace.id))
                 .count()
                 > 1
             && self
@@ -3843,12 +4847,12 @@ impl TabManager {
             return;
         }
 
-        // Never migrate normal tabs into the ephemeral incognito workspace.
+        // Never migrate normal tabs into the ephemeral Incognito/Banking spaces.
         let Some(target_id) = self
             .workspaces
             .iter()
             .find(|workspace| {
-                workspace.id != workspace_id && !Self::is_private_workspace(workspace.id)
+                workspace.id != workspace_id && !Self::is_ephemeral_workspace(workspace.id)
             })
             .map(|workspace| workspace.id)
         else {
@@ -3971,6 +4975,10 @@ impl TabManager {
             return;
         };
         let workspace_id = tab.workspace_id;
+        if Self::is_bank_workspace(workspace_id) {
+            tracing::info!("Bookmarks are disabled in the Banking workspace");
+            return;
+        }
         if Self::is_private_workspace(workspace_id) {
             tracing::info!("Bookmarks are disabled in the incognito space");
             return;
@@ -4011,8 +5019,8 @@ impl TabManager {
         title: String,
         folder: String,
     ) {
-        if Self::is_private_workspace(original_workspace_id)
-            || Self::is_private_workspace(workspace_id)
+        if Self::is_ephemeral_workspace(original_workspace_id)
+            || Self::is_ephemeral_workspace(workspace_id)
         {
             return;
         }
@@ -4060,7 +5068,7 @@ impl TabManager {
 
     /// Remove a bookmark without touching the page it points to.
     pub fn delete_bookmark(&mut self, workspace_id: u64, url: String) {
-        if Self::is_private_workspace(workspace_id) {
+        if Self::is_ephemeral_workspace(workspace_id) {
             return;
         }
         let Some(index) = self
@@ -4185,7 +5193,13 @@ impl TabManager {
             return false;
         }
         let mut spawned = false;
-        while let Some((tab_id, url, mode)) = self.pending_browser_spawns.pop_front() {
+        let mut examined = 0;
+        let initial_len = self.pending_browser_spawns.len();
+        while examined < initial_len {
+            examined += 1;
+            let Some((tab_id, url, mode)) = self.pending_browser_spawns.pop_front() else {
+                break;
+            };
             let still_needed = self.tabs.iter().any(|tab| {
                 tab.id == tab_id
                     && tab.browser.is_none()
@@ -4195,6 +5209,29 @@ impl TabManager {
             if !still_needed {
                 tracing::info!("Skipping stale browser spawn for tab {tab_id}");
                 continue;
+            }
+            let is_bank = self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .is_some_and(|tab| Self::is_bank_workspace(tab.workspace_id));
+            if is_bank {
+                match self.acquire_bank_context(Instant::now()) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        // Context initialization or cleanup is pending; keep
+                        // the spawn queued so the tab stays retryable without
+                        // exposing an unguarded browser, while still allowing
+                        // other workspaces' queued spawns to proceed.
+                        self.pending_browser_spawns.push_back((tab_id, url, mode));
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::error!("Refusing Banking spawn for tab {tab_id}: {error}");
+                        self.pending_browser_spawns.push_back((tab_id, url, mode));
+                        continue;
+                    }
+                }
             }
             self.pending_navigation_checks.insert(
                 tab_id,
@@ -4309,12 +5346,29 @@ impl TabManager {
             return false;
         };
         let bucket = self.context_bucket_for_workspace(workspace_id);
-        let mut context = match self.resolve_workspace_context(bucket) {
-            Ok(context) => context,
-            Err(error) => {
-                tracing::error!("Refusing to spawn browser for tab {tab_id} in {bucket}: {error}");
-                self.pending_navigation_checks.remove(&tab_id);
-                return false;
+        let mut context = if bucket == ContextBucket::Bank {
+            match self.acquire_bank_context(Instant::now()) {
+                Ok(Some(context)) => context,
+                Ok(None) => {
+                    self.pending_navigation_checks.remove(&tab_id);
+                    return false;
+                }
+                Err(error) => {
+                    tracing::error!("Refusing to spawn banking browser for tab {tab_id}: {error}");
+                    self.pending_navigation_checks.remove(&tab_id);
+                    return false;
+                }
+            }
+        } else {
+            match self.resolve_workspace_context(bucket) {
+                Ok(context) => context,
+                Err(error) => {
+                    tracing::error!(
+                        "Refusing to spawn browser for tab {tab_id} in {bucket}: {error}"
+                    );
+                    self.pending_navigation_checks.remove(&tab_id);
+                    return false;
+                }
             }
         };
         // Each browser gets a one-way channel for the latest native print
@@ -4384,6 +5438,10 @@ impl TabManager {
         if created {
             self.pending_browser_creates = self.pending_browser_creates.saturating_add(1);
             self.tab_context_buckets.insert(tab_id, bucket);
+            if bucket == ContextBucket::Bank {
+                self.bank_spawn_tabs.insert(tab_id);
+                self.bank_pending_creates = self.bank_pending_creates.saturating_add(1);
+            }
             tracing::info!("Spawned browser for tab {} (url: {})", tab_id, url);
         } else {
             tracing::error!("cef::browser_host_create_browser failed for tab {}", tab_id);
@@ -4779,6 +5837,11 @@ impl TabManager {
                         | BrowserEvent::DevToolsCreated { .. }
                         | BrowserEvent::DevToolsClosed { .. }
                         | BrowserEvent::PrintJobFinished { .. }
+                        | BrowserEvent::BankContextInitialized { .. }
+                        | BrowserEvent::BankCleanupProgress { .. }
+                        | BrowserEvent::BankCleanupComplete { .. }
+                        | BrowserEvent::BankCleanupFailure { .. }
+                        | BrowserEvent::BankStartupReport { .. }
                 )
             {
                 continue;
@@ -4789,6 +5852,11 @@ impl TabManager {
         self.resolve_ready_auto_media_permissions();
         self.cleanup_private_context_if_idle();
         self.cleanup_pending_workspace_contexts();
+        let now = Instant::now();
+        self.advance_bank_context(now);
+        if self.advance_bank_cleanup(now) {
+            handled = true;
+        }
         handled
     }
 
@@ -4943,11 +6011,13 @@ impl TabManager {
                 callback,
                 prompt_id,
             } => {
-                let Some(private) = self
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.id == tab_id)
-                    .map(|tab| Self::is_private_workspace(tab.workspace_id))
+                let Some((private, bank)) =
+                    self.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| {
+                        (
+                            Self::is_private_workspace(tab.workspace_id),
+                            Self::is_bank_workspace(tab.workspace_id),
+                        )
+                    })
                 else {
                     // A prompt from a browser whose tab metadata is gone must
                     // never open an orphan dialog. Dropping our callback lets
@@ -4999,6 +6069,8 @@ impl TabManager {
                 }
                 let saved = if private {
                     &self.private_site_permissions
+                } else if bank {
+                    &self.bank_site_permissions
                 } else {
                     &self.saved_site_permissions
                 };
@@ -5036,6 +6108,7 @@ impl TabManager {
                         origin,
                         permissions,
                         private,
+                        bank,
                         callback,
                         prompt_id,
                         auto_resolve,
@@ -5143,11 +6216,13 @@ impl TabManager {
                 // of re-reading the mutable tab URL on the UI thread) prevents
                 // navigation between emission and handling from changing the
                 // origin bound to the prompt.
-                let Some(private) = self
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.id == tab_id)
-                    .map(|tab| Self::is_private_workspace(tab.workspace_id))
+                let Some((private, bank)) =
+                    self.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| {
+                        (
+                            Self::is_private_workspace(tab.workspace_id),
+                            Self::is_bank_workspace(tab.workspace_id),
+                        )
+                    })
                 else {
                     return;
                 };
@@ -5167,6 +6242,8 @@ impl TabManager {
                 }
                 let saved = if private {
                     &self.private_site_permissions
+                } else if bank {
+                    &self.bank_site_permissions
                 } else {
                     &self.saved_site_permissions
                 };
@@ -5185,6 +6262,7 @@ impl TabManager {
                         origin,
                         token,
                         private,
+                        bank,
                     },
                 );
                 self.pending_notification_permission_queue
@@ -5194,17 +6272,24 @@ impl TabManager {
                 // The emitter attached the trusted main-frame origin at the
                 // moment the notification was shown; never use the payload's
                 // historical page-supplied origin or a later navigation.
-                let Some(private) = self
+                let Some((private, bank)) = self
                     .tabs
                     .iter()
                     .find(|tab| tab.id == notification.tab_id)
-                    .map(|tab| Self::is_private_workspace(tab.workspace_id))
+                    .map(|tab| {
+                        (
+                            Self::is_private_workspace(tab.workspace_id),
+                            Self::is_bank_workspace(tab.workspace_id),
+                        )
+                    })
                 else {
                     return;
                 };
                 let origin = normalize_permission_origin(&notification.origin);
                 let saved = if private {
                     &self.private_site_permissions
+                } else if bank {
+                    &self.bank_site_permissions
                 } else {
                     &self.saved_site_permissions
                 };
@@ -5242,6 +6327,15 @@ impl TabManager {
                 }
             }
             BrowserEvent::DevToolsCreated { tab_id, browser } => {
+                if self.bank_tab_ids.contains(&tab_id)
+                    || self
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == tab_id)
+                        .is_some_and(|tab| Self::is_bank_workspace(tab.workspace_id))
+                {
+                    self.track_bank_devtools_browser(tab_id, browser.identifier());
+                }
                 if self.shutting_down {
                     Self::close_tracked_browser(&mut self.pending_browser_closes, browser);
                     return;
@@ -5315,6 +6409,7 @@ impl TabManager {
                 }
             }
             BrowserEvent::DevToolsClosed { tab_id, browser_id } => {
+                self.untrack_bank_devtools_browser(tab_id, browser_id);
                 if let Some(id) = browser_id {
                     self.pending_browser_closes.remove(&id);
                 }
@@ -5347,6 +6442,11 @@ impl TabManager {
             }
             BrowserEvent::BrowserCreated { tab_id, browser } => {
                 self.pending_browser_creates = self.pending_browser_creates.saturating_sub(1);
+                if self.bank_tab_ids.contains(&tab_id) {
+                    self.bank_pending_creates = self.bank_pending_creates.saturating_sub(1);
+                    self.bank_spawn_tabs.remove(&tab_id);
+                    self.track_bank_main_browser(tab_id, browser.identifier());
+                }
                 tracing::info!("CEF browser created for tab {tab_id}");
                 // A browser whose tab was closed, hibernated, or whose shutdown
                 // already started must be closed instead of installed as an
@@ -5441,11 +6541,11 @@ impl TabManager {
             }
             BrowserEvent::TitleChange { tab_id, title } => {
                 let title = sanitize_chrome_text(&title);
-                let private = self.is_private_tab(tab_id);
+                let ephemeral = self.is_ephemeral_tab(tab_id);
                 let mut history_update = None;
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.title = title.clone();
-                    if !private {
+                    if !ephemeral {
                         history_update = Some((tab.url.clone(), title));
                     }
                 }
@@ -5463,11 +6563,11 @@ impl TabManager {
                 if committed_initial {
                     tracing::info!("Initial navigation committed for tab {tab_id}: {url}");
                 }
-                let private = self.is_private_tab(tab_id);
+                let ephemeral = self.is_ephemeral_tab(tab_id);
                 if let Some((pending_url, pending_title)) =
                     self.pending_history_titles.remove(&tab_id)
                 {
-                    if !private {
+                    if !ephemeral {
                         if let Some(ref storage) = self.storage {
                             storage.update_history_title(pending_url, pending_title);
                         }
@@ -5488,7 +6588,7 @@ impl TabManager {
                     }
                     fallback = fallback_favicon_url(&url);
                     tab.url = url.clone();
-                    if !private {
+                    if !ephemeral {
                         if let Some(ref storage) = self.storage {
                             storage.record_visit(url, tab.title.clone());
                         }
@@ -5642,6 +6742,19 @@ impl TabManager {
                 // CEF browser is gone (user tab close, hibernation, or app shutdown).
                 // Never remove the tab metadata here — only release the matching
                 // handle and discard its prompts when the identity/lifecycle matches.
+                // Never remove a browser belonging to a different tab when CEF
+                // omits the browser id; restrict id-less cleanup to the tab's
+                // own tracked Banking browsers.
+                self.untrack_bank_main_browser(tab_id, browser_id);
+                if let Some(id) = browser_id {
+                    if self
+                        .bank_devtools_browsers
+                        .get(&tab_id)
+                        .is_some_and(|tracked| tracked.contains(&id))
+                    {
+                        self.untrack_bank_devtools_browser(tab_id, Some(id));
+                    }
+                }
                 tracing::info!(
                     "Received BrowserClosed for tab {} browser {:?} (pending before: {})",
                     tab_id,
@@ -5781,6 +6894,8 @@ impl TabManager {
                 };
                 if Self::is_private_workspace(workspace_id) {
                     self.ensure_private_workspace();
+                } else if Self::is_bank_workspace(workspace_id) {
+                    self.ensure_bank_workspace();
                 }
                 let existing = self
                     .tabs
@@ -5899,6 +7014,8 @@ impl TabManager {
                 };
                 if Self::is_private_workspace(source_workspace) {
                     self.ensure_private_workspace();
+                } else if Self::is_bank_workspace(source_workspace) {
+                    self.ensure_bank_workspace();
                 }
                 if background {
                     self.create_background_tab_in_workspace(url, source_workspace);
@@ -5948,11 +7065,87 @@ impl TabManager {
                     .push_back(ExportToast { success, message });
             }
             BrowserEvent::BookmarksReloaded { mut bookmarks } => {
-                bookmarks.retain(|bookmark| !Self::is_private_workspace(bookmark.workspace_id));
+                bookmarks.retain(|bookmark| !Self::is_ephemeral_workspace(bookmark.workspace_id));
                 self.bookmarks = bookmarks;
             }
             BrowserEvent::HistoryLoaded { items } => {
                 self.history = items;
+            }
+            BrowserEvent::BankContextInitialized {
+                token,
+                ready,
+                error,
+            } => {
+                self.handle_bank_context_initialized(token, ready, error, Instant::now());
+            }
+            BrowserEvent::BankCleanupProgress {
+                token,
+                step,
+                success,
+                error,
+            } => {
+                let now = Instant::now();
+                let matching = self.bank_cleanup.as_ref().is_some_and(|job| {
+                    job.token == token
+                        && job.coordinator.is_awaiting()
+                        && job.coordinator.current_step() == Some(step)
+                });
+                if !matching {
+                    tracing::info!(
+                        "Ignoring stale Banking cleanup callback for token {token} step {step:?}"
+                    );
+                    return;
+                }
+                if success {
+                    let completed = self
+                        .bank_cleanup
+                        .as_mut()
+                        .is_some_and(|job| job.coordinator.on_step_success(step, now));
+                    if completed {
+                        self.finish_bank_cleanup_success(token);
+                    }
+                    self.advance_bank_cleanup(now);
+                } else {
+                    let message = if error.trim().is_empty() {
+                        format!("{} failed", step.label())
+                    } else {
+                        error
+                    };
+                    let delay = self
+                        .bank_cleanup
+                        .as_mut()
+                        .and_then(|job| job.coordinator.on_step_failure(step, message.clone(), now))
+                        .unwrap_or(workspace_context::BANK_CLEAR_RETRY_BASE);
+                    self.report_bank_cleanup_failure(token, step, message, delay);
+                }
+            }
+            BrowserEvent::BankCleanupComplete { token } => {
+                tracing::info!("Banking cleanup notification: token {token} complete");
+            }
+            BrowserEvent::BankCleanupFailure { token, message } => {
+                if !self
+                    .bank_cleanup
+                    .as_ref()
+                    .is_some_and(|job| job.token == token)
+                {
+                    tracing::info!("Ignoring stale Banking cleanup failure for token {token}");
+                    return;
+                }
+                if !self.bank_cleanup_failure_toast_sent {
+                    self.bank_cleanup_failure_toast_sent = true;
+                    tracing::error!("Banking cleanup failure for token {token}: {message}");
+                    self.queue_bank_toast(
+                        ToastKind::Error,
+                        "Banking cleanup failed",
+                        format!(
+                            "{message}. Retrying automatically; Banking data stays isolated until cleanup succeeds."
+                        ),
+                    );
+                }
+            }
+            BrowserEvent::BankStartupReport { message } => {
+                tracing::error!("{message}");
+                self.queue_bank_toast(ToastKind::Error, "Banking", message);
             }
         }
     }
@@ -6336,10 +7529,10 @@ impl TabManager {
             });
             return;
         }
-        if Self::is_private_workspace(self.active_workspace_id) {
+        if Self::is_ephemeral_workspace(self.active_workspace_id) {
             let _ = sender.send(BrowserEvent::BrowserDataExported {
                 files: Vec::new(),
-                errors: vec!["Export is unavailable in a private space".to_string()],
+                errors: vec!["Export is unavailable in a private or Banking space".to_string()],
             });
             return;
         }
@@ -6463,10 +7656,12 @@ impl TabManager {
             });
             return;
         };
-        if Self::is_private_workspace(workspace_id) {
+        if Self::is_ephemeral_workspace(workspace_id) {
             let _ = sender.send(BrowserEvent::BrowserImportFinished {
                 report: ImportReport {
-                    errors: vec!["Browser import is unavailable in a private space".to_string()],
+                    errors: vec![
+                        "Browser import is unavailable in a private or Banking space".to_string(),
+                    ],
                     ..ImportReport::default()
                 },
             });
@@ -6595,6 +7790,7 @@ impl TabManager {
                 self.create_tab(url, true);
             }
             UiAction::NewPrivateWindow => self.new_private_window(),
+            UiAction::NewBankingWorkspace => self.new_banking_workspace(),
             UiAction::ReopenClosedTab => {
                 self.reopen_closed_tab();
             }
@@ -6813,8 +8009,12 @@ impl TabManager {
                 self.parallel_downloads.remove(&download_id);
                 self.finalizing_paths.remove(&download_id);
                 let private = self.is_private_download_id(download_id);
+                let bank = self.is_bank_download_id(download_id);
                 if private {
                     self.private_download_ids.insert(download_id);
+                }
+                if bank {
+                    self.bank_download_ids.insert(download_id);
                 }
                 if let Some(callback) = self.download_callbacks.remove(&download_id) {
                     callback.cancel();
@@ -6823,22 +8023,30 @@ impl TabManager {
                 // update cannot resurrect a removed download.
                 self.superseded_cef_downloads.insert(download_id);
                 self.downloads.retain(|download| download.id != download_id);
-                if !private {
+                if !private && !bank {
                     if let Some(ref storage) = self.storage {
                         storage.remove_download(download_id);
                     }
                 }
             }
             UiAction::ClearCompletedDownloads => {
-                // Clearing downloads from the incognito workspace must never
-                // delete persistent normal-space rows.
-                let private_only = Self::is_private_workspace(self.active_workspace_id);
+                // Clearing downloads from an ephemeral workspace must never
+                // delete persistent normal-space rows or another ephemeral
+                // scope's rows.
+                let active_private = Self::is_private_workspace(self.active_workspace_id);
+                let active_bank = Self::is_bank_workspace(self.active_workspace_id);
+                let restricted = active_private || active_bank;
                 let finished: Vec<u32> = self
                     .downloads
                     .iter()
                     .filter(|download| {
                         download.is_finished()
-                            && (!private_only || self.is_private_download_id(download.id))
+                            && (!restricted
+                                || if active_private {
+                                    self.is_private_download_id(download.id)
+                                } else {
+                                    self.is_bank_download_id(download.id)
+                                })
                     })
                     .map(|download| download.id)
                     .collect();
@@ -6853,7 +8061,7 @@ impl TabManager {
                     self.superseded_cef_downloads.insert(id);
                     self.downloads.retain(|download| download.id != id);
                 }
-                if !private_only {
+                if !restricted {
                     if let Some(ref storage) = self.storage {
                         storage.clear_completed_downloads();
                     }
@@ -6864,8 +8072,12 @@ impl TabManager {
                     return;
                 }
                 let private = self.is_private_download_id(download_id);
+                let bank = self.is_bank_download_id(download_id);
                 if private {
                     self.private_download_ids.insert(download_id);
+                }
+                if bank {
+                    self.bank_download_ids.insert(download_id);
                 }
                 if let Some(info) = self.download_snapshot(download_id) {
                     if info.engine == DownloadEngine::Parallel {
@@ -6873,8 +8085,40 @@ impl TabManager {
                             // Lazily recreate the ephemeral context so retry
                             // never falls back to the global profile context.
                             let _ = self.private_context();
+                            self.start_native_download(info);
+                        } else if bank {
+                            if self.bank_cleanup.is_some() || self.bank_startup_failure.is_some() {
+                                tracing::warn!(
+                                    "Refusing to retry Banking download {download_id}: Banking is unavailable"
+                                );
+                                return;
+                            }
+                            if !self.bank_has_active_session() {
+                                tracing::warn!(
+                                    "Refusing to retry Banking download {download_id}: no active Banking session"
+                                );
+                                self.discard_orphaned_bank_context();
+                                return;
+                            }
+                            match self.acquire_bank_context(Instant::now()) {
+                                Ok(Some(_)) => self.start_native_download(info),
+                                Ok(None) => {
+                                    tracing::warn!(
+                                        "Refusing to retry Banking download {download_id}: Banking request context is not ready"
+                                    );
+                                    self.discard_orphaned_bank_context();
+                                    return;
+                                }
+                                Err(error) => {
+                                    tracing::error!(
+                                        "Refusing to retry Banking download {download_id}: {error}"
+                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            self.start_native_download(info);
                         }
-                        self.start_native_download(info);
                     } else if private {
                         // Never replay an incognito URL into the persisted space:
                         // recreate the ephemeral workspace if it was closed.
@@ -6887,6 +8131,19 @@ impl TabManager {
                             false,
                             Workspace::PRIVATE_ID,
                         );
+                    } else if bank {
+                        // Never replay a Banking URL into the persisted space.
+                        if self.bank_cleanup.is_none() && self.bank_startup_failure.is_none() {
+                            self.ensure_bank_workspace();
+                            self.insert_tab_in_workspace(
+                                Some(info.url),
+                                None,
+                                None,
+                                true,
+                                false,
+                                Workspace::BANK_ID,
+                            );
+                        }
                     } else {
                         self.create_tab(Some(info.url), true);
                     }
@@ -7023,6 +8280,11 @@ impl TabManager {
     pub fn tick(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;
+
+        self.advance_bank_context(now);
+        if self.advance_bank_cleanup(now) {
+            changed = true;
+        }
 
         if self.flush_pending_history_titles() {
             self.sync_session();
@@ -7321,6 +8583,7 @@ impl TabManager {
                 permissions: pending.permissions,
                 label: MediaAccessPermissions::from_bits(pending.permissions).label(),
                 private: pending.private,
+                bank: pending.bank,
             })
         } else if let Some((request_id, pending)) = self
             .active_notification_permission_request_id()
@@ -7338,6 +8601,7 @@ impl TabManager {
                 permissions: 0,
                 label: "notifications".to_string(),
                 private: pending.private,
+                bank: pending.bank,
             })
         } else {
             None

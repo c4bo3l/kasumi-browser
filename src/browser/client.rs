@@ -224,6 +224,101 @@ wrap_life_span_handler! {
     }
 }
 
+// Request-context lifecycle bridge for the Banking workspace. CEF invokes
+// `on_request_context_initialized` on the UI thread once the dedicated
+// on-disk context is ready. Credential lock-down is applied there before any
+// Banking browser is allowed to spawn; the result travels over the lock-free
+// event channel so the UI thread can refuse or retry the spawn.
+wrap_request_context_handler! {
+    pub struct BankRequestContextHandler {
+        token: u64,
+        event_sender: BrowserEventSender,
+    }
+
+    impl RequestContextHandler {
+        fn on_request_context_initialized(&self, request_context: Option<&mut RequestContext>) {
+            let outcome = match request_context {
+                Some(context) => {
+                    apply_banking_lockdown_to_cef_context(context)
+                }
+                None => Err("CEF did not provide an initialized request context".to_string()),
+            };
+            let (ready, error) = match outcome {
+                Ok(()) => (true, String::new()),
+                Err(error) => (false, error),
+            };
+            if !ready {
+                tracing::error!(
+                    "Banking request context {} credential lock-down failed: {error}",
+                    self.token
+                );
+            }
+            let _ = self.event_sender.send(BrowserEvent::BankContextInitialized {
+                token: self.token,
+                ready,
+                error,
+            });
+        }
+    }
+}
+
+struct CefCredentialPreferenceSink<'a> {
+    context: &'a RequestContext,
+}
+
+impl crate::browser::workspace_context::CredentialPreferenceSink
+    for CefCredentialPreferenceSink<'_>
+{
+    fn has_preference(&mut self, name: &str) -> bool {
+        let name = CefString::from(name);
+        self.context.has_preference(Some(&name)) != 0
+    }
+
+    fn set_bool_preference(&mut self, name: &str, value: bool) -> Result<(), String> {
+        let mut cef_value =
+            value_create().ok_or_else(|| "cef_value_create returned null".to_string())?;
+        if cef_value.set_bool(i32::from(value)) == 0 {
+            return Err("could not construct a boolean preference value".to_string());
+        }
+        let name = CefString::from(name);
+        let mut error = CefString::from("");
+        let result =
+            self.context
+                .set_preference(Some(&name), Some(&mut cef_value), Some(&mut error));
+        if result == 0 {
+            let message = error.to_string();
+            Err(if message.is_empty() {
+                "CEF rejected set_preference".to_string()
+            } else {
+                message
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn apply_banking_lockdown_to_cef_context(context: &RequestContext) -> Result<(), String> {
+    let mut sink = CefCredentialPreferenceSink { context };
+    let report = crate::browser::workspace_context::apply_banking_credential_lockdown(&mut sink);
+    if report.ready() {
+        Ok(())
+    } else {
+        Err(report
+            .error_summary()
+            .unwrap_or_else(|| "Banking credential lock-down failed".to_string()))
+    }
+}
+
+/// Build the request-context handler that initializes the Banking credential
+/// lock-down on CEF's UI thread and reports readiness to `TabManager`.
+pub fn create_bank_request_context_handler(
+    token: u64,
+    event_sender: BrowserEventSender,
+) -> RequestContextHandler {
+    BankRequestContextHandler::new(token, event_sender).into()
+}
+
 // Lifecycle bridge for the dedicated DevTools browser created by
 // `show_dev_tools`. It reports creation/close over the lock-free channel
 // and detaches the docked native view during `do_close`, matching the tab
