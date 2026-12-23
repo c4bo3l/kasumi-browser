@@ -4,6 +4,34 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.24.0 — Unreleased
+
+### Added
+
+- Added the built-in reserved **Banking** workspace type, opened as **Banking** with an account-balance glyph from the workspace dropdown and command palette. It uses a dedicated on-disk isolated CEF request context rooted at `<data_dir>/cache/workspaces/bank` (`0700`, root-bound), never appears in Settings, cannot be selected as a storage-mode option for normal workspaces or defaulted/edited/deleted, and is removed when its last tab closes or Kasumi exits.
+- Added Banking credential lock-down on `on_request_context_initialized` on CEF's UI thread: required `credentials_enable_service`, `autofill.profile_enabled`, and `autofill.credit_card_enabled` set to false (missing/failed required prefs log, refuse spawn, queue one toast, and leave the tab retryable), plus best-effort `credentials_enable_autosignin` and `credentials_enable_passkeys` when exposed.
+- Added callback-driven asynchronous Banking cleanup of connections, HTTP cache, HTTP auth credentials, certificate exceptions, cookies, and cookie store flush before dropping the context and removing the `bank` cache directory; failures log, show one deduped native error toast, retry with exponential backoff, and keep residue fail-closed. Exit waits a bounded time for cleanup, persists a next-launch failure report, and exits nonzero on failure; startup purges stale `bank` residue before any Banking spawn and fails closed on purge/symlink errors.
+- Added unit/cleanup tests with an injected fake clear backend covering async success, callback and schedule failures, retry/backoff, exit reporting, startup purge/symlink refusal, non-bank workspace preservation, policy isolation, and credential preferences.
+
+### Security
+
+- Banking workspaces, tabs, session, history, bookmarks, downloads, and site permissions are memory-only and excluded from every SQLite persistence path; normal Shared/Isolated workspace rules stay unchanged and only the `bank` type receives forced isolation, clear-on-close/exit, and credential lock-down.
+- Banking spawns wait for context initialization/lock-down success and fail closed without exposing an unguarded browser; Banking cleanup and cache removal are scoped strictly to the Bank bucket so other workspaces' data is never cleared.
+
+### Changed
+
+- Updated Settings copy to clarify that normal workspace storage policies are Shared/Isolated, while Incognito is ephemeral and Banking is always isolated and cleared on close/exit; Settings workspace lists exclude reserved ephemeral spaces.
+- Bumped the package, canonical spec, docs, and installer default version from `0.23.1` to `0.24.0`.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --lib banking`
+- `cargo test --all-targets --offline`
+- Linux support is not available yet; the deferred Linux launch gate, `chrome-sandbox` `root:root` mode `4755` preflight, XWayland/X11 groundwork, and staging documentation invariants remain passing.
+
+---
+
 ## v0.23.1 — Unreleased
 
 ### Changed

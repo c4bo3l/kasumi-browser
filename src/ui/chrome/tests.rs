@@ -81,6 +81,7 @@ fn permission_prompt_is_modal_and_dismissal_does_not_persist() {
         permissions: 3,
         label: "microphone and camera".to_string(),
         private: false,
+        bank: false,
     });
     assert!(state.has_modal_overlay());
     assert!(!state.is_toast_only());
@@ -165,6 +166,7 @@ fn permission_prompt_escape_emits_transient_dismissal_for_both_kinds() {
             permissions: 3,
             label: "microphone and camera".to_string(),
             private: false,
+            bank: false,
         });
         let mut actions = Vec::new();
         let mut raw = egui::RawInput::default();
@@ -577,6 +579,7 @@ fn notification_permission_dismissal_does_not_persist() {
         permissions: 0,
         label: "notifications".to_string(),
         private: false,
+        bank: false,
     });
     assert!(state.has_modal_overlay());
 
@@ -2812,4 +2815,201 @@ fn workspace_icon_and_color_pickers_render_in_menu_and_settings() {
         );
     }
     assert!(actions.is_empty());
+}
+
+#[test]
+fn palette_and_command_action_open_banking_workspace() {
+    let prefs = BrowserPreferences::default();
+    let items = command_palette_items("banking", &[], None, &prefs);
+    let item = items
+        .iter()
+        .find(|item| item.action == CommandAction::NewBankingWorkspace)
+        .expect("banking palette action");
+    assert_eq!(
+        item.icon,
+        String::from(egui_material_icons::icons::ICON_ACCOUNT_BALANCE)
+    );
+    let empty = command_palette_items("", &[], None, &prefs);
+    assert!(empty
+        .iter()
+        .any(|item| item.action == CommandAction::NewBankingWorkspace));
+
+    let mut state = ChromeState::default();
+    let mut actions = Vec::new();
+    apply_command_item(
+        &CommandAction::NewBankingWorkspace,
+        &mut state,
+        &mut actions,
+    );
+    assert_eq!(actions, vec![UiAction::NewBankingWorkspace]);
+    assert!(!state.command_palette_open);
+}
+
+#[test]
+fn palette_and_helpers_treat_banking_tabs_as_ephemeral() {
+    let mut bank = tab(4, "Bank", "https://bank.example");
+    bank.workspace_id = Workspace::BANK_ID;
+    bank.workspace_name = Workspace::BANK_NAME.to_string();
+    let items = command_palette_items(
+        "bank",
+        &[bank.clone()],
+        Some(4),
+        &BrowserPreferences::default(),
+    );
+    let tab_item = items
+        .iter()
+        .find(|item| item.action == CommandAction::SelectTab(4))
+        .expect("bank tab row");
+    assert_eq!(
+        tab_item.icon,
+        String::from(egui_material_icons::icons::ICON_ACCOUNT_BALANCE)
+    );
+
+    let mut state = ChromeState::default();
+    state.tabs = vec![bank];
+    state.active_tab_id = Some(4);
+    state.bookmarks = vec![BookmarkInfo {
+        id: 1,
+        workspace_id: Workspace::BANK_ID,
+        url: "https://bank.example".to_string(),
+        title: "Bank".to_string(),
+        folder: "Banking".to_string(),
+    }];
+    assert!(super::active_tab_is_bank(&state));
+    assert!(super::active_tab_is_ephemeral(&state));
+    assert!(!super::active_tab_is_private(&state));
+    assert_eq!(active_bookmark_key(&state), None);
+}
+
+#[test]
+fn banking_workspace_is_excluded_from_settings_and_storage_overrides() {
+    let bank = Workspace::bank_workspace();
+    let mut bank_info = WorkspaceInfo {
+        id: bank.id,
+        name: bank.name,
+        icon: bank.icon,
+        color: bank.color,
+        storage_mode: None,
+        is_default: false,
+        is_active: true,
+    };
+    bank_info.is_active = true;
+    let normal = WorkspaceInfo {
+        id: 1,
+        name: "Personal".to_string(),
+        icon: WorkspaceIcon::Work,
+        color: WorkspaceColor::Blue,
+        storage_mode: None,
+        is_default: true,
+        is_active: false,
+    };
+    let mut state = ChromeState::default();
+    state.workspaces = vec![normal, bank_info];
+    state.active_workspace_id = Workspace::BANK_ID;
+    state.sync_workspace_draft();
+    assert_eq!(
+        state.selected_workspace_id,
+        Some(1),
+        "Settings must never select the Banking workspace for editing"
+    );
+
+    let mut prefs = BrowserPreferences::default();
+    apply_workspace_storage_override(
+        &mut prefs,
+        Workspace::BANK_ID,
+        Some(WorkspaceStorageMode::Shared),
+    );
+    assert!(prefs.workspace_storage_overrides.is_empty());
+
+    let mut bank_tab = tab(5, "Bank", "https://bank.example");
+    bank_tab.workspace_id = Workspace::BANK_ID;
+    bank_tab.workspace_name = Workspace::BANK_NAME.to_string();
+    let normal_tab = tab(6, "Docs", "https://docs.example");
+    state.tabs = vec![bank_tab, normal_tab];
+    state.active_workspace_id = Workspace::BANK_ID;
+    let bank_items = rail_menu_items(&state, 5);
+    assert!(bank_items
+        .iter()
+        .any(|item| item.label == "Banking tabs stay in Banking"));
+    assert!(!bank_items
+        .iter()
+        .any(|item| matches!(item.action, RailMenuAction::MoveTabToWorkspace { .. })));
+
+    let normal_items = rail_menu_items(&state, 6);
+    assert!(!normal_items
+        .iter()
+        .any(|item| matches!(item.action, RailMenuAction::MoveTabToWorkspace { .. })));
+}
+
+#[test]
+fn banking_permission_prompt_uses_memory_only_copy_and_badge() {
+    for kind in [
+        PermissionPromptKind::Media,
+        PermissionPromptKind::Notifications,
+    ] {
+        let bank_prompt = PermissionPrompt {
+            kind,
+            request_id: 5,
+            tab_id: 2,
+            origin: "https://bank.example".to_string(),
+            permissions: 3,
+            label: "microphone and camera".to_string(),
+            private: false,
+            bank: true,
+        };
+        let copy = super::permission_prompt_remember_text(&bank_prompt);
+        assert!(
+            copy.contains("Banking") && copy.contains("only while Banking is open"),
+            "Banking prompt copy must explain memory-only behavior, got {copy:?}"
+        );
+        assert_eq!(
+            super::permission_prompt_badge(&bank_prompt),
+            Some("Banking · not saved")
+        );
+        let mut state = ChromeState::default();
+        state.permission_prompt = Some(bank_prompt);
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(1000.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            ChromeRenderer::build_permission_prompt(ui.ctx(), &state, &mut actions);
+        });
+        output.textures_delta.clear();
+        assert!(actions.is_empty());
+    }
+
+    let normal_prompt = PermissionPrompt {
+        kind: PermissionPromptKind::Media,
+        request_id: 6,
+        tab_id: 2,
+        origin: "https://meet.example".to_string(),
+        permissions: 1,
+        label: "microphone".to_string(),
+        private: false,
+        bank: false,
+    };
+    assert_eq!(
+        super::permission_prompt_remember_text(&normal_prompt),
+        "Kasumi remembers your choice for this site."
+    );
+    assert_eq!(super::permission_prompt_badge(&normal_prompt), None);
+
+    let private_prompt = PermissionPrompt {
+        private: true,
+        ..normal_prompt
+    };
+    assert_eq!(
+        super::permission_prompt_remember_text(&private_prompt),
+        "This choice is forgotten when Incognito closes."
+    );
+    assert_eq!(
+        super::permission_prompt_badge(&private_prompt),
+        Some("Incognito")
+    );
 }

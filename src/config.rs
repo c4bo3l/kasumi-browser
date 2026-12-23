@@ -320,6 +320,12 @@ impl Workspace {
     pub const PRIVATE_ID: u64 = u64::MAX;
     pub const PRIVATE_NAME: &'static str = "Incognito";
 
+    /// Reserved id for the built-in Banking workspace. Like Incognito it is
+    /// never persisted, but it owns a dedicated on-disk isolated request
+    /// context that is cleared when the workspace closes or Kasumi exits.
+    pub const BANK_ID: u64 = u64::MAX - 1;
+    pub const BANK_NAME: &'static str = "Banking";
+
     pub fn default_workspace() -> Self {
         Self {
             id: Self::DEFAULT_ID,
@@ -351,11 +357,38 @@ impl Workspace {
         id == Self::PRIVATE_ID
     }
 
+    /// Reserved built-in Banking workspace. It is not a storage-mode option
+    /// for normal workspaces; it is a distinct ephemeral workspace type that
+    /// owns its own on-disk isolated context and always clears on close/exit.
+    pub fn bank_workspace() -> Self {
+        Self {
+            id: Self::BANK_ID,
+            name: Self::BANK_NAME.to_string(),
+            icon: WorkspaceIcon::Work,
+            color: WorkspaceColor::Green,
+            storage_mode: None,
+            is_default: false,
+            is_active: false,
+        }
+    }
+
+    /// True for the reserved Banking workspace id.
+    pub fn is_bank_id(id: u64) -> bool {
+        id == Self::BANK_ID
+    }
+
+    /// True for any built-in workspace that is never persisted and never
+    /// listed as an editable normal workspace.
+    pub fn is_reserved_ephemeral_id(id: u64) -> bool {
+        Self::is_private_id(id) || Self::is_bank_id(id)
+    }
+
     /// Resolve this workspace's storage mode against the settings default.
     /// Private workspaces ignore both and are always handled as ephemeral by
-    /// the request-context resolver.
+    /// the request-context resolver; Banking is always forced to isolation and
+    /// cleared after use regardless of preferences.
     pub fn effective_storage_mode(&self, default: WorkspaceStorageMode) -> WorkspaceStorageMode {
-        if Self::is_private_id(self.id) {
+        if Self::is_reserved_ephemeral_id(self.id) {
             return WorkspaceStorageMode::Isolated;
         }
         self.storage_mode.unwrap_or(default)
@@ -453,10 +486,12 @@ impl BrowserPreferences {
     /// Clamp values that could have been edited outside the Settings UI.
     pub fn normalized(mut self) -> Self {
         self.idle_timeout_minutes = normalize_idle_timeout_minutes(self.idle_timeout_minutes);
-        // The reserved incognito id is always ephemeral; an override for it can
-        // never affect a context and must not survive persistence.
+        // The reserved incognito and banking ids are never configurable through
+        // normal workspace storage overrides; such values can never affect a
+        // context and must not survive persistence.
         self.workspace_storage_overrides
             .remove(&Workspace::PRIVATE_ID);
+        self.workspace_storage_overrides.remove(&Workspace::BANK_ID);
         // Only an absolute, NUL-free, bounded directory path may be persisted
         // as the download/export destination. Relative values would otherwise
         // resolve against the process working directory (for example a literal

@@ -11,7 +11,9 @@ use super::{
     TabState,
 };
 use crate::browser::parallel_download::SegmentRange;
-use crate::browser::workspace_context::ContextBucket;
+use crate::browser::workspace_context::{
+    BankClearBackend, BankClearStep, ContextBucket, BANK_CLEAR_RETRY_BASE,
+};
 use crate::config::{
     BrowserPreferences, Workspace, WorkspaceColor, WorkspaceIcon, WorkspaceStartupBehavior,
     WorkspaceStorageMode, TAB_IDLE_TIMEOUT_NORMAL, TAB_IDLE_TIMEOUT_PRESSURE,
@@ -24,10 +26,12 @@ use crate::events::{
 use crate::events::{FindSnippet, ParallelDownloadEvent};
 use crate::storage::db::{BookmarkItem, DbCommand, HistoryItem, SessionTabSnapshot, StorageHandle};
 use crate::storage::import::BrowserProfile;
-use crate::ui::chrome::{ChromeState, PermissionPromptKind};
+use crate::ui::chrome::{ChromeState, PermissionPromptKind, ToastKind};
 use crate::ui::platform_view::ContentRect;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -353,6 +357,7 @@ fn add_pending_permission_with(
             origin: "https://meet.example".to_string(),
             permissions,
             private: false,
+            bank: false,
             callback: MediaPermissionCallback::Test(callback.clone()),
             prompt_id,
             auto_resolve: None,
@@ -4167,4 +4172,935 @@ fn can_delete_workspace_matches_delete_workspace_rejections() {
     assert!(manager.can_delete_workspace(2));
     manager.delete_workspace(2);
     assert!(!manager.can_delete_workspace(2));
+}
+
+fn bank_test_manager(root: PathBuf) -> TabManager {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    TabManager::new(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        root,
+        &BrowserPreferences::default(),
+        vec![Workspace::default_workspace()],
+        vec![],
+    )
+}
+
+fn add_bank_test_tab(manager: &mut TabManager) -> u64 {
+    manager.ensure_bank_workspace();
+    let id = manager.next_tab_id;
+    manager.next_tab_id += 1;
+    manager.bank_tab_ids.insert(id);
+    manager.tabs.push(Tab {
+        id,
+        workspace_id: Workspace::BANK_ID,
+        url: "https://bank.example/".to_string(),
+        title: "Bank".to_string(),
+        is_loading: false,
+        can_go_back: false,
+        can_go_forward: false,
+        blocked_requests: 0,
+        pinned: false,
+        state: TabState::Active,
+        browser: None,
+        favicon: None,
+        devtools: super::TabDevTools::default(),
+    });
+    manager.active_workspace_id = Workspace::BANK_ID;
+    manager.active_tab_id = Some(id);
+    manager
+        .active_tab_by_workspace
+        .insert(Workspace::BANK_ID, id);
+    id
+}
+
+fn seed_bank_cache_dir(root: &std::path::Path) {
+    let dir = root.join("bank");
+    std::fs::create_dir_all(&dir).expect("seed bank cache");
+    std::fs::write(dir.join("Cookies"), b"encrypted-session").expect("seed bank file");
+}
+
+#[derive(Default)]
+struct FakeBankState {
+    started: Vec<(u64, BankClearStep)>,
+    released: usize,
+    schedule_failures: VecDeque<(BankClearStep, String)>,
+    callback_failures: VecDeque<(BankClearStep, String)>,
+}
+
+struct FakeBankBackend {
+    state: Rc<RefCell<FakeBankState>>,
+    sender: BrowserEventSender,
+    auto_respond: bool,
+}
+
+impl BankClearBackend for FakeBankBackend {
+    fn start_step(&mut self, step: BankClearStep, token: u64) -> Result<(), String> {
+        let mut state = self.state.borrow_mut();
+        state.started.push((token, step));
+        if let Some((failed_step, message)) = state.schedule_failures.front() {
+            if *failed_step == step {
+                let message = message.clone();
+                state.schedule_failures.pop_front();
+                return Err(message);
+            }
+        }
+        let callback_failure = if let Some((failed_step, message)) = state.callback_failures.front()
+        {
+            if *failed_step == step {
+                let message = message.clone();
+                state.callback_failures.pop_front();
+                Some(message)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        drop(state);
+        if self.auto_respond {
+            let (success, error) = match callback_failure {
+                Some(message) => (false, message),
+                None => (true, String::new()),
+            };
+            let _ = self.sender.send(BrowserEvent::BankCleanupProgress {
+                token,
+                step,
+                success,
+                error,
+            });
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        self.state.borrow_mut().released += 1;
+    }
+}
+
+fn install_fake_bank_backend(
+    manager: &mut TabManager,
+    auto_respond: bool,
+) -> Rc<RefCell<FakeBankState>> {
+    let state = Rc::new(RefCell::new(FakeBankState::default()));
+    manager.bank_clear_backend = Some(Box::new(FakeBankBackend {
+        state: Rc::clone(&state),
+        sender: manager.event_sender.clone(),
+        auto_respond,
+    }));
+    state
+}
+
+#[test]
+fn banking_cleanup_success_is_callback_driven_and_waits_for_browser_release() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    for dir in ["shared", "workspace-2"] {
+        let path = root.join(dir);
+        std::fs::create_dir_all(&path).expect("seed normal bucket");
+        std::fs::write(path.join("keep.txt"), b"keep").expect("seed normal file");
+    }
+    let tab_id = add_bank_test_tab(&mut manager);
+    let fake_state = install_fake_bank_backend(&mut manager, true);
+    manager.track_bank_main_browser(tab_id, 99);
+
+    manager.close_tab(tab_id);
+    assert!(!manager
+        .workspaces
+        .iter()
+        .any(|workspace| Workspace::is_bank_id(workspace.id)));
+    assert!(!manager
+        .tabs
+        .iter()
+        .any(|tab| tab.workspace_id == Workspace::BANK_ID));
+    assert!(manager.bank_cleanup_pending());
+    assert!(root.join("bank").exists());
+
+    // The first CEF cleanup step stays deferred while the Banking browser is
+    // still live; nothing runs before the browser releases its context.
+    manager.pump_events();
+    assert!(manager.bank_cleanup_pending());
+    assert!(root.join("bank").exists());
+    assert!(fake_state.borrow().started.is_empty());
+    assert_eq!(fake_state.borrow().released, 0);
+
+    manager
+        .event_sender
+        .send(BrowserEvent::BrowserClosed {
+            tab_id,
+            browser_id: Some(99),
+        })
+        .expect("send close");
+    manager.pump_events();
+    assert!(fake_state.borrow().started.len() <= 1);
+    manager.pump_events();
+    assert!(!manager.bank_cleanup_pending());
+    assert!(!root.join("bank").exists());
+    {
+        let state = fake_state.borrow();
+        let steps: Vec<BankClearStep> = state.started.iter().map(|(_, step)| *step).collect();
+        assert_eq!(&steps[..], &BankClearStep::ALL[..6]);
+        assert!(state
+            .started
+            .iter()
+            .all(|(token, _)| *token == manager.bank_clear_token));
+        assert!(state.released >= 1);
+    }
+    assert!(root.join("shared/keep.txt").is_file());
+    assert!(root.join("workspace-2/keep.txt").is_file());
+    assert!(manager.consume_bank_toasts().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_cleanup_failures_retry_with_backoff_and_only_one_toast() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    let tab_id = add_bank_test_tab(&mut manager);
+    let fake_state = install_fake_bank_backend(&mut manager, true);
+    {
+        let mut state = fake_state.borrow_mut();
+        state.callback_failures.push_back((
+            BankClearStep::ClearHttpCache,
+            "cache clear callback failed".to_string(),
+        ));
+        state.schedule_failures.push_back((
+            BankClearStep::DeleteCookies,
+            "missing cookie manager".to_string(),
+        ));
+    }
+
+    manager.close_tab(tab_id);
+    manager.pump_events();
+    assert!(manager.bank_cleanup_pending());
+    assert!(root.join("bank").exists());
+    assert_eq!(
+        manager
+            .bank_cleanup
+            .as_ref()
+            .and_then(|job| job.coordinator.current_step()),
+        Some(BankClearStep::ClearHttpCache)
+    );
+    let toasts = manager.consume_bank_toasts();
+    assert_eq!(toasts.len(), 1, "failure toast must be deduped");
+    assert_eq!(toasts[0].0, ToastKind::Error);
+    assert_eq!(toasts[0].1, "Banking cleanup failed");
+
+    // No retry happens before the backoff deadline.
+    assert!(!manager.advance_bank_cleanup(Instant::now()));
+    assert!(manager.consume_bank_toasts().is_empty());
+
+    // Retry the failed callback step, then hit the DeleteCookies scheduling
+    // failure. Both must report/log without emitting a second toast.
+    assert!(manager
+        .advance_bank_cleanup(Instant::now() + BANK_CLEAR_RETRY_BASE + Duration::from_secs(1)));
+    manager.pump_events();
+    assert!(manager.bank_cleanup_pending());
+    assert!(root.join("bank").exists());
+    assert_eq!(
+        manager
+            .bank_cleanup
+            .as_ref()
+            .and_then(|job| job.coordinator.current_step()),
+        Some(BankClearStep::DeleteCookies)
+    );
+    assert!(manager.consume_bank_toasts().is_empty());
+
+    // Retry DeleteCookies; the rest of the pipeline completes and removes the
+    // Banking cache directory.
+    assert!(manager
+        .advance_bank_cleanup(Instant::now() + BANK_CLEAR_RETRY_BASE + Duration::from_secs(1)));
+    manager.pump_events();
+    assert!(!manager.bank_cleanup_pending());
+    assert!(!root.join("bank").exists());
+    let steps: Vec<BankClearStep> = fake_state
+        .borrow()
+        .started
+        .iter()
+        .map(|(_, step)| *step)
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            BankClearStep::CloseAllConnections,
+            BankClearStep::ClearHttpCache,
+            BankClearStep::ClearHttpCache,
+            BankClearStep::ClearHttpAuthCredentials,
+            BankClearStep::ClearCertificateExceptions,
+            BankClearStep::DeleteCookies,
+            BankClearStep::DeleteCookies,
+            BankClearStep::FlushStore,
+        ]
+    );
+    assert!(fake_state.borrow().released >= 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_exit_failure_persists_report_and_fails_closed_next_launch() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    for dir in ["shared", "workspace-2"] {
+        let path = root.join(dir);
+        std::fs::create_dir_all(&path).expect("seed normal bucket");
+        std::fs::write(path.join("keep.txt"), b"keep").expect("seed normal file");
+    }
+    let tab_id = add_bank_test_tab(&mut manager);
+    let _fake_state = install_fake_bank_backend(&mut manager, false);
+    manager.close_tab(tab_id);
+    assert!(manager.bank_cleanup_pending());
+    assert!(root.join("bank").exists());
+
+    let message = manager
+        .fail_incomplete_bank_cleanup_on_exit()
+        .expect("incomplete Banking cleanup reports failure");
+    assert!(message.contains("Banking cleanup did not complete before exit"));
+    assert_eq!(manager.bank_exit_failure(), Some(message.as_str()));
+    assert!(!manager.bank_cleanup_pending());
+    let report_path = crate::browser::workspace_context::bank_failure_report_path(&root);
+    assert!(report_path.is_file());
+    let report = std::fs::read_to_string(&report_path).expect("read report");
+    assert!(report.contains("Banking cleanup did not complete before exit"));
+    // Residue stays on disk until a later startup purges it.
+    assert!(root.join("bank").exists());
+    assert!(root.join("shared/keep.txt").is_file());
+    assert!(root.join("workspace-2/keep.txt").is_file());
+
+    // Next launch surfaces the persisted failure report, purges stale Bank
+    // residue, and leaves other workspace buckets untouched.
+    let mut restarted = bank_test_manager(root.clone());
+    restarted.pump_events();
+    let toasts = restarted.consume_bank_toasts();
+    assert!(toasts.iter().any(|(kind, title, message)| {
+        *kind == ToastKind::Error
+            && title == "Banking"
+            && message.contains("Previous Banking cleanup failed before exit")
+            && message.contains("Banking cleanup did not complete before exit")
+    }));
+    assert!(!root.join("bank").exists());
+    assert!(!report_path.exists());
+    assert!(root.join("shared/keep.txt").is_file());
+    assert!(root.join("workspace-2/keep.txt").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn banking_startup_purge_failure_reports_and_refuses_bank_workspace() {
+    let root = test_workspace_cache_root();
+    let outside = root.join("outside-bank-target");
+    std::fs::create_dir_all(&outside).expect("seed outside target");
+    std::fs::write(outside.join("keep.txt"), b"keep").expect("seed outside file");
+    let link = root.join("bank");
+    std::os::unix::fs::symlink(&outside, &link).expect("seed bank symlink");
+
+    let mut manager = bank_test_manager(root.clone());
+    assert!(manager.bank_startup_failure.is_some());
+    manager.pump_events();
+    let toasts = manager.consume_bank_toasts();
+    assert!(toasts.iter().any(|(kind, title, message)| {
+        *kind == ToastKind::Error
+            && title == "Banking"
+            && message.contains("Banking startup purge failed")
+    }));
+
+    manager.new_banking_workspace();
+    assert!(
+        !manager
+            .workspaces
+            .iter()
+            .any(|workspace| Workspace::is_bank_id(workspace.id)),
+        "purge failure must fail closed for Banking"
+    );
+    assert!(manager.tabs.is_empty());
+    assert!(manager.pending_browser_spawns.is_empty());
+    assert!(outside.join("keep.txt").is_file());
+    assert!(std::fs::symlink_metadata(&link)
+        .expect("symlink remains")
+        .file_type()
+        .is_symlink());
+    let _ = std::fs::remove_file(&link);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_workspace_is_ephemeral_and_spawn_waits_for_locked_context() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    manager.new_banking_workspace();
+    let tab_id = manager
+        .tabs
+        .iter()
+        .find(|tab| Workspace::is_bank_id(tab.workspace_id))
+        .map(|tab| tab.id)
+        .expect("bank tab created");
+    assert!(manager
+        .workspaces
+        .iter()
+        .any(|workspace| Workspace::is_bank_id(workspace.id)));
+    assert!(manager.bank_tab_ids.contains(&tab_id));
+    assert!(manager.session_snapshots().is_empty());
+    let snapshots = manager.workspace_snapshots();
+    assert!(snapshots
+        .iter()
+        .all(|workspace| !Workspace::is_bank_id(workspace.id)));
+    assert!(snapshots
+        .iter()
+        .any(|workspace| workspace.id == Workspace::DEFAULT_ID));
+
+    manager.add_bookmark(tab_id);
+    assert!(manager.bookmarks.is_empty());
+    let mut info = test_download_info(DownloadState::InProgress);
+    info.id = 777;
+    info.tab_id = tab_id;
+    manager.record_download(info, None);
+    assert!(manager.bank_download_ids.contains(&777));
+    assert!(manager.downloads.iter().any(|download| download.id == 777));
+    assert!(manager.session_snapshots().is_empty());
+
+    // A queued Banking spawn waits while context initialization is pending
+    // and never creates an unguarded browser.
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == tab_id));
+    manager.bank_context_state = super::BankContextState::Pending {
+        token: 11,
+        since: Instant::now(),
+    };
+    manager.tick();
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == tab_id));
+    assert!(manager.tabs.iter().all(|tab| tab.browser.is_none()));
+
+    // Required credential lock-down failure reports once, refuses spawn, and
+    // leaves the tab/spawn queued for a later retry.
+    manager
+        .event_sender
+        .send(BrowserEvent::BankContextInitialized {
+            token: 11,
+            ready: false,
+            error: "credentials_enable_service is unavailable".to_string(),
+        })
+        .expect("send bank init failure");
+    manager.pump_events();
+    match &manager.bank_context_state {
+        super::BankContextState::Failed {
+            error,
+            retry_at,
+            attempts,
+        } => {
+            assert!(error.contains("credentials_enable_service"));
+            assert_eq!(*attempts, 1);
+            assert!(*retry_at > Instant::now());
+        }
+        other => panic!("expected failed bank context state, got {other:?}"),
+    }
+    let toasts = manager.consume_bank_toasts();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].0, ToastKind::Error);
+    assert_eq!(toasts[0].1, "Banking unavailable");
+    assert!(toasts[0].2.contains("credentials_enable_service"));
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == tab_id));
+    assert!(manager.tabs.iter().all(|tab| tab.browser.is_none()));
+
+    // A stale/duplicate failure does not duplicate the toast.
+    manager
+        .event_sender
+        .send(BrowserEvent::BankContextInitialized {
+            token: 11,
+            ready: false,
+            error: "duplicate stale failure".to_string(),
+        })
+        .expect("send stale bank init failure");
+    manager.pump_events();
+    assert!(manager.consume_bank_toasts().is_empty());
+
+    // Once initialized, the context state becomes ready and the spawn remains
+    // queued for the normal spawn drain path.
+    manager.bank_context_state = super::BankContextState::Pending {
+        token: 12,
+        since: Instant::now(),
+    };
+    manager
+        .event_sender
+        .send(BrowserEvent::BankContextInitialized {
+            token: 12,
+            ready: true,
+            error: String::new(),
+        })
+        .expect("send bank init ready");
+    manager.pump_events();
+    assert_eq!(manager.bank_context_state, super::BankContextState::Ready);
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == tab_id));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_exit_teardown_starts_cleanup_and_preserves_other_workspaces() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    for dir in ["shared", "workspace-2"] {
+        let path = root.join(dir);
+        std::fs::create_dir_all(&path).expect("seed normal bucket");
+        std::fs::write(path.join("keep.txt"), b"keep").expect("seed normal file");
+    }
+    let _tab_id = add_bank_test_tab(&mut manager);
+    let fake_state = install_fake_bank_backend(&mut manager, true);
+
+    // Application shutdown closes all browsers and starts Banking cleanup.
+    manager.close_all_browsers();
+    assert!(manager.shutting_down);
+    assert!(manager.pending_browser_spawns.is_empty());
+    assert!(!manager
+        .workspaces
+        .iter()
+        .any(|workspace| Workspace::is_bank_id(workspace.id)));
+    assert!(!manager
+        .tabs
+        .iter()
+        .any(|tab| tab.workspace_id == Workspace::BANK_ID));
+    assert!(manager.bank_cleanup_pending());
+    assert!(root.join("bank").exists());
+
+    manager.pump_events();
+    assert!(!manager.bank_cleanup_pending());
+    assert!(!root.join("bank").exists());
+    assert_eq!(manager.fail_incomplete_bank_cleanup_on_exit(), None);
+    assert!(fake_state.borrow().released >= 1);
+    assert!(root.join("shared/keep.txt").is_file());
+    assert!(root.join("workspace-2/keep.txt").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn install_test_bank_download(
+    manager: &mut TabManager,
+    download_id: u32,
+    tab_id: u64,
+    state: DownloadState,
+) {
+    let mut info = test_download_info_with_id(download_id, state);
+    info.engine = DownloadEngine::Parallel;
+    info.tab_id = tab_id;
+    info.state = state;
+    manager.record_download(info, None);
+    let runtime = test_parallel_runtime(
+        tab_id,
+        std::env::temp_dir().join(format!("kasumi-bank-dl-{download_id}.bin")),
+        std::env::temp_dir().join(format!("kasumi-bank-dl-{download_id}.part")),
+        false,
+    );
+    manager.parallel_downloads.insert(download_id, runtime);
+    manager.bank_download_ids.insert(download_id);
+}
+
+#[test]
+fn banking_active_and_paused_downloads_are_canceled_before_close_and_exit_cleanup() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    let tab_id = add_bank_test_tab(&mut manager);
+    let fake_state = install_fake_bank_backend(&mut manager, true);
+    install_test_bank_download(&mut manager, 810, tab_id, DownloadState::InProgress);
+    install_test_bank_download(&mut manager, 811, tab_id, DownloadState::Paused);
+
+    manager.close_tab(tab_id);
+    assert!(manager.parallel_downloads.is_empty());
+    for id in [810, 811] {
+        let row = manager
+            .downloads
+            .iter()
+            .find(|info| info.id == id)
+            .expect("bank download row");
+        assert!(row.is_finished());
+        assert_eq!(row.state, DownloadState::Canceled);
+        assert!(manager.bank_download_ids.contains(&id));
+    }
+    assert!(manager.bank_cleanup_pending());
+    assert!(root.join("bank").exists());
+    manager.pump_events();
+    assert!(!manager.bank_cleanup_pending());
+    assert!(!root.join("bank").exists());
+    assert_eq!(manager.fail_incomplete_bank_cleanup_on_exit(), None);
+    assert!(fake_state.borrow().released >= 1);
+    let _ = std::fs::remove_dir_all(&root);
+
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    let tab_id = add_bank_test_tab(&mut manager);
+    let fake_state = install_fake_bank_backend(&mut manager, true);
+    install_test_bank_download(&mut manager, 820, tab_id, DownloadState::InProgress);
+    install_test_bank_download(&mut manager, 821, tab_id, DownloadState::Paused);
+
+    manager.shutdown_downloads();
+    assert!(manager.parallel_downloads.is_empty());
+    for id in [820, 821] {
+        let row = manager
+            .downloads
+            .iter()
+            .find(|info| info.id == id)
+            .expect("bank download row");
+        assert_eq!(row.state, DownloadState::Canceled);
+        assert!(row.is_finished());
+    }
+    manager.close_all_browsers();
+    assert!(manager.bank_cleanup_pending());
+    assert!(root.join("bank").exists());
+    manager.pump_events();
+    assert!(!manager.bank_cleanup_pending());
+    assert!(!root.join("bank").exists());
+    assert_eq!(manager.fail_incomplete_bank_cleanup_on_exit(), None);
+    assert!(fake_state.borrow().released >= 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_download_paths_require_ready_context_and_retry_is_safe() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let tab_id = add_bank_test_tab(&mut manager);
+    manager.bank_context_state = super::BankContextState::Pending {
+        token: 31,
+        since: Instant::now(),
+    };
+    assert!(manager.live_request_context_for_tab(tab_id).is_none());
+
+    let mut info = test_download_info_with_id(901, DownloadState::Interrupted);
+    info.engine = DownloadEngine::Parallel;
+    info.tab_id = tab_id;
+    manager.bank_download_ids.insert(901);
+    manager.start_native_download(info);
+    assert!(!manager.parallel_downloads.contains_key(&901));
+    assert_eq!(
+        manager
+            .downloads
+            .iter()
+            .find(|info| info.id == 901)
+            .map(|info| info.state),
+        Some(DownloadState::Interrupted),
+        "Banking download must fail closed when the context is not ready"
+    );
+
+    let mut retry = test_download_info_with_id(902, DownloadState::Interrupted);
+    retry.engine = DownloadEngine::Parallel;
+    retry.tab_id = tab_id;
+    manager.bank_download_ids.insert(902);
+    manager.record_download(retry, None);
+    manager.handle_ui_action(UiAction::RetryDownload { download_id: 902 });
+    assert!(!manager.parallel_downloads.contains_key(&902));
+    assert_eq!(
+        manager
+            .downloads
+            .iter()
+            .find(|info| info.id == 902)
+            .map(|info| info.state),
+        Some(DownloadState::Interrupted),
+        "pending Banking context must leave retry safe without starting"
+    );
+    assert!(matches!(
+        manager.bank_context_state,
+        super::BankContextState::Pending { .. }
+    ));
+
+    manager.bank_context_state = super::BankContextState::Failed {
+        error: "lockdown failed".to_string(),
+        retry_at: Instant::now() + Duration::from_secs(60),
+        attempts: 1,
+    };
+    assert!(manager.live_request_context_for_tab(tab_id).is_none());
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Retrying a Banking download with a pending context and no active
+    // Banking session must not start a transfer and must discard the
+    // orphaned pending context.
+    let root = test_workspace_cache_root();
+    let mut orphaned = bank_test_manager(root.clone());
+    orphaned.bank_context_state = super::BankContextState::Pending {
+        token: 41,
+        since: Instant::now(),
+    };
+    orphaned.bank_download_ids.insert(903);
+    let mut info = test_download_info_with_id(903, DownloadState::Interrupted);
+    info.engine = DownloadEngine::Parallel;
+    info.tab_id = 1;
+    orphaned.record_download(info, None);
+    orphaned.handle_ui_action(UiAction::RetryDownload { download_id: 903 });
+    assert!(!orphaned.parallel_downloads.contains_key(&903));
+    assert_eq!(
+        orphaned.bank_context_state,
+        super::BankContextState::Uninitialized
+    );
+    assert!(!orphaned.workspace_contexts.contains(ContextBucket::Bank));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_permission_prompts_flag_bank_and_keep_memory_permissions() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let tab_id = add_bank_test_tab(&mut manager);
+    let callback = TestPermissionCallback::default();
+    manager.pending_media_permissions.insert(
+        401,
+        PendingMediaPermission {
+            tab_id,
+            origin: "https://bank.example".to_string(),
+            permissions: MediaAccessPermissions::AUDIO,
+            private: false,
+            bank: true,
+            callback: MediaPermissionCallback::Test(callback.clone()),
+            prompt_id: None,
+            auto_resolve: None,
+        },
+    );
+    manager.pending_media_permission_queue.push_back(401);
+    manager.pending_notification_permissions.insert(
+        402,
+        super::PendingNotificationPermission {
+            tab_id,
+            origin: "https://bank.example".to_string(),
+            token: "bank-token".to_string(),
+            private: false,
+            bank: true,
+        },
+    );
+    manager.pending_notification_permission_queue.push_back(402);
+
+    let mut state = ChromeState::default();
+    manager.update_chrome_state(&mut state);
+    let prompt = state.permission_prompt.expect("bank media prompt");
+    assert!(prompt.bank);
+    assert!(!prompt.private);
+    assert_eq!(prompt.kind, PermissionPromptKind::Media);
+
+    manager.resolve_media_permission(401, true, true);
+    assert_eq!(
+        callback.granted.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        manager
+            .bank_site_permissions
+            .get(&("https://bank.example".to_string(), "microphone".to_string())),
+        Some(&true)
+    );
+    assert!(!manager
+        .saved_site_permissions
+        .contains_key(&("https://bank.example".to_string(), "microphone".to_string())));
+    assert!(!manager
+        .private_site_permissions
+        .contains_key(&("https://bank.example".to_string(), "microphone".to_string())));
+
+    let mut state = ChromeState::default();
+    manager.update_chrome_state(&mut state);
+    let prompt = state.permission_prompt.expect("bank notification prompt");
+    assert!(prompt.bank);
+    assert!(!prompt.private);
+    assert_eq!(prompt.kind, PermissionPromptKind::Notifications);
+    manager.resolve_notification_permission(402, true, true);
+    assert_eq!(
+        manager.bank_site_permissions.get(&(
+            "https://bank.example".to_string(),
+            "notifications".to_string()
+        )),
+        Some(&true)
+    );
+    assert!(!manager.saved_site_permissions.contains_key(&(
+        "https://bank.example".to_string(),
+        "notifications".to_string()
+    )));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_browser_id_less_close_and_devtools_tracking_are_scoped() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let first = add_bank_test_tab(&mut manager);
+    let second = add_bank_test_tab(&mut manager);
+    manager.active_tab_id = None;
+    for tab in &mut manager.tabs {
+        tab.state = TabState::Hibernated;
+        tab.browser = None;
+    }
+    manager.track_bank_main_browser(first, 101);
+    manager.track_bank_main_browser(second, 202);
+    manager.bank_spawn_tabs.insert(first);
+
+    manager
+        .event_sender
+        .send(BrowserEvent::BrowserClosed {
+            tab_id: first,
+            browser_id: None,
+        })
+        .expect("send id-less close");
+    manager.pump_events();
+    assert!(!manager.bank_live_browsers.contains(&101));
+    assert!(manager.bank_live_browsers.contains(&202));
+    assert!(!manager.bank_main_browsers.contains_key(&first));
+    assert_eq!(manager.bank_main_browsers.get(&second), Some(&202));
+    assert!(!manager.bank_spawn_tabs.contains(&first));
+
+    manager
+        .event_sender
+        .send(BrowserEvent::BrowserClosed {
+            tab_id: 9999,
+            browser_id: None,
+        })
+        .expect("send unknown-tab close");
+    manager.pump_events();
+    assert!(
+        manager.bank_live_browsers.contains(&202),
+        "unknown tab close must not retire another tab's Banking browser"
+    );
+
+    manager
+        .event_sender
+        .send(BrowserEvent::BrowserClosed {
+            tab_id: second,
+            browser_id: Some(202),
+        })
+        .expect("send tracked close");
+    manager.pump_events();
+    assert!(!manager.bank_live_browsers.contains(&202));
+    assert!(manager.bank_main_browsers.is_empty());
+
+    let third = add_bank_test_tab(&mut manager);
+    manager.track_bank_devtools_browser(third, 303);
+    assert!(manager.bank_context_in_use());
+    manager
+        .event_sender
+        .send(BrowserEvent::DevToolsClosed {
+            tab_id: third,
+            browser_id: Some(303),
+        })
+        .expect("send devtools close");
+    manager.pump_events();
+    assert!(!manager.bank_live_browsers.contains(&303));
+    assert!(!manager.bank_devtools_browsers.contains_key(&third));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // DevTools browsers block Banking cleanup release until DevToolsClosed.
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    let tab_id = add_bank_test_tab(&mut manager);
+    let fake_state = install_fake_bank_backend(&mut manager, true);
+    manager.track_bank_devtools_browser(tab_id, 404);
+    manager.close_tab(tab_id);
+    assert!(manager.bank_cleanup_pending());
+    assert!(root.join("bank").exists());
+    assert!(
+        fake_state.borrow().started.is_empty(),
+        "Banking cleanup must wait for tracked DevTools browser release"
+    );
+    manager.pump_events();
+    assert!(fake_state.borrow().started.is_empty());
+    manager
+        .event_sender
+        .send(BrowserEvent::DevToolsClosed {
+            tab_id,
+            browser_id: Some(404),
+        })
+        .expect("send devtools release");
+    manager.pump_events();
+    manager.pump_events();
+    assert!(!manager.bank_cleanup_pending());
+    assert!(!root.join("bank").exists());
+    assert!(manager.bank_live_browsers.is_empty());
+    assert!(manager.bank_devtools_browsers.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_report_path_errors_fail_closed_and_refused_open_toasts() {
+    let root = test_workspace_cache_root();
+    let report_path = crate::browser::workspace_context::bank_failure_report_path(&root);
+    std::fs::create_dir_all(&report_path).expect("directory at report path");
+    let mut manager = bank_test_manager(root.clone());
+    assert!(manager.bank_startup_failure.is_some());
+    manager.pump_events();
+    let toasts = manager.consume_bank_toasts();
+    assert!(toasts.iter().any(|(kind, title, message)| {
+        *kind == ToastKind::Error
+            && title == "Banking"
+            && message.contains("Could not read previous Banking cleanup report")
+    }));
+    manager.new_banking_workspace();
+    assert!(!manager
+        .workspaces
+        .iter()
+        .any(|workspace| Workspace::is_bank_id(workspace.id)));
+    assert!(manager.tabs.is_empty());
+    let refused = manager.consume_bank_toasts();
+    assert!(refused.iter().any(|(kind, title, message)| {
+        *kind == ToastKind::Error
+            && title == "Banking unavailable"
+            && message.contains("Banking is disabled for this launch")
+    }));
+    std::fs::remove_dir(&report_path).expect("remove report directory");
+    let _ = std::fs::remove_dir_all(&root);
+
+    #[cfg(unix)]
+    {
+        let root = test_workspace_cache_root();
+        let outside = root.join("outside-report-target");
+        std::fs::write(&outside, b"untouched").expect("seed outside");
+        let report_path = crate::browser::workspace_context::bank_failure_report_path(&root);
+        std::os::unix::fs::symlink(&outside, &report_path).expect("seed report symlink");
+        let manager = bank_test_manager(root.clone());
+        assert!(manager.bank_startup_failure.is_some());
+        assert_eq!(
+            std::fs::read(&outside).expect("outside readable"),
+            b"untouched"
+        );
+        std::fs::remove_file(&report_path).expect("remove symlink");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Refusal while cleanup is pending must also surface a native toast.
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    let tab_id = add_bank_test_tab(&mut manager);
+    let _fake_state = install_fake_bank_backend(&mut manager, false);
+    manager.close_tab(tab_id);
+    assert!(manager.bank_cleanup_pending());
+    let tab_count = manager.tabs.len();
+    let _ = manager.consume_bank_toasts();
+    manager.new_banking_workspace();
+    assert!(!manager
+        .workspaces
+        .iter()
+        .any(|workspace| Workspace::is_bank_id(workspace.id)));
+    assert_eq!(manager.tabs.len(), tab_count);
+    let toasts = manager.consume_bank_toasts();
+    assert!(toasts.iter().any(|(kind, title, message)| {
+        *kind == ToastKind::Error
+            && title == "Banking unavailable"
+            && message.contains("cleanup is still pending")
+    }));
+    let _ = std::fs::remove_dir_all(&root);
 }

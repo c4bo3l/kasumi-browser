@@ -232,3 +232,44 @@ fn devtools_events_and_actions_debug_without_browser_handles() {
     assert!(format!("{close:?}").contains("CloseDevTools"));
     assert!(format!("{detach:?}").contains("DetachDevTools"));
 }
+
+#[test]
+fn banking_events_and_action_carry_cleanup_and_startup_state() {
+    use super::UiAction;
+    use crate::browser::workspace_context::BankClearStep;
+
+    let action = UiAction::NewBankingWorkspace;
+    assert_eq!(action.clone(), action);
+    assert_eq!(format!("{action:?}"), "NewBankingWorkspace");
+
+    let progress = BrowserEvent::BankCleanupProgress {
+        token: 7,
+        step: BankClearStep::DeleteCookies,
+        success: false,
+        error: "missing cookie manager".to_string(),
+    };
+    let debug = format!("{progress:?}");
+    assert!(debug.contains("BankCleanupProgress"));
+    assert!(debug.contains("DeleteCookies"));
+    assert!(debug.contains("missing cookie manager"));
+
+    for event in [
+        BrowserEvent::BankContextInitialized {
+            token: 1,
+            ready: false,
+            error: "credentials_enable_service is unavailable".to_string(),
+        },
+        BrowserEvent::BankCleanupComplete { token: 2 },
+        BrowserEvent::BankCleanupFailure {
+            token: 3,
+            message: "flush failed".to_string(),
+        },
+        BrowserEvent::BankStartupReport {
+            message: "previous cleanup failed".to_string(),
+        },
+    ] {
+        let cloned = event.clone();
+        let _ = format!("{event:?}");
+        assert_eq!(format!("{cloned:?}"), format!("{event:?}"));
+    }
+}

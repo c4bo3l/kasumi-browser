@@ -415,3 +415,66 @@ fn default_download_directory_fallback_is_pure_and_fails_closed() {
     .as_os_str()
     .is_empty());
 }
+
+#[test]
+fn banking_workspace_is_reserved_ephemeral_and_not_a_storage_mode_option() {
+    let bank = Workspace::bank_workspace();
+    assert_eq!(Workspace::BANK_ID, u64::MAX - 1);
+    assert_eq!(bank.id, Workspace::BANK_ID);
+    assert_eq!(bank.name, "Banking");
+    assert!(Workspace::is_bank_id(bank.id));
+    assert!(!Workspace::is_private_id(bank.id));
+    assert!(Workspace::is_reserved_ephemeral_id(bank.id));
+    assert!(Workspace::is_reserved_ephemeral_id(Workspace::PRIVATE_ID));
+    assert!(!Workspace::is_reserved_ephemeral_id(Workspace::DEFAULT_ID));
+    assert!(!bank.is_default);
+    assert!(!bank.is_active);
+    assert_eq!(bank.storage_mode, None);
+    assert_eq!(
+        bank.effective_storage_mode(WorkspaceStorageMode::Shared),
+        WorkspaceStorageMode::Isolated,
+        "the built-in Banking type is always forced to its isolated cleanup policy"
+    );
+    assert_eq!(
+        WorkspaceStorageMode::ALL,
+        [WorkspaceStorageMode::Shared, WorkspaceStorageMode::Isolated]
+    );
+    for mode in WorkspaceStorageMode::ALL {
+        assert!(!mode.label().to_ascii_lowercase().contains("bank"));
+        assert!(!mode.storage_key().contains("bank"));
+    }
+}
+
+#[test]
+fn banking_preferences_reject_workspace_storage_overrides() {
+    let mut overrides = BTreeMap::new();
+    overrides.insert(2, WorkspaceStorageMode::Isolated);
+    overrides.insert(Workspace::BANK_ID, WorkspaceStorageMode::Shared);
+    overrides.insert(Workspace::PRIVATE_ID, WorkspaceStorageMode::Isolated);
+    let prefs = BrowserPreferences {
+        workspace_storage_default: WorkspaceStorageMode::Shared,
+        workspace_storage_overrides: overrides,
+        ..BrowserPreferences::default()
+    }
+    .normalized();
+    assert!(!prefs
+        .workspace_storage_overrides
+        .contains_key(&Workspace::BANK_ID));
+    assert!(!prefs
+        .workspace_storage_overrides
+        .contains_key(&Workspace::PRIVATE_ID));
+    assert_eq!(
+        prefs.workspace_storage_overrides.get(&2),
+        Some(&WorkspaceStorageMode::Isolated)
+    );
+    let json = prefs.to_json().unwrap_or_default();
+    let loaded = BrowserPreferences::from_json(&json).unwrap_or_default();
+    assert!(!loaded
+        .workspace_storage_overrides
+        .contains_key(&Workspace::BANK_ID));
+    assert_eq!(loaded.workspace_storage_overrides, {
+        let mut expected = BTreeMap::new();
+        expected.insert(2, WorkspaceStorageMode::Isolated);
+        expected
+    });
+}

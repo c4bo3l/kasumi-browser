@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::config::{create_private_dir_all, BrowserPreferences, Workspace, WorkspaceStorageMode};
 
@@ -22,6 +23,10 @@ pub enum ContextBucket {
     Shared,
     Isolated(u64),
     Private,
+    /// Dedicated on-disk isolated context for the built-in Banking workspace.
+    /// It lives at `<workspace_cache_root>/bank` and is cleared asynchronously
+    /// and removed when the Banking workspace closes or Kasumi exits.
+    Bank,
 }
 
 impl fmt::Display for ContextBucket {
@@ -30,6 +35,7 @@ impl fmt::Display for ContextBucket {
             Self::Shared => f.write_str("shared workspace context"),
             Self::Isolated(id) => write!(f, "isolated workspace {id} context"),
             Self::Private => f.write_str("private context"),
+            Self::Bank => f.write_str("banking workspace context"),
         }
     }
 }
@@ -99,8 +105,15 @@ impl ContextSpec {
 }
 
 /// Map a normal workspace id and its effective mode to a context bucket.
-/// Private workspaces are handled separately by the caller as `Private`.
+/// Private workspaces are handled separately by the caller as `Private`;
+/// Banking is always a distinct bucket regardless of preference values.
 pub fn bucket_for_workspace(workspace_id: u64, mode: WorkspaceStorageMode) -> ContextBucket {
+    if Workspace::is_bank_id(workspace_id) {
+        return ContextBucket::Bank;
+    }
+    if Workspace::is_private_id(workspace_id) {
+        return ContextBucket::Private;
+    }
     match mode {
         WorkspaceStorageMode::Shared => ContextBucket::Shared,
         WorkspaceStorageMode::Isolated => ContextBucket::Isolated(workspace_id),
@@ -108,15 +121,18 @@ pub fn bucket_for_workspace(workspace_id: u64, mode: WorkspaceStorageMode) -> Co
 }
 
 /// Production workspace storage-bucket selection shared by `TabManager` and
-/// tests: private spaces always resolve to the ephemeral bucket, other
-/// workspaces apply their override or the preferences default.
+/// tests: private spaces always resolve to the ephemeral bucket, Banking
+/// always resolves to its dedicated isolated bucket, and every other workspace
+/// applies its override or the preferences default.
 pub fn resolve_storage_bucket(
     workspace_id: u64,
     is_private: bool,
     override_mode: Option<WorkspaceStorageMode>,
     default_mode: WorkspaceStorageMode,
 ) -> ContextBucket {
-    if is_private {
+    if Workspace::is_bank_id(workspace_id) {
+        ContextBucket::Bank
+    } else if is_private || Workspace::is_private_id(workspace_id) {
         ContextBucket::Private
     } else {
         bucket_for_workspace(workspace_id, override_mode.unwrap_or(default_mode))
@@ -129,6 +145,9 @@ pub fn resolve_workspace_bucket(
     workspace: &Workspace,
     preferences: &BrowserPreferences,
 ) -> ContextBucket {
+    if Workspace::is_bank_id(workspace.id) {
+        return ContextBucket::Bank;
+    }
     if Workspace::is_private_id(workspace.id) {
         return ContextBucket::Private;
     }
@@ -181,13 +200,20 @@ pub fn context_cache_path(
             Ok(Some(workspace_cache_root.join("shared")))
         }
         ContextBucket::Isolated(workspace_id) => {
-            if workspace_id == 0 || Workspace::is_private_id(workspace_id) {
+            if workspace_id == 0
+                || Workspace::is_private_id(workspace_id)
+                || Workspace::is_bank_id(workspace_id)
+            {
                 return Err(WorkspaceContextError::InvalidWorkspaceId(workspace_id));
             }
             validate_cache_root(workspace_cache_root)?;
             Ok(Some(
                 workspace_cache_root.join(format!("workspace-{workspace_id}")),
             ))
+        }
+        ContextBucket::Bank => {
+            validate_cache_root(workspace_cache_root)?;
+            Ok(Some(workspace_cache_root.join("bank")))
         }
     }
 }
@@ -269,12 +295,12 @@ pub fn next_available_workspace_id(
     let max_id = existing_ids
         .iter()
         .copied()
-        .filter(|id| *id != 0 && !Workspace::is_private_id(*id))
+        .filter(|id| *id != 0 && !Workspace::is_reserved_ephemeral_id(*id))
         .max()
         .unwrap_or(Workspace::DEFAULT_ID);
     let mut candidate = max_id.checked_add(1)?;
     for _ in 0..4096 {
-        if candidate == 0 || Workspace::is_private_id(candidate) {
+        if candidate == 0 || Workspace::is_reserved_ephemeral_id(candidate) {
             candidate = candidate.checked_add(1)?;
             continue;
         }
@@ -291,22 +317,12 @@ pub fn next_available_workspace_id(
     None
 }
 
-/// Remove a deleted workspace's isolated cache directory. Refuses symlinks and
-/// non-directories so a corrupted cache path can never delete anything else.
-pub fn remove_context_cache_dir(
-    workspace_cache_root: &Path,
-    workspace_id: u64,
-) -> Result<(), WorkspaceContextError> {
-    let Some(path) =
-        context_cache_path(workspace_cache_root, ContextBucket::Isolated(workspace_id))?
-    else {
-        return Ok(());
-    };
-    match std::fs::symlink_metadata(&path) {
+fn remove_cache_dir_at(path: &Path) -> Result<(), WorkspaceContextError> {
+    match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
                 return Err(WorkspaceContextError::CacheDir {
-                    path,
+                    path: path.to_path_buf(),
                     reason: "refusing to remove a symlink or non-directory".to_string(),
                 });
             }
@@ -314,15 +330,468 @@ pub fn remove_context_cache_dir(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(WorkspaceContextError::CacheDir {
-                path,
+                path: path.to_path_buf(),
                 reason: error.to_string(),
             });
         }
     }
-    std::fs::remove_dir_all(&path).map_err(|error| WorkspaceContextError::CacheDir {
-        path,
+    std::fs::remove_dir_all(path).map_err(|error| WorkspaceContextError::CacheDir {
+        path: path.to_path_buf(),
         reason: error.to_string(),
     })
+}
+
+/// Remove one bucket's cache directory. Refuses symlinks and non-directories
+/// so a corrupted cache path can never delete anything else.
+pub fn remove_bucket_cache_dir(
+    workspace_cache_root: &Path,
+    bucket: ContextBucket,
+) -> Result<(), WorkspaceContextError> {
+    let Some(path) = context_cache_path(workspace_cache_root, bucket)? else {
+        return Ok(());
+    };
+    remove_cache_dir_at(&path)
+}
+
+/// Remove a deleted workspace's isolated cache directory. Refuses symlinks and
+/// non-directories so a corrupted cache path can never delete anything else.
+pub fn remove_context_cache_dir(
+    workspace_cache_root: &Path,
+    workspace_id: u64,
+) -> Result<(), WorkspaceContextError> {
+    remove_bucket_cache_dir(workspace_cache_root, ContextBucket::Isolated(workspace_id))
+}
+
+/// Remove the Banking workspace's cache directory after CEF has released its
+/// context. Refuses symlinks and non-directories so targets are untouched.
+pub fn remove_bank_cache_dir(workspace_cache_root: &Path) -> Result<(), WorkspaceContextError> {
+    remove_bucket_cache_dir(workspace_cache_root, ContextBucket::Bank)
+}
+
+/// Startup purge for stale Banking data left behind by an earlier crash. It
+/// removes only `<workspace_cache_root>/bank`, refuses symlinks/non-directories,
+/// and reports whether a directory was removed.
+pub fn purge_stale_bank_cache(workspace_cache_root: &Path) -> Result<bool, WorkspaceContextError> {
+    let Some(path) = context_cache_path(workspace_cache_root, ContextBucket::Bank)? else {
+        return Ok(false);
+    };
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(WorkspaceContextError::CacheDir {
+            path,
+            reason: error.to_string(),
+        }),
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(WorkspaceContextError::CacheDir {
+                    path,
+                    reason: "refusing to purge a symlink or non-directory".to_string(),
+                });
+            }
+            std::fs::remove_dir_all(&path).map_err(|error| WorkspaceContextError::CacheDir {
+                path,
+                reason: error.to_string(),
+            })?;
+            Ok(true)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Banking credential lock-down policy
+// ---------------------------------------------------------------------------
+
+/// Credential preferences Chromium must expose and accept before a Banking
+/// browser may spawn. Missing or failed values refuse the spawn.
+pub const BANKING_REQUIRED_CREDENTIAL_PREFERENCES: [&str; 3] = [
+    "credentials_enable_service",
+    "autofill.profile_enabled",
+    "autofill.credit_card_enabled",
+];
+
+/// Optional best-effort preferences that are disabled when the CEF version
+/// exposes them. Their absence or failure never blocks a Banking spawn.
+pub const BANKING_OPTIONAL_CREDENTIAL_PREFERENCES: [&str; 2] = [
+    "credentials_enable_autosignin",
+    "credentials_enable_passkeys",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialPreferenceStatus {
+    Applied,
+    Missing,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialLockdownReport {
+    pub required: Vec<(&'static str, CredentialPreferenceStatus)>,
+    pub optional: Vec<(&'static str, CredentialPreferenceStatus)>,
+}
+
+impl CredentialLockdownReport {
+    pub fn ready(&self) -> bool {
+        self.required
+            .iter()
+            .all(|(_, status)| matches!(status, CredentialPreferenceStatus::Applied))
+    }
+
+    /// Human-readable failure reason when a required preference could not be
+    /// applied. Optional failures are best-effort and never included.
+    pub fn error_summary(&self) -> Option<String> {
+        if self.ready() {
+            return None;
+        }
+        let failures: Vec<String> = self
+            .required
+            .iter()
+            .filter_map(|(name, status)| match status {
+                CredentialPreferenceStatus::Applied => None,
+                CredentialPreferenceStatus::Missing => Some(format!("{name} is unavailable")),
+                CredentialPreferenceStatus::Failed(error) => {
+                    Some(format!("{name} failed: {error}"))
+                }
+            })
+            .collect();
+        Some(format!(
+            "Banking credential lock-down incomplete: {}",
+            failures.join("; ")
+        ))
+    }
+}
+
+/// Minimal preference surface needed by the pure credential lock-down helper.
+pub trait CredentialPreferenceSink {
+    fn has_preference(&mut self, name: &str) -> bool;
+    fn set_bool_preference(&mut self, name: &str, value: bool) -> Result<(), String>;
+}
+
+/// Apply the Banking credential lock-down policy through any preference sink.
+/// Every required preference must exist and successfully set to false; optional
+/// preferences are set to false when present and otherwise ignored.
+pub fn apply_banking_credential_lockdown<S: CredentialPreferenceSink>(
+    sink: &mut S,
+) -> CredentialLockdownReport {
+    let mut required = Vec::with_capacity(BANKING_REQUIRED_CREDENTIAL_PREFERENCES.len());
+    for name in BANKING_REQUIRED_CREDENTIAL_PREFERENCES {
+        let status = if !sink.has_preference(name) {
+            CredentialPreferenceStatus::Missing
+        } else {
+            match sink.set_bool_preference(name, false) {
+                Ok(()) => CredentialPreferenceStatus::Applied,
+                Err(error) => CredentialPreferenceStatus::Failed(error),
+            }
+        };
+        required.push((name, status));
+    }
+
+    let mut optional = Vec::with_capacity(BANKING_OPTIONAL_CREDENTIAL_PREFERENCES.len());
+    for name in BANKING_OPTIONAL_CREDENTIAL_PREFERENCES {
+        let status = if !sink.has_preference(name) {
+            CredentialPreferenceStatus::Missing
+        } else {
+            match sink.set_bool_preference(name, false) {
+                Ok(()) => CredentialPreferenceStatus::Applied,
+                Err(error) => CredentialPreferenceStatus::Failed(error),
+            }
+        };
+        if let CredentialPreferenceStatus::Failed(ref error) = status {
+            tracing::warn!("Optional Banking credential preference {name} failed: {error}");
+        }
+        optional.push((name, status));
+    }
+
+    CredentialLockdownReport { required, optional }
+}
+
+// ---------------------------------------------------------------------------
+// Banking cleanup coordinator
+// ---------------------------------------------------------------------------
+
+/// Ordered asynchronous cleanup operations for the Banking context. The final
+/// local step removes the cache directory only after CEF callbacks complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BankClearStep {
+    CloseAllConnections,
+    ClearHttpCache,
+    ClearHttpAuthCredentials,
+    ClearCertificateExceptions,
+    DeleteCookies,
+    FlushStore,
+    RemoveCacheDir,
+}
+
+impl BankClearStep {
+    pub const ALL: [Self; 7] = [
+        Self::CloseAllConnections,
+        Self::ClearHttpCache,
+        Self::ClearHttpAuthCredentials,
+        Self::ClearCertificateExceptions,
+        Self::DeleteCookies,
+        Self::FlushStore,
+        Self::RemoveCacheDir,
+    ];
+
+    pub fn is_cef_step(self) -> bool {
+        !matches!(self, Self::RemoveCacheDir)
+    }
+
+    pub fn index(self) -> u8 {
+        Self::ALL
+            .iter()
+            .position(|step| *step == self)
+            .map_or(u8::MAX, |index| index as u8)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CloseAllConnections => "close all connections",
+            Self::ClearHttpCache => "clear HTTP cache",
+            Self::ClearHttpAuthCredentials => "clear HTTP auth credentials",
+            Self::ClearCertificateExceptions => "clear certificate exceptions",
+            Self::DeleteCookies => "delete cookies",
+            Self::FlushStore => "flush cookie store",
+            Self::RemoveCacheDir => "remove Banking cache directory",
+        }
+    }
+}
+
+pub const BANK_CLEAR_RETRY_BASE: Duration = Duration::from_secs(1);
+pub const BANK_CLEAR_RETRY_MAX: Duration = Duration::from_secs(30);
+pub const BANK_CLEAR_STEP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded wait for async Banking cleanup during application shutdown.
+pub const BANK_EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Exponential backoff for retried Banking cleanup steps.
+pub fn bank_clear_retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(16);
+    let factor = 1u64 << shift;
+    let millis = BANK_CLEAR_RETRY_BASE
+        .as_millis()
+        .saturating_mul(factor as u128)
+        .min(BANK_CLEAR_RETRY_MAX.as_millis());
+    Duration::from_millis(millis as u64)
+}
+
+/// Pure callback-driven cleanup state machine. CEF callbacks arrive
+/// asynchronously; each step stays pending until its callback reports success
+/// or failure, and failures retry the same step with exponential backoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BankCleanupCoordinator {
+    steps: Vec<BankClearStep>,
+    index: usize,
+    awaiting_since: Option<Instant>,
+    attempts: u32,
+    retry_at: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl BankCleanupCoordinator {
+    /// `include_context_steps` skips the six CEF operations when no banking
+    /// context was ever created and only the cache directory needs removal.
+    pub fn new(include_context_steps: bool) -> Self {
+        let steps = if include_context_steps {
+            BankClearStep::ALL.to_vec()
+        } else {
+            vec![BankClearStep::RemoveCacheDir]
+        };
+        Self {
+            steps,
+            index: 0,
+            awaiting_since: None,
+            attempts: 0,
+            retry_at: None,
+            last_error: None,
+        }
+    }
+
+    pub fn steps(&self) -> &[BankClearStep] {
+        &self.steps
+    }
+
+    pub fn current_index(&self) -> usize {
+        self.index
+    }
+
+    pub fn current_step(&self) -> Option<BankClearStep> {
+        self.steps.get(self.index).copied()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.index >= self.steps.len()
+    }
+
+    pub fn is_awaiting(&self) -> bool {
+        self.awaiting_since.is_some()
+    }
+
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.retry_at
+    }
+
+    /// Return the current step when it is due to be scheduled, marking it as
+    /// awaiting its asynchronous callback.
+    pub fn take_ready_step(&mut self, now: Instant) -> Option<BankClearStep> {
+        if self.is_complete() || self.awaiting_since.is_some() {
+            return None;
+        }
+        if self.retry_at.is_some_and(|retry_at| now < retry_at) {
+            return None;
+        }
+        let step = *self.steps.get(self.index)?;
+        self.retry_at = None;
+        self.awaiting_since = Some(now);
+        Some(step)
+    }
+
+    /// Record successful completion for the awaited step. Returns true when
+    /// every cleanup step has now completed.
+    pub fn on_step_success(&mut self, step: BankClearStep, _now: Instant) -> bool {
+        if self.is_complete() || self.awaiting_since.is_none() || self.current_step() != Some(step)
+        {
+            return false;
+        }
+        self.awaiting_since = None;
+        self.index += 1;
+        self.attempts = 0;
+        self.retry_at = None;
+        self.last_error = None;
+        self.is_complete()
+    }
+
+    /// Record a scheduling error or callback failure for the current step and
+    /// schedule a retry. Returns the backoff delay, or `None` for stale results.
+    pub fn on_step_failure(
+        &mut self,
+        step: BankClearStep,
+        error: impl Into<String>,
+        now: Instant,
+    ) -> Option<Duration> {
+        if self.is_complete() || self.current_step() != Some(step) {
+            return None;
+        }
+        self.awaiting_since = None;
+        self.attempts = self.attempts.saturating_add(1);
+        self.last_error = Some(error.into());
+        let delay = bank_clear_retry_delay(self.attempts);
+        self.retry_at = Some(now + delay);
+        Some(delay)
+    }
+
+    /// Detect and fail an awaited callback that never arrived.
+    pub fn expire_awaiting(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+    ) -> Option<(BankClearStep, Duration, String)> {
+        let step = self.current_step()?;
+        let since = self.awaiting_since?;
+        if now.saturating_duration_since(since) < timeout {
+            return None;
+        }
+        let error = format!("timed out waiting for Banking cleanup to {}", step.label());
+        let delay = self.on_step_failure(step, error.clone(), now)?;
+        Some((step, delay, error))
+    }
+
+    /// Earliest moment the coordinator needs a timer tick.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if self.is_complete() {
+            return None;
+        }
+        match (self.awaiting_since, self.retry_at) {
+            (Some(since), _) => Some(since + BANK_CLEAR_STEP_TIMEOUT),
+            (None, Some(retry_at)) => Some(retry_at),
+            _ => None,
+        }
+    }
+}
+
+/// Injected backend used to schedule one Banking cleanup step on the dedicated
+/// request context. The production implementation calls CEF on the UI thread;
+/// tests substitute a deterministic fake.
+pub trait BankClearBackend {
+    fn start_step(&mut self, step: BankClearStep, token: u64) -> Result<(), String>;
+    /// Drop the request context after CEF callbacks have completed.
+    fn release(&mut self);
+}
+
+// ---------------------------------------------------------------------------
+// Persisted exit-failure report
+// ---------------------------------------------------------------------------
+
+const BANK_FAILURE_REPORT_FILE: &str = "bank-cleanup-failure.txt";
+
+pub fn bank_failure_report_path(workspace_cache_root: &Path) -> PathBuf {
+    workspace_cache_root.join(BANK_FAILURE_REPORT_FILE)
+}
+
+/// Persist an exit-time Banking cleanup failure for the next launch to report.
+/// Parent directories are created privately; an existing symlink or directory
+/// at the report path is refused.
+pub fn persist_bank_failure_report(workspace_cache_root: &Path, message: &str) -> io::Result<()> {
+    validate_cache_root(workspace_cache_root)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    create_private_dir_all(workspace_cache_root)?;
+    let path = bank_failure_report_path(workspace_cache_root);
+    if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write Banking failure report through non-file {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    use std::io::Write;
+    file.write_all(message.as_bytes())?;
+    file.sync_all()
+}
+
+/// Read and remove a persisted exit-failure report at startup. Returns `None`
+/// when no report exists; symlinked or non-file report paths fail closed.
+pub fn take_bank_failure_report(workspace_cache_root: &Path) -> io::Result<Option<String>> {
+    let path = bank_failure_report_path(workspace_cache_root);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to read Banking failure report from non-file {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let message = std::fs::read_to_string(&path)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(Some(message))
 }
 
 /// Generic get-or-create cache keyed by context bucket. A failed creation is

@@ -20,6 +20,7 @@ use std::sync::{Arc, OnceLock};
 
 use app::KasumiBrowserApp;
 use browser::hibernation::TabManager;
+use browser::workspace_context::BANK_EXIT_CLEANUP_TIMEOUT;
 use cef::CefString;
 use config::{
     clamp_devtools_height, create_private_dir_all, create_private_temp_dir, rail_width,
@@ -933,6 +934,11 @@ struct KasumiBrowserHandler {
     shutdown_requested: bool,
     shutdown_browsers_closed: bool,
     shutdown_ticks: u32,
+    /// Start of the bounded Banking cleanup wait during shutdown.
+    shutdown_started_at: Option<std::time::Instant>,
+    /// Set when Banking cleanup could not complete before the bounded exit
+    /// wait elapsed; forces a nonzero exit and a persisted report.
+    shutdown_bank_failure: bool,
     // Set once CEF shutdown is ready so reentrant `about_to_wait` ticks do not
     // re-log the same decision or reschedule the one-shot run-loop observer.
     shutdown_finalization_requested: bool,
@@ -995,6 +1001,8 @@ impl KasumiBrowserHandler {
             shutdown_requested: false,
             shutdown_browsers_closed: false,
             shutdown_ticks: 0,
+            shutdown_started_at: None,
+            shutdown_bank_failure: false,
             shutdown_finalization_requested: false,
             #[cfg(not(target_os = "macos"))]
             cef_shutdown_completed: false,
@@ -1536,7 +1544,7 @@ impl KasumiBrowserHandler {
     }
 
     fn exit_status(&self) -> i32 {
-        if self.startup_failed {
+        if self.startup_failed || self.shutdown_bank_failure {
             1
         } else {
             0
@@ -2892,6 +2900,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         // in `CloseRequested` so no CEF call is made from a window event.
         if self.shutdown_requested && !self.shutdown_browsers_closed {
             self.shutdown_browsers_closed = true;
+            self.shutdown_started_at = Some(std::time::Instant::now());
             if let Some(tm) = self.tab_manager.as_mut() {
                 tm.sync_session();
                 tm.shutdown_downloads();
@@ -2919,6 +2928,9 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                 self.chrome_state.show_toast(kind, title, message);
             }
             for (kind, title, message) in tm.consume_export_toasts() {
+                self.chrome_state.show_toast(kind, title, message);
+            }
+            for (kind, title, message) in tm.consume_bank_toasts() {
                 self.chrome_state.show_toast(kind, title, message);
             }
             if let Some(profiles) = tm.consume_browser_profiles() {
@@ -2996,13 +3008,29 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                 .tab_manager
                 .as_ref()
                 .map_or(0, |tm| tm.pending_browser_closes());
+            let bank_pending = self
+                .tab_manager
+                .as_ref()
+                .is_some_and(|tm| tm.bank_cleanup_pending());
+            let browser_wait_done = pending == 0 || self.shutdown_ticks >= SHUTDOWN_MAX_WAIT_TICKS;
+            let bank_wait_done = !bank_pending
+                || self
+                    .shutdown_started_at
+                    .is_some_and(|started| started.elapsed() >= BANK_EXIT_CLEANUP_TIMEOUT);
 
-            if pending == 0 || self.shutdown_ticks >= SHUTDOWN_MAX_WAIT_TICKS {
+            if browser_wait_done && bank_wait_done {
                 if pending > 0 {
                     tracing::info!(
                         "Proceeding to CEF shutdown with {} close callback(s) pending",
                         pending
                     );
+                }
+                if bank_pending {
+                    if let Some(tm) = self.tab_manager.as_mut() {
+                        if tm.fail_incomplete_bank_cleanup_on_exit().is_some() {
+                            self.shutdown_bank_failure = true;
+                        }
+                    }
                 }
                 tracing::info!(
                     "CEF shutdown ready (waited {} ticks) — exiting event loop",

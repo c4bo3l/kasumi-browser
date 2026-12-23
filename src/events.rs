@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::browser::workspace_context::BankClearStep;
 use crate::config::{BrowserPreferences, WorkspaceColor, WorkspaceIcon};
 use crate::storage::import::{BrowserProfile, ImportReport};
 use cef::{ImplMediaAccessCallback, ImplPermissionPromptCallback};
@@ -746,6 +747,37 @@ pub enum BrowserEvent {
     HistoryLoaded {
         items: Vec<crate::storage::db::HistoryItem>,
     },
+    /// CEF's request-context handler finished initializing the Banking context
+    /// and applied (or failed to apply) the required credential lock-down.
+    BankContextInitialized {
+        token: u64,
+        ready: bool,
+        error: String,
+    },
+    /// One asynchronous Banking cleanup callback completed. Scheduling
+    /// failures use the same variant with `success: false`.
+    BankCleanupProgress {
+        token: u64,
+        step: BankClearStep,
+        success: bool,
+        error: String,
+    },
+    /// The Banking cleanup coordinator completed every step and removed the
+    /// dedicated cache directory.
+    BankCleanupComplete {
+        token: u64,
+    },
+    /// A Banking cleanup attempt/exit wait failed; the running app logs,
+    /// toasts, retries, and persists exit failures.
+    BankCleanupFailure {
+        token: u64,
+        message: String,
+    },
+    /// A previous launch's persisted cleanup failure or a startup purge
+    /// failure that must be surfaced to the user on this launch.
+    BankStartupReport {
+        message: String,
+    },
 }
 
 /// Options for a find request shared by the native CEF path and the rich
@@ -1063,6 +1095,41 @@ impl std::fmt::Debug for BrowserEvent {
                 .debug_struct("HistoryLoaded")
                 .field("items", items)
                 .finish(),
+            Self::BankContextInitialized {
+                token,
+                ready,
+                error,
+            } => f
+                .debug_struct("BankContextInitialized")
+                .field("token", token)
+                .field("ready", ready)
+                .field("error", error)
+                .finish(),
+            Self::BankCleanupProgress {
+                token,
+                step,
+                success,
+                error,
+            } => f
+                .debug_struct("BankCleanupProgress")
+                .field("token", token)
+                .field("step", step)
+                .field("success", success)
+                .field("error", error)
+                .finish(),
+            Self::BankCleanupComplete { token } => f
+                .debug_struct("BankCleanupComplete")
+                .field("token", token)
+                .finish(),
+            Self::BankCleanupFailure { token, message } => f
+                .debug_struct("BankCleanupFailure")
+                .field("token", token)
+                .field("message", message)
+                .finish(),
+            Self::BankStartupReport { message } => f
+                .debug_struct("BankStartupReport")
+                .field("message", message)
+                .finish(),
             Self::ParallelDownload(event) => {
                 f.debug_tuple("ParallelDownload").field(event).finish()
             }
@@ -1107,6 +1174,9 @@ pub enum UiAction {
     /// Open an incognito space. Private tabs share one ephemeral CEF request
     /// context and are excluded from every SQLite write.
     NewPrivateWindow,
+    /// Open the built-in Banking workspace with its dedicated isolated context
+    /// and credential lock-down. Never persisted and cleared on close/exit.
+    NewBankingWorkspace,
     ReopenClosedTab,
     CloseTab {
         tab_id: u64,

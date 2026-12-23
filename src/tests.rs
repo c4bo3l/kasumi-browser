@@ -1247,3 +1247,12 @@ fn linux_xwayland_embedding_and_native_overlays_match_cef_child_view() {
     assert!(lib.contains("overlay_screen_position(origin, (0.0, 0.0), main.scale_factor())"));
     assert!(lib.contains("compute_layout("));
 }
+
+#[test]
+fn banking_cleanup_exit_failure_sets_nonzero_exit_status() {
+    let mut handler = super::KasumiBrowserHandler::new();
+    assert_eq!(handler.exit_status(), 0);
+    handler.shutdown_bank_failure = true;
+    assert_eq!(handler.exit_status(), 1);
+    assert!(super::BANK_EXIT_CLEANUP_TIMEOUT > Duration::ZERO);
+}
