@@ -563,6 +563,12 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
             "refusing to create an empty directory path",
         ));
     }
+    if path.to_string_lossy().contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing a directory path containing a NUL byte",
+        ));
+    }
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if metadata.file_type().is_symlink() {
             return Err(io::Error::new(
@@ -570,11 +576,26 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
                 format!("refusing symlinked directory path {}", path.display()),
             ));
         }
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a directory", path.display()),
+            ));
+        }
     }
     let mut missing = Vec::new();
     let mut current = path.to_path_buf();
     loop {
-        match std::fs::metadata(&current) {
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to traverse symlinked directory ancestor {}",
+                        current.display()
+                    ),
+                ));
+            }
             Ok(metadata) if metadata.is_dir() => break,
             Ok(_) => {
                 return Err(io::Error::new(
@@ -617,8 +638,214 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
             }
             Err(error) => return Err(error),
         }
+        restrict_private_directory(&directory)?;
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a real directory", path.display()),
+            ));
+        }
     }
     Ok(())
+}
+
+/// Enforce owner-only access on a private directory (0700 on Unix; a protected
+/// owner/SYSTEM/Administrators DACL on Windows). Existing directories are
+/// tightened too, so an externally-created permissive cache leaf cannot keep
+/// broad access.
+pub fn restrict_private_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(windows)]
+    {
+        apply_windows_owner_only_dacl(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn apply_windows_owner_only_dacl(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+
+    // Owner Rights (OW) gets full access, with SYSTEM and Administrators for
+    // service/backup compatibility. The DACL is protected from inherited ACEs.
+    let sddl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || descriptor.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut present = 0;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut defaulted = 0;
+    let got_dacl =
+        unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) };
+    if got_dacl == 0 || present == 0 {
+        unsafe {
+            LocalFree(descriptor as _);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "could not extract owner-only DACL",
+        ));
+    }
+    let mut wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null(),
+        )
+    };
+    unsafe {
+        LocalFree(descriptor as _);
+    }
+    if result != ERROR_SUCCESS {
+        Err(io::Error::from_raw_os_error(result as i32))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW_FLAG: i32 = 0x20000;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: i32 = 0x0020_0000;
+
+fn reject_symlink_or_non_file(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing non-regular file path {}", path.display()),
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+fn verify_opened_regular_file(file: &std::fs::File, path: &Path) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Open a private file for reading without following a final-component symlink.
+pub fn open_private_read_file(path: &Path) -> io::Result<std::fs::File> {
+    reject_symlink_or_non_file(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    verify_opened_regular_file(&file, path)?;
+    Ok(file)
+}
+
+/// Open a private file for append without following a final-component symlink.
+pub fn open_private_append_file(path: &Path) -> io::Result<std::fs::File> {
+    reject_symlink_or_non_file(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    verify_opened_regular_file(&file, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Open a private file for truncated writing without following a symlink.
+pub fn open_private_truncate_file(path: &Path) -> io::Result<std::fs::File> {
+    reject_symlink_or_non_file(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    verify_opened_regular_file(&file, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 static PRIVATE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

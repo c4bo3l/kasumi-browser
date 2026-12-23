@@ -1,14 +1,14 @@
 use super::{
-    browser_close_applies_to_tab, browser_created_should_install, browser_identity_matches,
-    cef_window_bounds, closed_tab_from, consume_desktop_capture_authorization,
-    fallback_favicon_url, idle_timeout_for_pressure, insertion_index, is_blank_navigation_url,
-    is_critical_pressure, merge_print_defaults, needs_initial_navigation,
-    next_navigation_retry_delay, normalize_workspace_selection, pinned_insert_index,
-    preferred_favicon_url, ram_pressure, record_media_permission, record_site_permission_decision,
-    remembered_permission_decision, restore_insert_index, should_hibernate_tab,
-    should_sync_omnibox, take_pending_permission, BrowserSpawnMode, DesktopCaptureAuthorization,
-    FindResultSnapshot, ParallelRuntime, ParallelSegment, PendingMediaPermission, Tab, TabManager,
-    TabState,
+    browser_close_applies_to_tab, browser_created_should_install, browser_created_spawn_matches,
+    browser_identity_matches, cef_window_bounds, closed_tab_from,
+    consume_desktop_capture_authorization, fallback_favicon_url, idle_timeout_for_pressure,
+    insertion_index, is_blank_navigation_url, is_critical_pressure, merge_print_defaults,
+    needs_initial_navigation, next_navigation_retry_delay, normalize_workspace_selection,
+    pinned_insert_index, preferred_favicon_url, ram_pressure, record_media_permission,
+    record_site_permission_decision, remembered_permission_decision, restore_insert_index,
+    should_hibernate_tab, should_sync_omnibox, take_pending_permission, BrowserSpawnMode,
+    DesktopCaptureAuthorization, FindResultSnapshot, ParallelRuntime, ParallelSegment,
+    PendingMediaPermission, Tab, TabManager, TabState,
 };
 use crate::browser::parallel_download::SegmentRange;
 use crate::browser::workspace_context::{
@@ -2004,8 +2004,23 @@ fn desktop_capture_authorization_is_origin_bound_expiring_and_limited() {
         4,
         DesktopCaptureAuthorization::new("https://meet.example".to_string(), now),
     );
-    // Covers the audio->video fallback but is exhausted afterwards.
-    for _ in 0..3 {
+    assert!(consume_desktop_capture_authorization(
+        &mut authorizations,
+        4,
+        "https://meet.example",
+        "https://meet.example",
+        now
+    ));
+    assert!(!authorizations.contains_key(&4));
+
+    authorizations.insert(
+        4,
+        DesktopCaptureAuthorization::new_with_audio_fallback(
+            "https://meet.example".to_string(),
+            now,
+        ),
+    );
+    for _ in 0..2 {
         assert!(consume_desktop_capture_authorization(
             &mut authorizations,
             4,
@@ -2109,7 +2124,10 @@ fn desktop_capture_with_authorization_survives_audio_fallback_and_revokes() {
     add_permission_test_tab(&mut manager, 7);
     manager.desktop_capture_authorizations.insert(
         7,
-        DesktopCaptureAuthorization::new("https://chat.example".to_string(), Instant::now()),
+        DesktopCaptureAuthorization::new_with_audio_fallback(
+            "https://chat.example".to_string(),
+            Instant::now(),
+        ),
     );
     for request_id in [1_u64, 2_u64] {
         manager.handle_browser_event(BrowserEvent::MediaAccessPermissionRequested {
@@ -2132,21 +2150,8 @@ fn desktop_capture_with_authorization_survives_audio_fallback_and_revokes() {
         callback: MediaPermissionCallback::Test(denied.clone()),
         prompt_id: None,
     });
-    // Third consumes the last budget slot and still prompts once; a fourth
-    // request without a new picker selection is denied outright.
-    assert_eq!(manager.pending_media_permissions.len(), 3);
-    let denied2 = TestPermissionCallback::default();
-    manager.handle_browser_event(BrowserEvent::MediaAccessPermissionRequested {
-        request_id: 4,
-        tab_id: 7,
-        origin: "https://chat.example".to_string(),
-        permissions: MediaAccessPermissions::DESKTOP_VIDEO,
-        callback: MediaPermissionCallback::Test(denied2.clone()),
-        prompt_id: None,
-    });
-    assert_eq!(denied.calls(), 0);
-    assert_eq!(denied2.denied.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(manager.pending_media_permissions.len(), 3);
+    assert_eq!(denied.denied.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(manager.pending_media_permissions.len(), 2);
 }
 
 #[test]
@@ -2205,6 +2210,34 @@ fn notification_prompt_queue_is_capped() {
     }
     manager.pump_events();
     assert_eq!(manager.pending_notification_permissions.len(), 64);
+}
+
+#[test]
+fn stale_browser_created_generation_and_bucket_are_rejected() {
+    assert!(browser_created_spawn_matches(
+        Some(4),
+        4,
+        Some(ContextBucket::Isolated(2)),
+        ContextBucket::Isolated(2)
+    ));
+    assert!(!browser_created_spawn_matches(
+        Some(4),
+        3,
+        Some(ContextBucket::Isolated(2)),
+        ContextBucket::Isolated(2)
+    ));
+    assert!(!browser_created_spawn_matches(
+        None,
+        4,
+        Some(ContextBucket::Isolated(2)),
+        ContextBucket::Isolated(2)
+    ));
+    assert!(!browser_created_spawn_matches(
+        Some(4),
+        4,
+        Some(ContextBucket::Shared),
+        ContextBucket::Isolated(2)
+    ));
 }
 
 #[test]
@@ -2320,6 +2353,7 @@ fn focus_workspace_and_stale_events_fail_closed() {
     manager.handle_browser_event(BrowserEvent::FindResultRich {
         tab_id: 1,
         request_id: 4,
+        auth: 0,
         count: 99,
         active_ordinal: 9,
         snippets: Vec::new(),
@@ -2389,6 +2423,8 @@ fn test_parallel_runtime(
 ) -> ParallelRuntime {
     ParallelRuntime {
         tab_id,
+        context_bucket: None,
+        context: None,
         display_url: "https://example.com/file.zip".to_string(),
         request_url: "https://example.com/file.zip".to_string(),
         final_path,
@@ -2693,9 +2729,11 @@ fn rich_find_snippets_are_sanitized_and_bounded() {
             pending: false,
         },
     );
+    manager.find_auth.insert(1, (5, 0));
     manager.handle_browser_event(BrowserEvent::FindResultRich {
         tab_id: 1,
         request_id: 5,
+        auth: 0,
         count: 1,
         active_ordinal: 0,
         snippets: vec![FindSnippet {
@@ -2780,9 +2818,10 @@ fn stale_browser_closed_does_not_discard_newer_browser_prompts() {
         tab_id: 7,
         browser_id: None,
     });
-    // None closes retire pending bookkeeping and discard stale prompts for
-    // a tab with no live browser, but never leave the close accounting stuck.
-    assert!(manager.pending_browser_closes.is_empty());
+    // An id-less close must not pop an unrelated pending close entry, but can
+    // still discard stale prompts once no live browser identifier exists.
+    assert!(manager.pending_browser_closes.contains(&77));
+    assert_eq!(manager.pending_browser_closes(), 1);
     assert_permission_discarded(&manager, &callback);
 }
 
@@ -2796,10 +2835,7 @@ fn successful_picker_selection_grants_origin_bound_authorization() {
         .get(&7)
         .expect("authorization granted after successful delivery");
     assert_eq!(authorization.origin, "https://chat.example");
-    assert_eq!(
-        authorization.remaining,
-        super::DESKTOP_CAPTURE_REQUEST_BUDGET
-    );
+    assert_eq!(authorization.remaining, 1);
 
     manager.apply_display_picker_result(7, Some("screen:1:0"), false);
     assert!(manager.desktop_capture_authorizations.is_empty());
@@ -2919,9 +2955,11 @@ fn rich_find_results_store_snippets_errors_and_clear_only_matching_request() {
         sentence: "s".to_string(),
         term_index: 0,
     };
+    manager.find_auth.insert(1, (5, 0));
     manager.handle_browser_event(BrowserEvent::FindResultRich {
         tab_id: 1,
         request_id: 5,
+        auth: 0,
         count: 3,
         active_ordinal: 2,
         snippets: vec![snippet],
@@ -2936,6 +2974,7 @@ fn rich_find_results_store_snippets_errors_and_clear_only_matching_request() {
     manager.handle_browser_event(BrowserEvent::FindResultRich {
         tab_id: 1,
         request_id: 4,
+        auth: 0,
         count: 0,
         active_ordinal: 0,
         snippets: Vec::new(),
@@ -2948,6 +2987,7 @@ fn rich_find_results_store_snippets_errors_and_clear_only_matching_request() {
     manager.handle_browser_event(BrowserEvent::FindResultRich {
         tab_id: 1,
         request_id: 5,
+        auth: 0,
         count: 0,
         active_ordinal: 0,
         snippets: Vec::new(),
@@ -2972,9 +3012,11 @@ fn rich_find_results_store_snippets_errors_and_clear_only_matching_request() {
             pending: false,
         },
     );
+    manager.find_auth.insert(1, (6, 0));
     manager.handle_browser_event(BrowserEvent::FindResultRich {
         tab_id: 1,
         request_id: 6,
+        auth: 0,
         count: 0,
         active_ordinal: 0,
         snippets: Vec::new(),
@@ -3952,6 +3994,9 @@ fn deleting_isolated_workspace_rehomes_tabs_and_removes_cache_dir_and_override()
     manager.pending_browser_spawns.clear();
     // Simulate a closing browser so isolated cleanup must be deferred.
     manager.pending_browser_closes.insert(77);
+    manager
+        .pending_browser_close_buckets
+        .insert(77, ContextBucket::Isolated(2));
 
     manager.delete_workspace(2);
 
@@ -3996,12 +4041,14 @@ fn deleting_isolated_workspace_rehomes_tabs_and_removes_cache_dir_and_override()
     assert!(!manager.tab_context_buckets.contains_key(&background_id));
 
     manager.pending_browser_closes.clear();
+    manager.pending_browser_close_buckets.clear();
     manager.pump_events();
     assert!(!root.join("workspace-2").exists());
     assert!(!manager.pending_workspace_context_cleanups.contains(&2));
     assert_eq!(
         super::workspace_context::next_available_workspace_id(&root, &[1]),
-        Some(2)
+        Some(3),
+        "retired workspace ids stay monotonic even after cache cleanup"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -4059,6 +4106,9 @@ fn deleted_workspace_context_cleanup_waits_for_live_browser_close_and_download()
         .tab_context_buckets
         .insert(live_tab, ContextBucket::Isolated(2));
     manager.pending_browser_closes.insert(77);
+    manager
+        .pending_browser_close_buckets
+        .insert(77, ContextBucket::Isolated(2));
     let active_download = test_download_info_with_id(90, DownloadState::InProgress);
     manager.record_download(active_download, None);
 
@@ -4074,6 +4124,7 @@ fn deleted_workspace_context_cleanup_waits_for_live_browser_close_and_download()
     );
 
     manager.pending_browser_closes.clear();
+    manager.pending_browser_close_buckets.clear();
     manager.pump_events();
     assert!(
         root.join("workspace-2").exists(),
@@ -4175,6 +4226,10 @@ fn can_delete_workspace_matches_delete_workspace_rejections() {
 }
 
 fn bank_test_manager(root: PathBuf) -> TabManager {
+    bank_test_manager_with_workspaces(root, vec![Workspace::default_workspace()])
+}
+
+fn bank_test_manager_with_workspaces(root: PathBuf, workspaces: Vec<Workspace>) -> TabManager {
     let (tx, rx) = crossbeam_channel::unbounded();
     TabManager::new(
         BrowserEventSender::new(tx, || {}),
@@ -4190,7 +4245,7 @@ fn bank_test_manager(root: PathBuf) -> TabManager {
         None,
         root,
         &BrowserPreferences::default(),
-        vec![Workspace::default_workspace()],
+        workspaces,
         vec![],
     )
 }
@@ -4350,10 +4405,14 @@ fn banking_cleanup_success_is_callback_driven_and_waits_for_browser_release() {
         let state = fake_state.borrow();
         let steps: Vec<BankClearStep> = state.started.iter().map(|(_, step)| *step).collect();
         assert_eq!(&steps[..], &BankClearStep::ALL[..6]);
-        assert!(state
-            .started
-            .iter()
-            .all(|(token, _)| *token == manager.bank_clear_token));
+        let tokens: Vec<u64> = state.started.iter().map(|(token, _)| *token).collect();
+        let unique: std::collections::HashSet<u64> = tokens.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            tokens.len(),
+            "each cleanup attempt needs a unique callback token"
+        );
+        assert_eq!(tokens.last().copied(), Some(manager.bank_clear_token));
         assert!(state.released >= 1);
     }
     assert!(root.join("shared/keep.txt").is_file());
@@ -4479,8 +4538,22 @@ fn banking_exit_failure_persists_report_and_fails_closed_next_launch() {
     assert!(root.join("workspace-2/keep.txt").is_file());
 
     // Next launch surfaces the persisted failure report, purges stale Bank
-    // residue, and leaves other workspace buckets untouched.
-    let mut restarted = bank_test_manager(root.clone());
+    // residue, preserves a valid workspace-2 bucket, and removes orphan dirs.
+    let mut restarted = bank_test_manager_with_workspaces(
+        root.clone(),
+        vec![
+            Workspace::default_workspace(),
+            Workspace {
+                id: 2,
+                name: "Work".to_string(),
+                icon: WorkspaceIcon::Code,
+                color: WorkspaceColor::Green,
+                storage_mode: None,
+                is_default: false,
+                is_active: false,
+            },
+        ],
+    );
     restarted.pump_events();
     let toasts = restarted.consume_bank_toasts();
     assert!(toasts.iter().any(|(kind, title, message)| {
@@ -5102,5 +5175,654 @@ fn banking_report_path_errors_fail_closed_and_refused_open_toasts() {
             && title == "Banking unavailable"
             && message.contains("cleanup is still pending")
     }));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rehome_discards_pending_permission_picker_and_capture_state() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 1);
+    manager.workspaces.push(Workspace {
+        id: 2,
+        name: "Work".to_string(),
+        icon: WorkspaceIcon::Code,
+        color: WorkspaceColor::Green,
+        storage_mode: Some(WorkspaceStorageMode::Isolated),
+        is_default: false,
+        is_active: false,
+    });
+    manager
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    manager.tab_context_buckets.insert(1, ContextBucket::Shared);
+    let callback = add_pending_permission(&mut manager, 10, 1);
+    manager.desktop_capture_authorizations.insert(
+        1,
+        DesktopCaptureAuthorization::new("https://chat.example".to_string(), Instant::now()),
+    );
+    manager.pending_display_media_pickers.insert(
+        "kdm-1".to_string(),
+        super::PendingDisplayMediaPicker {
+            tab_id: 1,
+            picker: crate::ui::chrome::DisplayMediaPicker {
+                tab_id: 1,
+                token: "kdm-1".to_string(),
+                origin: "https://chat.example".to_string(),
+                sources: Vec::new(),
+            },
+        },
+    );
+    manager.move_tab_to_workspace(1, 2);
+    assert!(manager.pending_media_permissions.is_empty());
+    assert!(manager.pending_display_media_pickers.is_empty());
+    assert!(manager.desktop_capture_authorizations.is_empty());
+    assert_eq!(callback.calls(), 0, "discarded callbacks are never invoked");
+    assert_eq!(manager.tabs[0].workspace_id, 2);
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn stale_cleanup_tombstone_never_deletes_recreated_isolated_workspace() {
+    let mut manager = permission_test_manager();
+    let root = manager.workspace_cache_root.clone();
+    manager.workspaces.push(Workspace {
+        id: 2,
+        name: "Work".to_string(),
+        icon: WorkspaceIcon::Code,
+        color: WorkspaceColor::Green,
+        storage_mode: Some(WorkspaceStorageMode::Isolated),
+        is_default: false,
+        is_active: false,
+    });
+    manager
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    let cache_dir = root.join("workspace-2");
+    std::fs::create_dir_all(&cache_dir).expect("seed isolated cache");
+    std::fs::write(cache_dir.join("Cookies"), b"new-workspace").expect("seed cache file");
+    manager.pending_workspace_context_cleanups.push(2);
+    manager.cleanup_pending_workspace_contexts();
+    assert!(
+        !manager.pending_workspace_context_cleanups.contains(&2),
+        "stale tombstone must be dropped for a live isolated workspace"
+    );
+    assert!(cache_dir.join("Cookies").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn isolated_download_cleanup_is_scoped_to_its_bucket() {
+    let mut manager = permission_test_manager();
+    let root = manager.workspace_cache_root.clone();
+    add_permission_test_tab(&mut manager, 1);
+    manager.workspaces.push(Workspace {
+        id: 2,
+        name: "Work".to_string(),
+        icon: WorkspaceIcon::Code,
+        color: WorkspaceColor::Green,
+        storage_mode: Some(WorkspaceStorageMode::Isolated),
+        is_default: false,
+        is_active: false,
+    });
+    manager
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    let cache_dir = root.join("workspace-2");
+    std::fs::create_dir_all(&cache_dir).expect("seed isolated cache");
+    let normal_download = test_download_info_with_id(55, DownloadState::InProgress);
+    manager.record_download(normal_download, None);
+    assert_eq!(
+        manager.download_context_buckets.get(&55),
+        Some(&ContextBucket::Shared)
+    );
+    manager.delete_workspace(2);
+    assert!(
+        !cache_dir.exists(),
+        "a download in the Shared bucket must not block cleanup of Isolated(2)"
+    );
+    assert!(!manager.pending_workspace_context_cleanups.contains(&2));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn leaving_isolated_storage_schedules_old_cache_cleanup() {
+    let mut manager = permission_test_manager();
+    let root = manager.workspace_cache_root.clone();
+    manager.workspaces.push(Workspace {
+        id: 2,
+        name: "Work".to_string(),
+        icon: WorkspaceIcon::Code,
+        color: WorkspaceColor::Green,
+        storage_mode: Some(WorkspaceStorageMode::Isolated),
+        is_default: false,
+        is_active: false,
+    });
+    manager
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    let cache_dir = root.join("workspace-2");
+    std::fs::create_dir_all(&cache_dir).expect("seed isolated cache");
+    manager.apply_preferences(&BrowserPreferences::default());
+    assert_eq!(
+        manager.context_bucket_for_workspace(2),
+        ContextBucket::Shared
+    );
+    assert!(!cache_dir.exists());
+    assert!(!manager.pending_workspace_context_cleanups.contains(&2));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clearing_completed_downloads_preserves_ephemeral_rows() {
+    let mut manager = permission_test_manager();
+    let root = manager.workspace_cache_root.clone();
+    let mut normal = test_download_info_with_id(1, DownloadState::Completed);
+    normal.tab_id = 1;
+    let mut private = test_download_info_with_id(2, DownloadState::Completed);
+    private.tab_id = 10;
+    let mut bank = test_download_info_with_id(3, DownloadState::Completed);
+    bank.tab_id = 11;
+    manager.downloads = vec![normal, private, bank];
+    manager.private_download_ids.insert(2);
+    manager.bank_download_ids.insert(3);
+    manager.active_workspace_id = Workspace::DEFAULT_ID;
+    manager.handle_ui_action(UiAction::ClearCompletedDownloads);
+    assert!(manager.downloads.iter().all(|download| download.id != 1));
+    assert!(manager.downloads.iter().any(|download| download.id == 2));
+    assert!(manager.downloads.iter().any(|download| download.id == 3));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_cleanup_waits_for_pending_context_initialization() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    let tab_id = add_bank_test_tab(&mut manager);
+    let fake_state = install_fake_bank_backend(&mut manager, true);
+    manager.bank_context_state = super::BankContextState::Pending {
+        token: 7,
+        since: Instant::now(),
+    };
+    manager.close_tab(tab_id);
+    assert!(manager.bank_cleanup_pending());
+    assert!(manager.bank_cleanup.is_none());
+    manager.pump_events();
+    assert!(fake_state.borrow().started.is_empty());
+    manager
+        .event_sender
+        .send(BrowserEvent::BankContextInitialized {
+            token: 7,
+            ready: true,
+            error: String::new(),
+        })
+        .expect("send context initialized");
+    for _ in 0..6 {
+        manager.pump_events();
+    }
+    assert!(!manager.bank_cleanup_pending());
+    assert!(root.join("bank").exists() == false);
+    assert!(!fake_state.borrow().started.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_cleanup_waits_for_in_flight_devtools_creation() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    let tab_id = add_bank_test_tab(&mut manager);
+    let fake_state = install_fake_bank_backend(&mut manager, true);
+    manager
+        .bank_pending_devtools_creates
+        .insert(tab_id, Instant::now());
+    manager.close_tab(tab_id);
+    manager.pump_events();
+    assert!(manager.bank_cleanup_pending());
+    assert!(fake_state.borrow().started.is_empty());
+    manager.bank_pending_devtools_creates.remove(&tab_id);
+    for _ in 0..6 {
+        manager.pump_events();
+    }
+    assert!(!manager.bank_cleanup_pending());
+    assert!(!root.join("bank").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_cleanup_ignores_stale_callback_tokens_and_steps() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    let tab_id = add_bank_test_tab(&mut manager);
+    let fake_state = install_fake_bank_backend(&mut manager, false);
+    manager.close_tab(tab_id);
+    manager.pump_events();
+    let (token, step) = fake_state
+        .borrow()
+        .started
+        .first()
+        .copied()
+        .expect("cleanup scheduled first step");
+    assert_eq!(step, BankClearStep::CloseAllConnections);
+    manager
+        .event_sender
+        .send(BrowserEvent::BankCleanupProgress {
+            token: token.wrapping_add(999),
+            step,
+            success: true,
+            error: String::new(),
+        })
+        .expect("send stale token callback");
+    manager.pump_events();
+    assert_eq!(fake_state.borrow().started.len(), 1);
+    assert_eq!(
+        manager
+            .bank_cleanup
+            .as_ref()
+            .and_then(|job| job.current_callback_token),
+        Some(token)
+    );
+    manager
+        .event_sender
+        .send(BrowserEvent::BankCleanupProgress {
+            token,
+            step: BankClearStep::FlushStore,
+            success: true,
+            error: String::new(),
+        })
+        .expect("send wrong-step callback");
+    manager.pump_events();
+    assert_eq!(fake_state.borrow().started.len(), 1);
+    manager
+        .event_sender
+        .send(BrowserEvent::BankCleanupProgress {
+            token,
+            step,
+            success: true,
+            error: String::new(),
+        })
+        .expect("send matching callback");
+    manager.pump_events();
+    assert_eq!(fake_state.borrow().started.len(), 2);
+    assert_eq!(
+        fake_state.borrow().started[1].1,
+        BankClearStep::ClearHttpCache
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_navigation_titles_and_downloads_never_emit_sqlite_writes() {
+    let (mut manager, mut db_rx, _normal_tab_id) = test_manager_with_storage();
+    manager.new_banking_workspace();
+    let bank_tab_id = manager
+        .tabs
+        .iter()
+        .find(|tab| Workspace::is_bank_id(tab.workspace_id))
+        .map(|tab| tab.id)
+        .expect("banking tab created");
+    let _ = drain_db_commands(&mut db_rx);
+
+    manager.handle_browser_event(BrowserEvent::AddressChange {
+        tab_id: bank_tab_id,
+        url: "https://bank.example/account".to_string(),
+    });
+    manager.handle_browser_event(BrowserEvent::TitleChange {
+        tab_id: bank_tab_id,
+        title: "Bank Account".to_string(),
+    });
+    let mut download = test_download_info_with_id(700, DownloadState::InProgress);
+    download.tab_id = bank_tab_id;
+    manager.record_download(download, None);
+    let mut permission = super::PendingMediaPermission {
+        tab_id: bank_tab_id,
+        origin: "https://bank.example".to_string(),
+        permissions: MediaAccessPermissions::AUDIO,
+        private: false,
+        bank: true,
+        callback: MediaPermissionCallback::Test(TestPermissionCallback::default()),
+        prompt_id: None,
+        auto_resolve: None,
+    };
+    permission.bank = true;
+    manager.pending_media_permissions.insert(7000, permission);
+    manager.pending_media_permission_queue.push_back(7000);
+    manager.resolve_media_permission(7000, true, true);
+    manager.flush_pending_history_titles();
+
+    let commands = drain_db_commands(&mut db_rx);
+    for command in &commands {
+        assert!(
+            !matches!(
+                command,
+                DbCommand::RecordVisit { .. }
+                    | DbCommand::UpdateHistoryTitle { .. }
+                    | DbCommand::SaveDownload { .. }
+                    | DbCommand::SaveSitePermission { .. }
+            ),
+            "Banking activity reached SQLite: {command:?}"
+        );
+    }
+    assert!(manager
+        .session_snapshots()
+        .iter()
+        .all(|tab| !Workspace::is_bank_id(tab.workspace_id)
+            && tab.url != "https://bank.example/account"));
+    assert!(manager
+        .workspace_snapshots()
+        .iter()
+        .all(|workspace| !Workspace::is_bank_id(workspace.id)));
+    assert!(manager
+        .bank_site_permissions
+        .contains_key(&("https://bank.example".to_string(), "microphone".to_string())));
+    assert!(!manager
+        .saved_site_permissions
+        .contains_key(&("https://bank.example".to_string(), "microphone".to_string())));
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn banking_permission_events_derive_bank_flag_and_keep_decisions_in_memory() {
+    let (mut manager, mut db_rx, _normal) = test_manager_with_storage();
+    manager.new_banking_workspace();
+    let bank_tab_id = manager
+        .tabs
+        .iter()
+        .find(|tab| Workspace::is_bank_id(tab.workspace_id))
+        .map(|tab| tab.id)
+        .expect("banking tab");
+    let _ = drain_db_commands(&mut db_rx);
+
+    let media_callback = TestPermissionCallback::default();
+    manager
+        .event_sender
+        .send(BrowserEvent::MediaAccessPermissionRequested {
+            request_id: 801,
+            tab_id: bank_tab_id,
+            origin: "https://bank.example".to_string(),
+            permissions: MediaAccessPermissions::AUDIO,
+            callback: MediaPermissionCallback::Test(media_callback.clone()),
+            prompt_id: None,
+        })
+        .expect("queue media permission");
+    manager.pump_events();
+    let mut state = ChromeState::default();
+    manager.update_chrome_state(&mut state);
+    let prompt = state.permission_prompt.as_ref().expect("media prompt");
+    assert!(prompt.bank);
+    assert!(!prompt.private);
+    manager.handle_ui_action(UiAction::ResolveMediaAccessPermission {
+        request_id: 801,
+        granted: true,
+        persist: true,
+    });
+    assert_eq!(media_callback.calls(), 1);
+    assert!(manager
+        .bank_site_permissions
+        .contains_key(&("https://bank.example".to_string(), "microphone".to_string())));
+    assert!(manager.saved_site_permissions.is_empty());
+    assert!(manager.private_site_permissions.is_empty());
+
+    manager
+        .event_sender
+        .send(BrowserEvent::NotificationPermissionRequested {
+            request_id: 802,
+            tab_id: bank_tab_id,
+            origin: "https://bank.example".to_string(),
+            token: "bank-token".to_string(),
+        })
+        .expect("queue notification permission");
+    manager.pump_events();
+    manager.update_chrome_state(&mut state);
+    let prompt = state
+        .permission_prompt
+        .as_ref()
+        .expect("notification prompt");
+    assert!(prompt.bank);
+    assert!(!prompt.private);
+    manager.handle_ui_action(UiAction::ResolveNotificationPermission {
+        request_id: 802,
+        granted: false,
+        persist: true,
+    });
+    assert!(manager.bank_site_permissions.contains_key(&(
+        "https://bank.example".to_string(),
+        "notifications".to_string()
+    )));
+    let commands = drain_db_commands(&mut db_rx);
+    assert!(
+        commands
+            .iter()
+            .all(|command| !matches!(command, DbCommand::SaveSitePermission { .. })),
+        "Banking permission decisions reached SQLite"
+    );
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn cef_engine_banking_download_retry_reopens_only_in_banking_workspace() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let bank_tab_id = add_bank_test_tab(&mut manager);
+    let mut info = test_download_info_with_id(905, DownloadState::Interrupted);
+    info.engine = DownloadEngine::Cef;
+    info.tab_id = bank_tab_id;
+    info.url = "https://bank.example/statement".to_string();
+    manager.bank_download_ids.insert(905);
+    manager.record_download(info, None);
+    let before_tabs = manager.tabs.len();
+
+    manager.handle_ui_action(UiAction::RetryDownload { download_id: 905 });
+    assert_eq!(manager.tabs.len(), before_tabs + 1);
+    let new_tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.url == "https://bank.example/statement")
+        .expect("banking URL reopened");
+    assert_eq!(new_tab.workspace_id, Workspace::BANK_ID);
+    assert!(manager.bank_tab_ids.contains(&new_tab.id));
+    assert!(manager
+        .session_snapshots()
+        .iter()
+        .all(|tab| !Workspace::is_bank_id(tab.workspace_id)));
+
+    // Retry is refused while Banking cleanup is pending.
+    let mut cleanup = super::BankCleanupCoordinator::new(false);
+    let _ = cleanup.take_ready_step(Instant::now());
+    manager.bank_cleanup = Some(super::BankCleanupJob {
+        token: 1,
+        coordinator: cleanup,
+        current_callback_token: None,
+    });
+    let tabs_before_cleanup = manager.tabs.len();
+    let mut info2 = test_download_info_with_id(906, DownloadState::Interrupted);
+    info2.engine = DownloadEngine::Cef;
+    info2.tab_id = bank_tab_id;
+    info2.url = "https://bank.example/second".to_string();
+    manager.bank_download_ids.insert(906);
+    manager.record_download(info2, None);
+    manager.handle_ui_action(UiAction::RetryDownload { download_id: 906 });
+    assert_eq!(manager.tabs.len(), tabs_before_cleanup);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bank_context_initialization_times_out_and_ignores_stale_callback() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let expired_since = Instant::now() - super::BANK_CONTEXT_INIT_TIMEOUT - Duration::from_secs(1);
+    manager.bank_context_state = super::BankContextState::Pending {
+        token: 51,
+        since: expired_since,
+    };
+    let now = Instant::now();
+    manager.advance_bank_context(now);
+    match &manager.bank_context_state {
+        super::BankContextState::Failed {
+            attempts, retry_at, ..
+        } => {
+            assert_eq!(*attempts, 1);
+            assert!(*retry_at > now);
+        }
+        other => panic!("expected Failed bank context state, got {other:?}"),
+    }
+    let toasts = manager.consume_bank_toasts();
+    assert!(toasts
+        .iter()
+        .any(|(kind, title, _)| *kind == ToastKind::Error && title == "Banking unavailable"));
+    let before = manager.bank_context_state.clone();
+    manager.handle_browser_event(BrowserEvent::BankContextInitialized {
+        token: 51,
+        ready: true,
+        error: String::new(),
+    });
+    assert_eq!(manager.bank_context_state, before);
+    assert!(manager.bank_cleanup.is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_cleanup_without_context_uses_cache_only_and_succeeds() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    let tab_id = add_bank_test_tab(&mut manager);
+    manager.close_tab(tab_id);
+    for _ in 0..4 {
+        manager.pump_events();
+    }
+    assert!(!manager.bank_cleanup_pending());
+    assert!(!root.join("bank").exists());
+    assert!(manager.consume_bank_toasts().is_empty());
+    assert!(manager.fail_incomplete_bank_cleanup_on_exit().is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn display_picker_authorization_requires_renderer_ack_for_selected_source() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 7);
+    manager.pending_display_media_pickers.insert(
+        "kdm-1".to_string(),
+        super::PendingDisplayMediaPicker {
+            tab_id: 7,
+            picker: crate::ui::chrome::DisplayMediaPicker {
+                tab_id: 7,
+                token: "kdm-1".to_string(),
+                origin: "https://chat.example".to_string(),
+                sources: Vec::new(),
+            },
+        },
+    );
+    manager.pending_display_media_acks.insert(
+        "kdm-1".to_string(),
+        super::PendingDisplayMediaAck {
+            tab_id: 7,
+            origin: "https://chat.example".to_string(),
+            device_id: "screen:1:0".to_string(),
+            audio_requested: false,
+            expires_at: Instant::now() + Duration::from_secs(30),
+        },
+    );
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerAcknowledged {
+        tab_id: 7,
+        token: "kdm-1".to_string(),
+        device_id: Some("screen:9:0".to_string()),
+        audio_requested: false,
+    });
+    assert!(manager.desktop_capture_authorizations.is_empty());
+    manager.pending_display_media_acks.insert(
+        "kdm-1".to_string(),
+        super::PendingDisplayMediaAck {
+            tab_id: 7,
+            origin: "https://chat.example".to_string(),
+            device_id: "screen:1:0".to_string(),
+            audio_requested: false,
+            expires_at: Instant::now() + Duration::from_secs(30),
+        },
+    );
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerAcknowledged {
+        tab_id: 7,
+        token: "kdm-1".to_string(),
+        device_id: Some("screen:1:0".to_string()),
+        audio_requested: false,
+    });
+    let auth = manager
+        .desktop_capture_authorizations
+        .get(&7)
+        .expect("acknowledged picker selection authorizes one capture");
+    assert_eq!(auth.remaining, 1);
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn create_workspace_skips_leftover_cache_dirs_and_retired_ids() {
+    let mut manager = permission_test_manager();
+    let root = manager.workspace_cache_root.clone();
+    std::fs::create_dir_all(root.join("workspace-2")).expect("leftover workspace cache dir");
+    manager.create_workspace(
+        "Alpha".to_string(),
+        WorkspaceIcon::Code,
+        WorkspaceColor::Teal,
+    );
+    let first_id = manager
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.name == "Alpha")
+        .map(|workspace| workspace.id)
+        .expect("created workspace");
+    assert_eq!(first_id, 3, "leftover workspace-2 dir must be skipped");
+    manager.delete_workspace(first_id);
+    manager.create_workspace(
+        "Beta".to_string(),
+        WorkspaceIcon::Code,
+        WorkspaceColor::Teal,
+    );
+    let second_id = manager
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.name == "Beta")
+        .map(|workspace| workspace.id)
+        .expect("second created workspace");
+    assert_eq!(second_id, 4, "deleted workspace id must remain retired");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shared_policy_switch_keeps_live_isolated_bucket_until_release() {
+    let mut manager = permission_test_manager();
+    let root = manager.workspace_cache_root.clone();
+    manager.workspaces.push(Workspace {
+        id: 2,
+        name: "Work".to_string(),
+        icon: WorkspaceIcon::Code,
+        color: WorkspaceColor::Green,
+        storage_mode: Some(WorkspaceStorageMode::Isolated),
+        is_default: false,
+        is_active: false,
+    });
+    manager
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    let cache_dir = root.join("workspace-2");
+    std::fs::create_dir_all(&cache_dir).expect("isolated cache dir");
+    manager
+        .tab_context_buckets
+        .insert(42, ContextBucket::Isolated(2));
+    manager.apply_preferences(&BrowserPreferences::default());
+    assert_eq!(
+        manager.context_bucket_for_workspace(2),
+        ContextBucket::Shared
+    );
+    assert!(
+        cache_dir.exists(),
+        "live tab buckets keep the old isolated cache until released"
+    );
+    assert!(manager.pending_workspace_context_cleanups.contains(&2));
+    manager.tab_context_buckets.remove(&42);
+    manager.pump_events();
+    assert!(!cache_dir.exists());
+    assert!(!manager.pending_workspace_context_cleanups.contains(&2));
     let _ = std::fs::remove_dir_all(&root);
 }

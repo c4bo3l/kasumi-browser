@@ -5734,9 +5734,12 @@ impl ChromeRenderer {
     /// content area (right of the rail and below the top HUD).
     pub fn toast_geometry(screen: egui::Rect, rail_expanded: bool) -> (egui::Pos2, f32) {
         let content_left = screen.left() + rail_width(rail_expanded);
-        let available_width = (screen.right() - content_left - 32.0).max(220.0);
-        let width = 330.0_f32.min(available_width);
+        // Never force a minimum width larger than the content area: on narrow
+        // windows that pushed the card past the screen edge and clipped it.
+        let available_width = (screen.right() - content_left - 32.0).max(0.0);
+        let width = 330.0_f32.min(available_width.max(1.0));
         let x = (screen.right() - 16.0 - width).max(content_left + 8.0);
+        let x = x.min((screen.right() - width).max(screen.left()));
         let y = screen.top() + TOP_HUD_HEIGHT + 16.0;
         (pos2(x, y), width)
     }

@@ -25,6 +25,8 @@ pub struct FindResultPayload {
     #[serde(default)]
     pub request_id: u64,
     #[serde(default)]
+    pub auth: u64,
+    #[serde(default)]
     pub count: i32,
     #[serde(default)]
     pub active_ordinal: i32,
@@ -45,11 +47,33 @@ pub fn parse_result(message: &str) -> Option<FindResultPayload> {
     serde_json::from_str(payload).ok()
 }
 
+static NEXT_BRIDGE_TOKEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+/// Allocate an unguessable per-load token used to tag shim installations and
+/// per-request rich results.
+pub fn fresh_bridge_token() -> u64 {
+    let counter =
+        NEXT_BRIDGE_TOKEN.fetch_add(0x9E37_79B9_7F4A_7C15, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    counter ^ nanos ^ ((std::process::id() as u64) << 32) | 1
+}
+
+/// Renderer shim for one tab/load owner token.
+pub fn shim_script(owner: u64) -> String {
+    RENDERER_SHIM.replace("__KASUMI_FIND_OWNER__", &owner.to_string())
+}
+
 /// Build the script that runs a new find request. The shim is re-installed on
 /// every request so a tab restored or navigated before `on_load_end` still
 /// supports find immediately.
 pub fn run_script(
+    owner: u64,
     request_id: u64,
+    auth: u64,
     query: &str,
     match_case: bool,
     regex: bool,
@@ -64,32 +88,44 @@ pub fn run_script(
         "wholeWord": whole_word,
         "multiTerm": multi_term,
     });
-    format!("{RENDERER_SHIM}\nwindow.__kasumiFind && window.__kasumiFind.run({options});")
+    let shim = shim_script(owner);
+    format!(
+        "{shim}\n(function(){{const f=window.__kasumiFind;if(!f||f.__kasumiOwner!=={owner})return;f.run({options},{auth});}})();"
+    )
 }
 
 /// Build the script that removes all highlights and ranges.
-pub fn clear_script() -> String {
-    format!("{RENDERER_SHIM}\nwindow.__kasumiFind && window.__kasumiFind.clear();")
+pub fn clear_script(owner: u64) -> String {
+    let shim = shim_script(owner);
+    format!(
+        "{shim}\n(function(){{const f=window.__kasumiFind;if(f&&f.__kasumiOwner==={owner})f.clear();}})();"
+    )
 }
 
 /// Build the script that focuses the one-based match ordinal.
-pub fn focus_script(ordinal: i32) -> String {
+pub fn focus_script(owner: u64, ordinal: i32) -> String {
     let zero_based = ordinal.saturating_sub(1).max(0);
-    format!("window.__kasumiFind && window.__kasumiFind.focus({zero_based});")
+    format!(
+        "(function(){{const f=window.__kasumiFind;if(f&&f.__kasumiOwner==={owner})f.focus({zero_based});}})();"
+    )
 }
 
 /// Build the script that advances the active rich match.
-pub fn next_script(forward: bool) -> String {
+pub fn next_script(owner: u64, forward: bool) -> String {
     let forward = if forward { "true" } else { "false" };
-    format!("window.__kasumiFind && window.__kasumiFind.next({forward});")
+    format!(
+        "(function(){{const f=window.__kasumiFind;if(f&&f.__kasumiOwner==={owner})f.next({forward});}})();"
+    )
 }
 
 /// Renderer shim installed by the browser process after main-frame loads and
 /// again before every find request. It never mutates the page DOM.
 pub const RENDERER_SHIM: &str = r##"
 (() => {
-  if (window.__kasumiFindShim && window.__kasumiFind && typeof window.__kasumiFind.run === 'function') return;
-  window.__kasumiFindShim = 1;
+  const OWNER = __KASUMI_FIND_OWNER__;
+  const existing = window.__kasumiFind;
+  if (existing && existing.__kasumiOwner === OWNER) return;
+  if (existing) return;
 
   const PREFIX = '__KASUMI_FIND_RESULT__:';
   const HIGHLIGHT_PREFIX = 'kasumi-find-';
@@ -101,6 +137,7 @@ pub const RENDERER_SHIM: &str = r##"
 
   const state = {
     requestId: 0,
+    auth: 0,
     ranges: [],
     matches: [],
     active: -1,
@@ -108,7 +145,10 @@ pub const RENDERER_SHIM: &str = r##"
   };
 
   const post = (payload) => {
-    try { console.log(PREFIX + JSON.stringify(payload)); } catch (_) {}
+    try {
+      payload.auth = state.auth;
+      console.log(PREFIX + JSON.stringify(payload));
+    } catch (_) {}
   };
   const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const compact = (value) => String(value || '').replace(/\s+/g, ' ').trim();
@@ -238,7 +278,8 @@ pub const RENDERER_SHIM: &str = r##"
     });
   };
 
-  const run = (options) => {
+  const run = (options, auth) => {
+    state.auth = Number(auth || 0);
     state.requestId = Number(options.requestId || 0);
     clear(false);
     state.requestId = Number(options.requestId || 0);
@@ -326,7 +367,21 @@ pub const RENDERER_SHIM: &str = r##"
     focus((base + (forward ? 1 : -1) + length) % length);
   };
 
-  window.__kasumiFind = { run: run, clear: clear, focus: focus, next: next };
+  const api = Object.freeze({
+    __kasumiOwner: OWNER,
+    run: run,
+    clear: clear,
+    focus: focus,
+    next: next
+  });
+  try {
+    Object.defineProperty(window, '__kasumiFind', {
+      value: api,
+      writable: false,
+      configurable: false,
+      enumerable: false
+    });
+  } catch (_) {}
 })();
 "##;
 

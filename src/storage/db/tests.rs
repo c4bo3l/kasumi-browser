@@ -1266,6 +1266,25 @@ fn save_bookmark_conflict_keeps_existing_rows_intact() {
 }
 
 #[test]
+fn worker_start_reports_sqlite_initialization_failure() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let path = std::env::temp_dir().join(format!(
+        "kasumi-db-init-failure-dir-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&path).expect("create directory fixture");
+    let manager = StorageManager::new(path.clone());
+    assert!(
+        manager.start_worker().is_err(),
+        "a directory path must fail worker initialization acknowledgement"
+    );
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
 fn storage_handle_flush_ack_fails_when_worker_is_gone() {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     drop(rx);

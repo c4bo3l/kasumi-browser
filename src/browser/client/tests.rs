@@ -1,4 +1,3 @@
-use super::desktop_capture_frame_allowed;
 use super::download_target_path;
 use super::media_permissions_for_prompt_types;
 use super::new_tab_disposition;
@@ -6,6 +5,7 @@ use super::{
     browser_shortcut, browser_shortcut_from_char, trusted_notification_origin, ConsoleRateLimiter,
     CONSOLE_EVENTS_PER_SECOND,
 };
+use super::{console_source_matches_main, desktop_capture_frame_allowed, validate_popup_url};
 use crate::events::{BrowserShortcut, MediaAccessPermissions};
 use cef::{PermissionRequestTypes, WindowOpenDisposition};
 use std::path::Path;
@@ -117,6 +117,45 @@ fn ordinary_navigations_stay_in_the_source_tab() {
         WindowOpenDisposition::SWITCH_TO_TAB,
     ] {
         assert_eq!(new_tab_disposition(disposition), None);
+    }
+}
+
+#[test]
+fn console_internal_bridge_requires_same_main_frame_origin() {
+    assert!(console_source_matches_main(
+        "https://chat.example/room",
+        "https://chat.example/subframe"
+    ));
+    assert!(!console_source_matches_main(
+        "https://chat.example/room",
+        "https://evil.example/iframe"
+    ));
+    assert!(!console_source_matches_main(
+        "https://chat.example/room",
+        ""
+    ));
+}
+
+#[test]
+fn popup_url_validation_blocks_internal_and_script_schemes() {
+    for allowed in [
+        "https://example.com/a",
+        "http://example.com/",
+        "about:blank",
+    ] {
+        assert!(validate_popup_url(allowed).is_some(), "{allowed}");
+    }
+    for blocked in [
+        "",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "file:///etc/passwd",
+        "view-source:https://example.com/",
+        "devtools://devtools/bundled/inspector.html",
+        "chrome-devtools://devtools/bundled/inspector.html",
+        "https://example.com/\0x",
+    ] {
+        assert!(validate_popup_url(blocked).is_none(), "{blocked}");
     }
 }
 

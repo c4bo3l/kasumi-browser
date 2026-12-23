@@ -20,6 +20,10 @@ pub const MEDIA_PERMISSION_DESKTOP_VIDEO: u32 = 8;
 /// Console marker used by the renderer shim to request Kasumi's native
 /// screen/window picker before CEF builds a `getDisplayMedia` stream.
 pub const DISPLAY_MEDIA_CONSOLE_PREFIX: &str = "__KASUMI_DISPLAY_MEDIA_REQUEST__:";
+/// Renderer acknowledgement that the shim consumed a picker token and started
+/// the selected desktop-capture request. Authorization is minted only on this
+/// acknowledgement, so a page cannot mint one by spoofing a picker token alone.
+pub const DISPLAY_MEDIA_ACK_CONSOLE_PREFIX: &str = "__KASUMI_DISPLAY_MEDIA_ACK__:";
 
 /// A CEF media permission bitmask with small helpers shared by the permission
 /// handler, the native prompt, and SQLite persistence.
@@ -222,7 +226,7 @@ pub fn normalize_permission_origin(origin: &str) -> String {
 /// Return true for Unicode bidirectional/format controls that can visually
 /// reorder or hide native chrome text (for example a page title that spoofs a
 /// URL suffix). These are replaced alongside ASCII control characters.
-fn is_chrome_format_char(ch: char) -> bool {
+pub(crate) fn is_chrome_format_char(ch: char) -> bool {
     matches!(
         ch as u32,
         0x00AD
@@ -243,8 +247,11 @@ fn is_chrome_format_char(ch: char) -> bool {
 /// notifications, tab titles, bookmarks, history, and dialogs. Control and
 /// bidi/format characters are collapsed to spaces so text cannot break out of
 /// single-line rows or spoof the surrounding UI.
+pub const MAX_CHROME_TEXT_CHARS: usize = 1024;
+
 pub fn sanitize_chrome_text(raw: &str) -> String {
     raw.chars()
+        .take(MAX_CHROME_TEXT_CHARS)
         .map(|ch| {
             if ch.is_control() || is_chrome_format_char(ch) {
                 ' '
@@ -611,6 +618,18 @@ pub enum BrowserEvent {
     BrowserCreated {
         tab_id: u64,
         browser: cef::Browser,
+        generation: u64,
+    },
+    /// CEF accepted a download and supplied its UI-thread confirmation callback.
+    /// Destination selection is deferred to the main UI thread so the CEF
+    /// callback never performs filesystem checks itself.
+    DownloadBefore {
+        tab_id: u64,
+        info: DownloadInfo,
+        suggested_name: String,
+        ask_where_to_save: bool,
+        directory: String,
+        callback: cef::BeforeDownloadCallback,
     },
     /// A dedicated docked or windowed DevTools browser was created for a tab.
     DevToolsCreated {
@@ -659,6 +678,15 @@ pub enum BrowserEvent {
         token: String,
         origin: String,
     },
+    /// The renderer shim consumed the picker selection for `token` and is
+    /// starting the selected desktop capture.
+    DisplayMediaPickerAcknowledged {
+        tab_id: u64,
+        token: String,
+        device_id: Option<String>,
+        audio_requested: bool,
+    },
+
     /// A page called `Notification.requestPermission()`. `token` identifies the
     /// renderer promise that the native prompt resolves.
     NotificationPermissionRequested {
@@ -676,6 +704,7 @@ pub enum BrowserEvent {
         tab_id: u64,
         id: String,
     },
+
     /// Result of a CEF `find()` operation on a tab.
     FindResult {
         tab_id: u64,
@@ -690,6 +719,7 @@ pub enum BrowserEvent {
     FindResultRich {
         tab_id: u64,
         request_id: u64,
+        auth: u64,
         count: i32,
         active_ordinal: i32,
         snippets: Vec<FindSnippet>,
@@ -982,6 +1012,18 @@ impl std::fmt::Debug for BrowserEvent {
                 .field("tab_id", tab_id)
                 .field("token", token)
                 .finish(),
+            Self::DisplayMediaPickerAcknowledged {
+                tab_id,
+                token,
+                device_id,
+                audio_requested,
+            } => f
+                .debug_struct("DisplayMediaPickerAcknowledged")
+                .field("tab_id", tab_id)
+                .field("token", token)
+                .field("device_id", device_id)
+                .field("audio_requested", audio_requested)
+                .finish(),
             Self::NotificationPermissionRequested {
                 request_id,
                 tab_id,
@@ -1005,6 +1047,7 @@ impl std::fmt::Debug for BrowserEvent {
                 .field("tab_id", tab_id)
                 .field("id", id)
                 .finish(),
+
             Self::FindResult {
                 tab_id,
                 identifier,
@@ -1022,6 +1065,7 @@ impl std::fmt::Debug for BrowserEvent {
             Self::FindResultRich {
                 tab_id,
                 request_id,
+                auth,
                 count,
                 active_ordinal,
                 snippets,
@@ -1031,6 +1075,7 @@ impl std::fmt::Debug for BrowserEvent {
                 .debug_struct("FindResultRich")
                 .field("tab_id", tab_id)
                 .field("request_id", request_id)
+                .field("auth", auth)
                 .field("count", count)
                 .field("active_ordinal", active_ordinal)
                 .field("snippets", &snippets.len())
@@ -1133,7 +1178,38 @@ impl std::fmt::Debug for BrowserEvent {
             Self::ParallelDownload(event) => {
                 f.debug_tuple("ParallelDownload").field(event).finish()
             }
+            Self::DownloadBefore {
+                tab_id,
+                info,
+                suggested_name,
+                ask_where_to_save,
+                directory,
+                ..
+            } => f
+                .debug_struct("DownloadBefore")
+                .field("tab_id", tab_id)
+                .field("info", info)
+                .field("suggested_name", suggested_name)
+                .field("ask_where_to_save", ask_where_to_save)
+                .field("directory", directory)
+                .finish_non_exhaustive(),
         }
+    }
+}
+
+impl BrowserEvent {
+    /// High-frequency page-driven events that may be dropped when the UI
+    /// channel is under pressure. Lifecycle, callback and download events are
+    /// never dropped.
+    pub fn is_droppable_page_event(&self) -> bool {
+        matches!(
+            self,
+            Self::TitleChange { .. }
+                | Self::AddressChange { .. }
+                | Self::LoadingProgressChange { .. }
+                | Self::RequestBlocked { .. }
+                | Self::FaviconUrlChanged { .. }
+        )
     }
 }
 
@@ -1156,9 +1232,14 @@ impl BrowserEventSender {
     }
 
     pub fn send(&self, event: BrowserEvent) -> Result<(), SendError<BrowserEvent>> {
-        // Lifecycle and download-byte events must never be dropped. The UI
-        // channel is unbounded and non-blocking, while high-volume console
-        // ingress is rate-limited at the CEF callback source.
+        // Lifecycle and callback-bearing events must never be dropped. Page
+        // driven high-frequency events are bounded once the backlog grows so a
+        // misbehaving page cannot grow the UI queue without bound.
+        const MAX_PENDING_PAGE_EVENTS: usize = 4096;
+        if event.is_droppable_page_event() && self.sender.len() >= MAX_PENDING_PAGE_EVENTS {
+            tracing::debug!("Dropping page event while UI event backlog is full");
+            return Ok(());
+        }
         self.sender.send(event)?;
         (self.wake)();
         Ok(())

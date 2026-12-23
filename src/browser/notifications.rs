@@ -283,16 +283,29 @@ pub const RENDERER_SHIM: &str = r#"
   } catch (_) {
     window.Notification = KasumiNotification;
   }
-  window.__kasumiResolveNotificationPermission = (token, decision) => {
+  const resolvePermission = (token, decision) => {
     if (!pendingToken || String(token) !== pendingToken) return;
     settlePermission(decision === true || decision === 'granted');
   };
-  window.__kasumiNotificationEvent = (id, type) => {
+  const notificationEvent = (id, type) => {
     const notification = live.get(String(id));
     if (!notification) return;
     dispatch(notification, String(type));
     if (type === 'click') notification.close();
   };
+  for (const [name, value] of [
+    ['__kasumiResolveNotificationPermission', resolvePermission],
+    ['__kasumiNotificationEvent', notificationEvent]
+  ]) {
+    try {
+      Object.defineProperty(window, name, {
+        value,
+        configurable: false,
+        enumerable: false,
+        writable: false
+      });
+    } catch (_) {}
+  }
 })();
 "#;
 

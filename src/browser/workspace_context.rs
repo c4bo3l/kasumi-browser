@@ -183,6 +183,41 @@ fn validate_cache_root(root: &Path) -> Result<(), WorkspaceContextError> {
             reason: "path contains a NUL byte".to_string(),
         });
     }
+    // Reject symlinked cache ancestors (`<data_dir>/cache` or
+    // `<data_dir>/cache/workspaces`) so purge/create/remove operations stay
+    // root-bound. Only inspect the immediate ownership chain; OS-level parents
+    // such as `/var` on macOS may legitimately be symlinks.
+    let mut current = Some(root);
+    let mut levels = 0;
+    while let Some(path) = current {
+        if levels >= 2 {
+            break;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(WorkspaceContextError::InvalidCacheRoot {
+                    root: root.to_path_buf(),
+                    reason: format!("symlinked cache path component {}", path.display()),
+                });
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(WorkspaceContextError::InvalidCacheRoot {
+                    root: root.to_path_buf(),
+                    reason: format!("{} is not a directory", path.display()),
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(WorkspaceContextError::InvalidCacheRoot {
+                    root: root.to_path_buf(),
+                    reason: format!("{}: {error}", path.display()),
+                });
+            }
+        }
+        current = path.parent();
+        levels += 1;
+    }
     Ok(())
 }
 
@@ -257,16 +292,12 @@ pub fn resolve_context_spec(
 
     // Persistent leaf cache directories must stay owner-only even when an
     // older or externally created directory already existed.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o700)).map_err(
-            |error| WorkspaceContextError::CacheDir {
-                path: cache_path.clone(),
-                reason: format!("cannot tighten leaf permissions to 0700: {error}"),
-            },
-        )?;
-    }
+    crate::config::restrict_private_directory(&cache_path).map_err(|error| {
+        WorkspaceContextError::CacheDir {
+            path: cache_path.clone(),
+            reason: format!("cannot tighten leaf private permissions: {error}"),
+        }
+    })?;
 
     Ok(ContextSpec {
         bucket,
@@ -285,9 +316,54 @@ pub fn isolated_cache_dir_exists(workspace_cache_root: &Path, workspace_id: u64)
     }
 }
 
-/// Pick the next workspace id that is not in `existing_ids` and has no
-/// leftover isolated cache directory. Returns `None` if no id can be allocated
-/// safely instead of ever reusing another workspace's storage.
+const WORKSPACE_ID_HIGH_WATER_FILE: &str = ".workspace-id-high-water";
+
+fn read_workspace_id_high_water(workspace_cache_root: &Path) -> u64 {
+    let path = workspace_cache_root.join(WORKSPACE_ID_HIGH_WATER_FILE);
+    let Ok(file) = crate::config::open_private_read_file(&path) else {
+        return 0;
+    };
+    use std::io::Read;
+    let mut text = String::new();
+    if file.take(32).read_to_string(&mut text).is_err() {
+        return 0;
+    }
+    text.trim().parse::<u64>().unwrap_or(0)
+}
+
+/// Persist a monotonically increasing workspace-id floor so a deleted highest
+/// workspace id is never reused after its cache directory is removed.
+pub fn ensure_workspace_id_high_water(workspace_cache_root: &Path, next_id: u64) {
+    if next_id == 0 || Workspace::is_reserved_ephemeral_id(next_id) {
+        return;
+    }
+    if let Err(error) = validate_cache_root(workspace_cache_root) {
+        tracing::warn!("Could not validate workspace cache root for id floor: {error}");
+        return;
+    }
+    if let Err(error) = create_private_dir_all(workspace_cache_root) {
+        tracing::warn!("Could not create workspace cache root for id floor: {error}");
+        return;
+    }
+    if read_workspace_id_high_water(workspace_cache_root) >= next_id {
+        return;
+    }
+    let path = workspace_cache_root.join(WORKSPACE_ID_HIGH_WATER_FILE);
+    use std::io::Write;
+    match crate::config::open_private_truncate_file(&path) {
+        Ok(mut file) => {
+            if let Err(error) = writeln!(file, "{next_id}").and_then(|_| file.sync_all()) {
+                tracing::warn!("Could not persist workspace id floor: {error}");
+            }
+        }
+        Err(error) => tracing::warn!("Could not open workspace id floor file: {error}"),
+    }
+}
+
+/// Pick the next workspace id that is not in `existing_ids`, is at or above the
+/// persisted high-water mark, and has no leftover isolated cache directory.
+/// Returns `None` if no id can be allocated safely instead of ever reusing
+/// another workspace's storage.
 pub fn next_available_workspace_id(
     workspace_cache_root: &Path,
     existing_ids: &[u64],
@@ -298,7 +374,9 @@ pub fn next_available_workspace_id(
         .filter(|id| *id != 0 && !Workspace::is_reserved_ephemeral_id(*id))
         .max()
         .unwrap_or(Workspace::DEFAULT_ID);
-    let mut candidate = max_id.checked_add(1)?;
+    let floor = read_workspace_id_high_water(workspace_cache_root);
+    let start = max_id.checked_add(1)?.max(floor);
+    let mut candidate = start.max(Workspace::DEFAULT_ID + 1);
     for _ in 0..4096 {
         if candidate == 0 || Workspace::is_reserved_ephemeral_id(candidate) {
             candidate = candidate.checked_add(1)?;
@@ -317,7 +395,74 @@ pub fn next_available_workspace_id(
     None
 }
 
+/// Allocate and persist the next workspace id so the id is retired even after
+/// the workspace is later deleted and its cache directory removed.
+pub fn reserve_next_workspace_id(workspace_cache_root: &Path, existing_ids: &[u64]) -> Option<u64> {
+    let id = next_available_workspace_id(workspace_cache_root, existing_ids)?;
+    ensure_workspace_id_high_water(workspace_cache_root, id.checked_add(1)?);
+    Some(id)
+}
+
+/// Remove isolated workspace cache directories whose workspace id no longer
+/// exists. Startup cleanup fails closed on symlinked/non-directory entries and
+/// reports the ids it removed.
+pub fn purge_orphaned_workspace_caches(
+    workspace_cache_root: &Path,
+    valid_ids: &[u64],
+) -> Result<Vec<u64>, WorkspaceContextError> {
+    validate_cache_root(workspace_cache_root)?;
+    let entries = match std::fs::read_dir(workspace_cache_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(WorkspaceContextError::CacheDir {
+                path: workspace_cache_root.to_path_buf(),
+                reason: error.to_string(),
+            });
+        }
+    };
+    let mut removed = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| WorkspaceContextError::CacheDir {
+            path: workspace_cache_root.to_path_buf(),
+            reason: error.to_string(),
+        })?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(id_text) = name.strip_prefix("workspace-") else {
+            continue;
+        };
+        let Ok(workspace_id) = id_text.parse::<u64>() else {
+            continue;
+        };
+        if valid_ids.contains(&workspace_id) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata =
+            std::fs::symlink_metadata(&path).map_err(|error| WorkspaceContextError::CacheDir {
+                path: path.clone(),
+                reason: error.to_string(),
+            })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(WorkspaceContextError::CacheDir {
+                path,
+                reason: "refusing to purge a symlink or non-directory".to_string(),
+            });
+        }
+        std::fs::remove_dir_all(&path).map_err(|error| WorkspaceContextError::CacheDir {
+            path: path.clone(),
+            reason: error.to_string(),
+        })?;
+        removed.push(workspace_id);
+    }
+    Ok(removed)
+}
+
 fn remove_cache_dir_at(path: &Path) -> Result<(), WorkspaceContextError> {
+    if let Some(parent) = path.parent() {
+        validate_cache_root(parent)?;
+    }
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -729,63 +874,74 @@ pub trait BankClearBackend {
 // ---------------------------------------------------------------------------
 
 const BANK_FAILURE_REPORT_FILE: &str = "bank-cleanup-failure.txt";
+const MAX_BANK_FAILURE_REPORT_BYTES: u64 = 8 * 1024;
+const MAX_BANK_FAILURE_REPORT_CHARS: usize = 2048;
 
 pub fn bank_failure_report_path(workspace_cache_root: &Path) -> PathBuf {
     workspace_cache_root.join(BANK_FAILURE_REPORT_FILE)
 }
 
+fn sanitize_report_message(message: &str) -> String {
+    message
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || crate::events::is_chrome_format_char(ch) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .take(MAX_BANK_FAILURE_REPORT_CHARS)
+        .collect()
+}
+
 /// Persist an exit-time Banking cleanup failure for the next launch to report.
-/// Parent directories are created privately; an existing symlink or directory
-/// at the report path is refused.
+/// Parent directories are created privately; the report is opened with
+/// no-follow semantics, verified as a regular file, mode 0600 on Unix, and
+/// bounded in size.
 pub fn persist_bank_failure_report(workspace_cache_root: &Path, message: &str) -> io::Result<()> {
     validate_cache_root(workspace_cache_root)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     create_private_dir_all(workspace_cache_root)?;
     let path = bank_failure_report_path(workspace_cache_root);
-    if let Ok(metadata) = std::fs::symlink_metadata(&path) {
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "refusing to write Banking failure report through non-file {}",
-                    path.display()
-                ),
-            ));
-        }
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path)?;
+    let mut file = crate::config::open_private_truncate_file(&path)?;
     use std::io::Write;
-    file.write_all(message.as_bytes())?;
+    let bounded = sanitize_report_message(message);
+    file.write_all(bounded.as_bytes())?;
     file.sync_all()
 }
 
 /// Read and remove a persisted exit-failure report at startup. Returns `None`
-/// when no report exists; symlinked or non-file report paths fail closed.
+/// when no report exists; symlinked, non-file, or oversized reports fail closed.
 pub fn take_bank_failure_report(workspace_cache_root: &Path) -> io::Result<Option<String>> {
     let path = bank_failure_report_path(workspace_cache_root);
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to read Banking failure report from non-file {}",
-                        path.display()
-                    ),
-                ));
-            }
-        }
+    let file = match crate::config::open_private_read_file(&path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_BANK_FAILURE_REPORT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Banking failure report {} exceeds {} bytes",
+                path.display(),
+                MAX_BANK_FAILURE_REPORT_BYTES
+            ),
+        ));
     }
-    let message = std::fs::read_to_string(&path)?;
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_BANK_FAILURE_REPORT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BANK_FAILURE_REPORT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Banking failure report grew past the byte cap",
+        ));
+    }
+    let message = sanitize_report_message(&String::from_utf8_lossy(&bytes));
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

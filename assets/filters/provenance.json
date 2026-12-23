@@ -1,0 +1,18 @@
+{
+  "fetched_at": "2026-12-18",
+  "lists": [
+    {
+      "bytes": 2174604,
+      "file": "easylist.txt",
+      "sha256": "4266f4ce13041e725950ff69cb026700940c7630ac2a10f6739524906544e597",
+      "url": "https://easylist.to/easylist/easylist.txt"
+    },
+    {
+      "bytes": 1532367,
+      "file": "easyprivacy.txt",
+      "sha256": "1bfb506dbb4fc34c4664558f59aeef7e74b565d9c09bc4632efe8c9cfac31113",
+      "url": "https://easylist.to/easylist/easyprivacy.txt"
+    }
+  ],
+  "schema": 1
+}

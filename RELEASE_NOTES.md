@@ -4,6 +4,25 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.24.1 — Unreleased
+
+### Fixed
+
+- Fixed workspace/Banking lifecycle races: stale `BrowserCreated` generations and mismatched contexts are closed instead of installed; deleted workspace ids are retired monotonically and stale cleanup tombstones never remove a re-created isolated workspace; download cleanup is scoped to the affected bucket; private sessions detach their old context while active private downloads keep it; Isolated→Shared preference changes schedule old cache cleanup; stale overrides are pruned.
+- Fixed Banking lifecycle hardening: cleanup defers until pending context initialization completes, tracks in-flight DevTools creation, expires orphaned tracking, ignores stale per-attempt cleanup callbacks, purges cache after init failure, preserves bounded shutdown waits, and ignores cross-bucket/id-less untrack operations.
+- Fixed download and navigation boundaries: implicit destination selection runs on the UI thread with collision/symlink checks, segmented start failures fail closed and remove stale runtimes, popup/OpenUrlFromTab routes reject internal and script schemes, and completed-download clearing preserves ephemeral rows.
+- Hardened native bridges and overlays: console control messages require the main-frame origin, find results use per-tab owner/request auth with non-writable globals, display pickers mint authorization only after renderer acknowledgement with short single-use grants and enumeration cooldown, and notification/tooltip overlays respect active-app focus guards.
+- Hardened cache/report/log paths against symlink ancestors and TOCTOU with bounded private I/O and Windows owner-only DACLs; startup purges orphaned isolated workspace caches; SQLite worker init failures now fail startup; narrow-window toast geometry no longer clips.
+- Hardened supply chain and packaging: pinned all workflow actions and switched the filter-list workflow to the scoped `GITHUB_TOKEN`, added `assets/filters/provenance.json` and runtime filter-list SHA-256 verification, added `assets/cef-runtime.sha256` verification before staging/signing, restricted filter staging to allowlisted regular files, and made the elevated Windows uninstaller refuse reparse-point trees.
+- Kept the deferred Linux launch gate and sandbox groundwork fail-closed: Linux remains not available yet, `scripts/stage-linux.sh` still stages the `root:root` mode-`4755` `chrome-sandbox` helper and forces X11/XWayland at runtime for the future release.
+
+### Changed
+
+- Bumped the package, canonical spec, docs, and installer default version from `0.24.0` to `0.24.1`.
+- Clarified README wording that Banking app-database records are memory-only while its dedicated Chromium profile is removed on close/exit.
+
+---
+
 ## v0.24.0 — Unreleased
 
 ### Added

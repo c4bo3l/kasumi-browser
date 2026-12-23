@@ -64,6 +64,10 @@ if [ -z "$PYTHON_BIN" ]; then
 fi
 [ -n "$PYTHON_BIN" ] || fail "Python 3 is required to embed the Windows application icon"
 
+"$PYTHON_BIN" "$REPO_ROOT/scripts/verify-cef-runtime.py" \
+    --platform windows-x86_64 --root "$RELEASE_DIR" \
+    || fail "CEF runtime integrity verification failed for $RELEASE_DIR"
+
 rm -rf "$STAGING_DIR"
 mkdir -p "$STAGING_DIR/assets/icons/windows"
 
@@ -90,9 +94,19 @@ done
 cp -R "$RELEASE_DIR/locales" "$STAGING_DIR/locales"
 cp "$ICON" "$STAGING_DIR/assets/icons/windows/kasumi-browser.ico"
 
-if [ -d "$REPO_ROOT/assets/filters" ]; then
+if [ -e "$REPO_ROOT/assets/filters" ] || [ -L "$REPO_ROOT/assets/filters" ]; then
+    [ -d "$REPO_ROOT/assets/filters" ] && [ ! -L "$REPO_ROOT/assets/filters" ] \
+        || fail "refusing symlinked or non-directory filter asset root $REPO_ROOT/assets/filters"
+    while IFS= read -r -d '' entry; do
+        fail "refusing symlink or non-regular filter asset: $entry"
+    done < <(find "$REPO_ROOT/assets/filters" -mindepth 1 \( -type l -o ! -type f \) -print0)
     mkdir -p "$STAGING_DIR/assets/filters"
-    cp -R "$REPO_ROOT/assets/filters/." "$STAGING_DIR/assets/filters/"
+    for name in easylist.txt easyprivacy.txt; do
+        source_filter="$REPO_ROOT/assets/filters/$name"
+        if [ -f "$source_filter" ] && [ ! -L "$source_filter" ]; then
+            cp "$source_filter" "$STAGING_DIR/assets/filters/$name"
+        fi
+    done
 fi
 
 # Fail closed if the staged sandbox layout is incomplete. CEF's bootstrap has

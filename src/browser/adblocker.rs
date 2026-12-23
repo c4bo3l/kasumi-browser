@@ -8,8 +8,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::browser::client::new_tab_disposition;
 use crate::events::{BrowserEvent, BrowserEventSender};
@@ -47,6 +47,84 @@ const STARTER_RULES: &[&str] = &[
 /// Maximum size of an optional filter list loaded from disk.
 const MAX_FILTER_LIST_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Compile-time SHA-256 pins for the repository's shipped filter lists. The
+/// build script derives these from checked-in assets, so runtime files found
+/// beside the executable must match the exact lists the binary was built with.
+fn expected_filter_list_hash(name: &str) -> &'static str {
+    match name {
+        "easylist.txt" => env!("KASUMI_EASYLIST_SHA256"),
+        "easyprivacy.txt" => env!("KASUMI_EASYPRIVACY_SHA256"),
+        _ => "",
+    }
+}
+
+/// Lock-free UI-thread -> CEF IO-thread top-level URL snapshot. Readers load
+/// one atomic pointer and clone the immutable string; retired allocations stay
+/// owned by this snapshot and are freed only when the browser client drops.
+pub struct FirstPartyUrl {
+    current: AtomicPtr<String>,
+    allocations: Mutex<Vec<*mut String>>,
+}
+
+// SAFETY: the current pointer and every retired allocation are immutable
+// Strings; writers serialize only in `allocations` and readers never mutate.
+unsafe impl Send for FirstPartyUrl {}
+unsafe impl Sync for FirstPartyUrl {}
+
+impl FirstPartyUrl {
+    pub fn new(url: &str) -> Arc<Self> {
+        let ptr = Box::into_raw(Box::new(url.to_string()));
+        Arc::new(Self {
+            current: AtomicPtr::new(ptr),
+            allocations: Mutex::new(vec![ptr]),
+        })
+    }
+
+    pub fn store(&self, url: &str) {
+        let new = Box::into_raw(Box::new(url.to_string()));
+        let old = self.current.swap(new, Ordering::AcqRel);
+        let mut allocations = match self.allocations.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        allocations.push(new);
+        if !old.is_null() {
+            allocations.push(old);
+        }
+    }
+
+    pub fn snapshot(&self) -> String {
+        let ptr = self.current.load(Ordering::Acquire);
+        if ptr.is_null() {
+            String::new()
+        } else {
+            // SAFETY: allocations are retained until `Drop`, which cannot run
+            // while this `&self` borrow is live.
+            unsafe { (*ptr).clone() }
+        }
+    }
+}
+
+impl Drop for FirstPartyUrl {
+    fn drop(&mut self) {
+        let mut allocations = match self.allocations.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        allocations.sort_unstable();
+        allocations.dedup();
+        for ptr in allocations.drain(..) {
+            if !ptr.is_null() {
+                // SAFETY: every pointer came from Box::into_raw and is freed
+                // once when the owning snapshot is dropped.
+                unsafe {
+                    drop(Box::from_raw(ptr));
+                }
+            }
+        }
+    }
+}
+
 /// Candidate filter-list paths anchored to the executable directory and, for
 /// development builds only, the build manifest. The process working directory
 /// is never consulted, and release builds never read source-tree assets.
@@ -81,7 +159,7 @@ fn current_filter_list_candidates(name: &str) -> Vec<PathBuf> {
 /// `max_bytes + 1` bytes from that same handle so a path swap or growth after
 /// the metadata check cannot bypass the size cap.
 pub fn read_filter_list_limited(path: &Path, max_bytes: u64) -> std::io::Result<Option<String>> {
-    let file = match std::fs::File::open(path) {
+    let file = match crate::config::open_private_read_file(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -102,11 +180,24 @@ pub fn read_filter_list_limited(path: &Path, max_bytes: u64) -> std::io::Result<
 }
 
 fn load_filter_list(name: &str, filter_set: &mut FilterSet, parse_opts: ParseOptions) -> bool {
+    let expected = expected_filter_list_hash(name);
     for path in current_filter_list_candidates(name) {
         match read_filter_list_limited(&path, MAX_FILTER_LIST_BYTES) {
             Ok(Some(content)) => {
+                if expected.is_empty()
+                    || !crate::sha256::sha256_hex(content.as_bytes()).eq_ignore_ascii_case(expected)
+                {
+                    tracing::error!(
+                        "Refusing adblock filter list {}: SHA-256 does not match the pinned build manifest",
+                        path.display()
+                    );
+                    continue;
+                }
                 filter_set.add_filter_list(content, parse_opts);
-                tracing::info!("Loaded adblock filter list {}", path.display());
+                tracing::info!(
+                    "Loaded integrity-verified adblock filter list {}",
+                    path.display()
+                );
                 return true;
             }
             Ok(None) => {}
@@ -175,7 +266,7 @@ wrap_resource_request_handler! {
         event_sender: BrowserEventSender,
         engine: Arc<Engine>,
         enabled: Arc<AtomicBool>,
-        first_party_url: Arc<RwLock<String>>,
+        first_party_url: Arc<FirstPartyUrl>,
     }
 
     impl ResourceRequestHandler {
@@ -202,20 +293,10 @@ wrap_resource_request_handler! {
 
             // Third-party/domain rules must be evaluated against the top-level
             // document, not the subframe that issued the request. This callback
-            // runs on CEF's IO thread, so read the UI-thread-maintained
-            // top-level URL snapshot instead of touching browser/frame objects.
-            // Fall back to the request frame only when no snapshot is available.
-            let snapshot = match self.first_party_url.read() {
-                Ok(url) => url.clone(),
-                Err(poisoned) => poisoned.into_inner().clone(),
-            };
-            let first_party_url = if snapshot.trim().is_empty() {
-                frame
-                    .map(|f| CefString::from(&f.url()).to_string())
-                    .unwrap_or_default()
-            } else {
-                snapshot
-            };
+            // runs on CEF's IO thread, so read the lock-free UI-thread snapshot
+            // and never touch the `Frame` object from this thread.
+            let first_party_url = self.first_party_url.snapshot();
+            let _ = frame;
 
             let req_type = map_resource_type(req.resource_type());
             if !adblock_applies_to(req_type) {
@@ -249,11 +330,9 @@ wrap_resource_request_handler! {
 /// verified tab manager path as ordinary popups so no untracked CEF popup can
 /// inherit this tab's client.
 pub fn route_open_url(url: &str, disposition: WindowOpenDisposition) -> Option<(String, bool)> {
-    if url.is_empty() {
-        return None;
-    }
+    let url = crate::browser::client::validate_popup_url(url)?;
     let background = new_tab_disposition(disposition)?;
-    Some((url.to_string(), background))
+    Some((url, background))
 }
 
 wrap_request_handler! {
@@ -311,7 +390,7 @@ pub fn create_tab_request_handler(
     event_sender: BrowserEventSender,
     engine: Arc<Engine>,
     enabled: Arc<AtomicBool>,
-    first_party_url: Arc<RwLock<String>>,
+    first_party_url: Arc<FirstPartyUrl>,
 ) -> RequestHandler {
     let res_handler = TabResourceRequestHandler::new(
         tab_id,

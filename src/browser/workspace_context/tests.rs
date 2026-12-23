@@ -858,3 +858,101 @@ fn banking_cleanup_coordinator_retries_with_backoff_and_expires_missing_callback
         Some(timed_out_at + retry_delay)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_cache_ancestors_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let base = temp_cache_root("kasumi-ws-symlink");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(outside.join("workspaces")).expect("outside workspaces");
+    let cache = base.join("cache");
+    symlink(&base.join("outside"), &cache).expect("cache symlink");
+    let root = cache.join("workspaces");
+    assert!(
+        resolve_context_spec(&root, ContextBucket::Isolated(2)).is_err(),
+        "cache ancestor symlink must be rejected"
+    );
+
+    let base2 = temp_cache_root("kasumi-ws-symlink-leaf");
+    let cache2 = base2.join("cache");
+    std::fs::create_dir_all(&cache2).expect("cache dir");
+    symlink(outside.join("workspaces"), cache2.join("workspaces")).expect("workspaces symlink");
+    let root2 = cache2.join("workspaces");
+    assert!(
+        resolve_context_spec(&root2, ContextBucket::Shared).is_err(),
+        "workspaces symlink must be rejected"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&base2);
+}
+
+#[test]
+fn failure_reports_are_bounded_private_and_refuse_symlinks() {
+    let root = temp_cache_root("kasumi-bank-report");
+    persist_bank_failure_report(&root, "cleanup failed").expect("persist report");
+    let path = bank_failure_report_path(&root);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path)
+            .expect("report metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert_eq!(
+        take_bank_failure_report(&root).expect("read report"),
+        Some("cleanup failed".to_string())
+    );
+    assert!(!path.exists());
+
+    std::fs::write(&path, vec![b'x'; 16 * 1024]).expect("oversized report");
+    assert!(
+        take_bank_failure_report(&root).is_err(),
+        "oversized failure report must fail closed"
+    );
+    std::fs::remove_file(&path).expect("remove oversized report");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let target = root.join("target.txt");
+        std::fs::write(&target, b"not a report").expect("target");
+        symlink(&target, &path).expect("report symlink");
+        assert!(take_bank_failure_report(&root).is_err());
+        assert!(persist_bank_failure_report(&root, "x").is_err());
+        assert_eq!(
+            std::fs::read(&target).expect("target intact"),
+            b"not a report"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn startup_orphan_purge_removes_only_unknown_workspace_dirs() {
+    let root = temp_cache_root("kasumi-ws-orphan");
+    for dir in ["shared", "workspace-2", "workspace-9"] {
+        std::fs::create_dir_all(root.join(dir)).expect("seed dir");
+    }
+    std::fs::write(root.join("workspace-9/old.txt"), b"old").expect("seed orphan file");
+    let removed = purge_orphaned_workspace_caches(&root, &[1, 2]).expect("purge");
+    assert_eq!(removed, vec![9]);
+    assert!(root.join("shared").exists());
+    assert!(root.join("workspace-2").exists());
+    assert!(!root.join("workspace-9").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn workspace_id_high_water_prevents_reuse_after_delete_and_cleanup() {
+    let root = temp_cache_root("kasumi-ws-highwater");
+    assert_eq!(reserve_next_workspace_id(&root, &[1, 2]), Some(3));
+    assert_eq!(next_available_workspace_id(&root, &[1]), Some(4));
+    ensure_workspace_id_high_water(&root, 9);
+    assert_eq!(next_available_workspace_id(&root, &[1]), Some(9));
+    let _ = std::fs::remove_dir_all(&root);
+}
