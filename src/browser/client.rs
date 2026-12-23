@@ -7,6 +7,7 @@ use crate::browser::notifications::{
     NOTIFICATION_CLOSE_CONSOLE_PREFIX, NOTIFICATION_PERMISSION_CONSOLE_PREFIX,
     NOTIFICATION_SHOW_CONSOLE_PREFIX,
 };
+use crate::browser::workspace_context::ContextBucket;
 use crate::events::{
     normalize_permission_origin, BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine,
     DownloadInfo, DownloadState, MediaAccessPermissions, MediaPermissionCallback, PrintOptions,
@@ -86,13 +87,27 @@ pub(crate) fn trusted_notification_origin(main_frame_url: &str, _payload_origin:
 }
 
 /// Internal console control messages are accepted only when the reported
-/// console source has the same web origin as the tab's main frame. This blocks
-/// a cross-origin subframe from borrowing the main-frame origin to mint a
+/// console source matches the tab's main frame. http(s) pages compare
+/// normalized origins; file:// pages compare normalized file URLs. Empty,
+/// cross-origin, opaque, or forged sources are rejected. This blocks a
+/// cross-origin subframe from borrowing the main-frame identity to mint a
 /// notification or display-capture prompt.
 pub(crate) fn console_source_matches_main(main_frame_url: &str, source_url: &str) -> bool {
     let main = normalize_permission_origin(main_frame_url);
     let source = normalize_permission_origin(source_url);
     !main.is_empty() && main == source
+}
+
+/// Truncate a string to at most `max_bytes` UTF-8 bytes on a char boundary.
+pub(crate) fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_string();
+    }
+    let mut end = max_bytes.min(value.len());
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
 }
 
 /// Only ordinary web navigations may be opened through renderer popup routes.
@@ -239,6 +254,7 @@ wrap_life_span_handler! {
     pub struct TabLifeSpanHandler {
         tab_id: u64,
         generation: u64,
+        context_bucket: ContextBucket,
         event_sender: BrowserEventSender,
     }
 
@@ -249,6 +265,7 @@ wrap_life_span_handler! {
                     tab_id: self.tab_id,
                     browser: browser.clone(),
                     generation: self.generation,
+                    context_bucket: self.context_bucket,
                 });
             }
         }
@@ -698,6 +715,7 @@ wrap_load_handler! {
     pub struct TabLoadHandler {
         tab_id: u64,
         find_owner: u64,
+        bridge_token: Arc<AtomicU64>,
         event_sender: BrowserEventSender,
     }
 
@@ -749,32 +767,36 @@ wrap_load_handler! {
             {
                 return;
             }
+            // Rotate a per-load JS-safe bridge token and embed it in every
+            // renderer shim. Console payloads must echo this token, so a stale
+            // page or subframe cannot forge bridge messages from an earlier
+            // document load.
+            let load_token = crate::browser::find::fresh_bridge_token();
+            self.bridge_token.store(load_token, Ordering::Release);
             // Install the display-source shim on the browser's UI thread after
             // the document is ready. Doing this from a renderer context hook
             // made CEF's initial navigation fail and could re-enter V8 when
             // DevTools attached.
+            let display_shim = crate::browser::display_capture::shim_script(load_token);
             frame.execute_java_script(
-                Some(&CefString::from(
-                    crate::browser::display_capture::RENDERER_SHIM,
-                )),
+                Some(&CefString::from(display_shim.as_str())),
                 None,
                 0,
             );
             // CEF has no native Web Notification presenter. Replace the API
             // with a shim that forwards permission requests and payloads to the
             // native chrome through the same internal console channel.
+            let notification_shim = crate::browser::notifications::shim_script(load_token);
             frame.execute_java_script(
-                Some(&CefString::from(
-                    crate::browser::notifications::RENDERER_SHIM,
-                )),
+                Some(&CefString::from(notification_shim.as_str())),
                 None,
                 0,
             );
             // Install the non-destructive find highlighter with this tab's
-            // one-token owner marker. It is also re-installed by each find
-            // request, so a search typed during the initial navigation still
-            // works.
-            let find_shim = find_shim_script(self.find_owner);
+            // one-token owner marker and the current per-load bridge token. It
+            // is also re-installed by each find request, so a search typed
+            // during the initial navigation still works.
+            let find_shim = find_shim_script(self.find_owner, load_token);
             frame.execute_java_script(Some(&CefString::from(find_shim.as_str())), None, 0);
         }
     }
@@ -814,9 +836,8 @@ wrap_display_handler! {
     pub struct TabDisplayHandler {
         tab_id: u64,
         event_sender: BrowserEventSender,
+        bridge_token: Arc<AtomicU64>,
         console_limiter: Arc<ConsoleRateLimiter>,
-        address_limiter: Arc<ConsoleRateLimiter>,
-        title_limiter: Arc<ConsoleRateLimiter>,
         progress_limiter: Arc<ConsoleRateLimiter>,
     }
 
@@ -828,14 +849,15 @@ wrap_display_handler! {
             url: Option<&CefString>,
         ) {
             if let (Some(frame), Some(url)) = (frame, url) {
-                if frame.is_main() != 0 && self.address_limiter.allow_now() {
-                    let mut url_text = url.to_string();
-                    if url_text.len() > 4096 {
-                        url_text.truncate(4096);
-                    }
+                if frame.is_main() != 0 {
+                    // Address changes are never rate-limited or dropped; the
+                    // sender coalesces the latest value per tab. Truncation is
+                    // on a UTF-8 character boundary so multibyte URLs never panic.
+                    let url_text = truncate_utf8_bytes(&url.to_string(), 4096);
                     let _ = self.event_sender.send(BrowserEvent::AddressChange {
                         tab_id: self.tab_id,
                         url: url_text,
+                        sequence: 0,
                     });
                 }
             }
@@ -847,17 +869,18 @@ wrap_display_handler! {
             title: Option<&CefString>,
         ) {
             if let Some(title) = title {
-                if self.title_limiter.allow_now() {
-                    let bounded: String = title
-                        .to_string()
-                        .chars()
-                        .take(crate::events::MAX_CHROME_TEXT_CHARS)
-                        .collect();
-                    let _ = self.event_sender.send(BrowserEvent::TitleChange {
-                        tab_id: self.tab_id,
-                        title: bounded,
-                    });
-                }
+                // Title changes are never rate-limited or dropped; the sender
+                // coalesces the latest value per tab.
+                let bounded: String = title
+                    .to_string()
+                    .chars()
+                    .take(crate::events::MAX_CHROME_TEXT_CHARS)
+                    .collect();
+                let _ = self.event_sender.send(BrowserEvent::TitleChange {
+                    tab_id: self.tab_id,
+                    title: bounded,
+                    sequence: 0,
+                });
             }
         }
 
@@ -946,12 +969,30 @@ wrap_display_handler! {
                 );
                 return 1;
             }
+            let load_token = self.bridge_token.load(Ordering::Acquire);
+            let token_matches = |provided: u64| load_token != 0 && provided == load_token;
+            if is_internal && !token_matches(load_token) {
+                // No shim has been installed for the current load yet; reject
+                // bridge payloads rather than trusting a page-forged token.
+                tracing::warn!(
+                    "Ignoring internal console bridge message for tab {} before a load token was installed",
+                    self.tab_id
+                );
+                return 1;
+            }
 
             if message.starts_with(DISPLAY_MEDIA_ACK_CONSOLE_PREFIX) {
                 let Some(payload) = crate::browser::display_capture::parse_ack_message(&message)
                 else {
                     return 0;
                 };
+                if !token_matches(payload.bridge_token) {
+                    tracing::warn!(
+                        "Ignoring display-capture ack with mismatched bridge token for tab {}",
+                        self.tab_id
+                    );
+                    return 1;
+                }
                 let device_id = if payload.device_id.is_empty() {
                     None
                 } else {
@@ -969,16 +1010,21 @@ wrap_display_handler! {
             }
 
             if message.starts_with(DISPLAY_MEDIA_CONSOLE_PREFIX) {
-                let Some(token) = message.strip_prefix(DISPLAY_MEDIA_CONSOLE_PREFIX) else {
+                let Some(payload) =
+                    crate::browser::display_capture::parse_request_message(&message)
+                else {
                     return 0;
                 };
-                let token = token.trim().to_string();
-                if token.is_empty() || token.len() > 128 {
-                    return 0;
+                if !token_matches(payload.bridge_token) {
+                    tracing::warn!(
+                        "Ignoring display-capture request with mismatched bridge token for tab {}",
+                        self.tab_id
+                    );
+                    return 1;
                 }
                 let _ = self.event_sender.send(BrowserEvent::DisplayMediaPickerRequested {
                     tab_id: self.tab_id,
-                    token,
+                    token: payload.token,
                     origin: trusted_origin.clone(),
                 });
                 // This is an internal control message, not useful page logging.
@@ -989,6 +1035,13 @@ wrap_display_handler! {
                 let Some(payload) = parse_find_result(&message) else {
                     return 0;
                 };
+                if !token_matches(payload.bridge_token) {
+                    tracing::warn!(
+                        "Ignoring rich find result with mismatched bridge token for tab {}",
+                        self.tab_id
+                    );
+                    return 1;
+                }
                 let _ = self.event_sender.send(BrowserEvent::FindResultRich {
                     tab_id: self.tab_id,
                     request_id: payload.request_id,
@@ -1006,6 +1059,13 @@ wrap_display_handler! {
                 let Some(payload) = parse_permission_message(&message) else {
                     return 0;
                 };
+                if !token_matches(payload.bridge_token) {
+                    tracing::warn!(
+                        "Ignoring notification permission request with mismatched bridge token for tab {}",
+                        self.tab_id
+                    );
+                    return 1;
+                }
                 if payload.token.len() > 256 {
                     return 0;
                 }
@@ -1024,6 +1084,13 @@ wrap_display_handler! {
                 let Some(payload) = parse_show_message(&message) else {
                     return 0;
                 };
+                if !token_matches(payload.bridge_token) {
+                    tracing::warn!(
+                        "Ignoring web notification with mismatched bridge token for tab {}",
+                        self.tab_id
+                    );
+                    return 1;
+                }
                 let _ = self.event_sender.send(BrowserEvent::WebNotificationShown(
                     WebNotification {
                         id: payload.id,
@@ -1042,6 +1109,13 @@ wrap_display_handler! {
                 let Some(payload) = parse_close_message(&message) else {
                     return 0;
                 };
+                if !token_matches(payload.bridge_token) {
+                    tracing::warn!(
+                        "Ignoring notification close with mismatched bridge token for tab {}",
+                        self.tab_id
+                    );
+                    return 1;
+                }
                 let _ = self.event_sender.send(BrowserEvent::WebNotificationClosed {
                     tab_id: self.tab_id,
                     id: payload.id,
@@ -1343,6 +1417,7 @@ wrap_download_handler! {
         tab_id: u64,
         event_sender: BrowserEventSender,
         download_preferences: SharedDownloadPreferences,
+        context_bucket: ContextBucket,
     }
 
     impl DownloadHandler {
@@ -1410,6 +1485,7 @@ wrap_download_handler! {
                     suggested_name,
                     ask_where_to_save: ask,
                     directory: directory_text,
+                    context_bucket: self.context_bucket,
                     callback: (*callback).clone(),
                 })
                 .is_err()
@@ -1576,6 +1652,8 @@ pub fn create_tab_client(
     tab_id: u64,
     generation: u64,
     find_owner: u64,
+    bridge_token: Arc<AtomicU64>,
+    context_bucket: ContextBucket,
     event_sender: BrowserEventSender,
     adblock_engine: std::sync::Arc<adblock::Engine>,
     adblock_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1583,14 +1661,19 @@ pub fn create_tab_client(
     download_preferences: SharedDownloadPreferences,
     print_options_receiver: Receiver<PrintOptions>,
 ) -> Client {
-    let life_span_handler = TabLifeSpanHandler::new(tab_id, generation, event_sender.clone());
-    let load_handler = TabLoadHandler::new(tab_id, find_owner, event_sender.clone());
+    let life_span_handler =
+        TabLifeSpanHandler::new(tab_id, generation, context_bucket, event_sender.clone());
+    let load_handler = TabLoadHandler::new(
+        tab_id,
+        find_owner,
+        Arc::clone(&bridge_token),
+        event_sender.clone(),
+    );
     let display_handler = TabDisplayHandler::new(
         tab_id,
         event_sender.clone(),
+        bridge_token,
         Arc::new(ConsoleRateLimiter::new()),
-        Arc::new(ConsoleRateLimiter::with_limit(PAGE_EVENTS_PER_SECOND)),
-        Arc::new(ConsoleRateLimiter::with_limit(PAGE_EVENTS_PER_SECOND)),
         Arc::new(ConsoleRateLimiter::with_limit(PAGE_EVENTS_PER_SECOND)),
     );
     let find_handler = TabFindHandler::new(tab_id, event_sender.clone());
@@ -1599,8 +1682,12 @@ pub fn create_tab_client(
     let permission_handler = TabPermissionHandler::new(tab_id, event_sender.clone());
     let print_handler =
         super::print::create_print_handler(tab_id, event_sender.clone(), print_options_receiver);
-    let download_handler =
-        TabDownloadHandler::new(tab_id, event_sender.clone(), download_preferences);
+    let download_handler = TabDownloadHandler::new(
+        tab_id,
+        event_sender.clone(),
+        download_preferences,
+        context_bucket,
+    );
     let request_handler = super::adblocker::create_tab_request_handler(
         tab_id,
         event_sender,

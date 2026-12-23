@@ -169,7 +169,6 @@ fn permission_origins_reject_non_http_and_opaque_values() {
     for invalid in [
         "",
         "null",
-        "file:///tmp/x",
         "javascript:alert(1)",
         "data:text/html,hi",
         "blob:https://example.com/uuid",
@@ -183,6 +182,19 @@ fn permission_origins_reject_non_http_and_opaque_values() {
             "{invalid:?} must not become a permission origin"
         );
     }
+}
+
+#[test]
+fn file_permission_origins_normalize_to_a_stable_file_url_without_query_or_fragment() {
+    assert_eq!(
+        normalize_permission_origin("file:///tmp/page.html?token=1#hash"),
+        "file:///tmp/page.html"
+    );
+    assert_eq!(
+        normalize_permission_origin("file:///tmp/page.html"),
+        "file:///tmp/page.html"
+    );
+    assert_eq!(normalize_permission_origin("file://"), "");
 }
 
 #[test]
@@ -212,6 +224,161 @@ fn chrome_text_sanitizer_strips_controls_and_bidi_format_characters() {
     assert_eq!(sanitized, "Safe gnp.exe  line  x ");
     assert!(!sanitized.chars().any(
         |ch| ch.is_control() || matches!(ch, '\u{202E}' | '\u{202C}' | '\u{2066}' | '\u{2069}')
+    ));
+}
+
+#[test]
+fn chrome_text_sanitizer_caps_length_at_max_chars() {
+    use super::MAX_CHROME_TEXT_CHARS;
+    let raw = format!("{}\u{202E}tail", "é".repeat(MAX_CHROME_TEXT_CHARS + 500));
+    let sanitized = sanitize_chrome_text(&raw);
+    assert_eq!(sanitized.chars().count(), MAX_CHROME_TEXT_CHARS);
+    assert!(!sanitized.contains('\u{202E}'));
+    let exact = "x".repeat(MAX_CHROME_TEXT_CHARS);
+    assert_eq!(
+        sanitize_chrome_text(&exact).chars().count(),
+        MAX_CHROME_TEXT_CHARS
+    );
+}
+
+#[test]
+fn address_and_title_events_are_not_droppable_or_rate_limited() {
+    assert!(!BrowserEvent::AddressChange {
+        tab_id: 1,
+        url: "https://example.com/".to_string(),
+        sequence: 0,
+    }
+    .is_droppable_page_event());
+    assert!(!BrowserEvent::TitleChange {
+        tab_id: 1,
+        title: "Example".to_string(),
+        sequence: 0,
+    }
+    .is_droppable_page_event());
+    for cosmetic in [
+        BrowserEvent::LoadingProgressChange {
+            tab_id: 1,
+            progress: 0.5,
+        },
+        BrowserEvent::RequestBlocked { tab_id: 1 },
+        BrowserEvent::FaviconUrlChanged {
+            tab_id: 1,
+            urls: vec!["https://example.com/favicon.ico".to_string()],
+        },
+    ] {
+        assert!(cosmetic.is_droppable_page_event());
+    }
+}
+
+#[test]
+fn page_event_backlog_caps_only_cosmetic_events() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let sender = BrowserEventSender::new(tx, || {});
+    let cap = 4096usize;
+    for index in 0..cap {
+        sender
+            .send(BrowserEvent::RequestBlocked {
+                tab_id: index as u64,
+            })
+            .expect("queue cosmetic event");
+    }
+    assert_eq!(rx.len(), cap);
+    // Cosmetic events at the cap are dropped.
+    sender
+        .send(BrowserEvent::RequestBlocked { tab_id: 99999 })
+        .expect("drop cosmetic event");
+    assert_eq!(rx.len(), cap);
+
+    // Address/title are never dropped even at the backlog cap; they coalesce.
+    sender
+        .send(BrowserEvent::AddressChange {
+            tab_id: 7,
+            url: "https://first.example/".to_string(),
+            sequence: 0,
+        })
+        .expect("coalesce address");
+    sender
+        .send(BrowserEvent::AddressChange {
+            tab_id: 7,
+            url: "https://final.example/".to_string(),
+            sequence: 0,
+        })
+        .expect("coalesce final address");
+    sender
+        .send(BrowserEvent::TitleChange {
+            tab_id: 7,
+            title: "Final".to_string(),
+            sequence: 0,
+        })
+        .expect("coalesce title");
+    assert_eq!(rx.len(), cap, "coalesced events stay out of the channel");
+    assert_eq!(sender.coalesced_len(), 2);
+    let drained = sender.drain_coalesced_page_events();
+    assert_eq!(drained.len(), 2);
+    match &drained[0] {
+        BrowserEvent::AddressChange { tab_id, url, .. } => {
+            assert_eq!(*tab_id, 7);
+            assert_eq!(url, "https://final.example/");
+        }
+        other => panic!("expected address event, got {other:?}"),
+    }
+    match &drained[1] {
+        BrowserEvent::TitleChange { tab_id, title, .. } => {
+            assert_eq!(*tab_id, 7);
+            assert_eq!(title, "Final");
+        }
+        other => panic!("expected title event, got {other:?}"),
+    }
+    assert_eq!(sender.coalesced_len(), 0);
+}
+
+#[test]
+fn coalescing_slots_are_bounded_and_overflow_falls_back_to_channel() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let sender = BrowserEventSender::new(tx, || {});
+    for tab_id in 0..super::MAX_COALESCED_PAGE_TABS as u64 {
+        sender
+            .send(BrowserEvent::AddressChange {
+                tab_id,
+                url: format!("https://example.com/{tab_id}"),
+                sequence: 0,
+            })
+            .expect("coalesce address");
+    }
+    assert_eq!(sender.coalesced_len(), super::MAX_COALESCED_PAGE_TABS);
+    // Existing tabs still coalesce to the latest value.
+    sender
+        .send(BrowserEvent::AddressChange {
+            tab_id: 0,
+            url: "https://example.com/updated".to_string(),
+            sequence: 0,
+        })
+        .expect("update existing tab");
+    assert_eq!(sender.coalesced_len(), super::MAX_COALESCED_PAGE_TABS);
+    assert!(rx.is_empty());
+
+    // A new tab beyond the bound is never dropped: it falls back to the
+    // reliable channel instead of growing the coalescing map.
+    sender
+        .send(BrowserEvent::AddressChange {
+            tab_id: 999_999,
+            url: "https://example.com/overflow".to_string(),
+            sequence: 0,
+        })
+        .expect("overflow event sent through channel");
+    assert_eq!(rx.len(), 1);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(BrowserEvent::AddressChange {
+            tab_id: 999_999,
+            ..
+        })
+    ));
+    let drained = sender.drain_coalesced_page_events();
+    assert_eq!(drained.len(), super::MAX_COALESCED_PAGE_TABS);
+    assert!(matches!(
+        drained.iter().find(|event| matches!(event, BrowserEvent::AddressChange { tab_id: 0, .. })),
+        Some(BrowserEvent::AddressChange { url, .. }) if url == "https://example.com/updated"
     ));
 }
 

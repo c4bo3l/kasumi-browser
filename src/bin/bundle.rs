@@ -1,12 +1,24 @@
 include!("../sha256.rs");
 
-/// Verify every pinned macOS CEF framework runtime file before code signing.
-fn verify_bundled_cef_framework(
-    framework_dir: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    const MANIFEST: &str = include_str!("../../assets/cef-runtime.sha256");
-    let mut verified = 0usize;
-    for line in MANIFEST.lines() {
+fn validate_manifest_relative_path(relative: &str) -> Result<(), String> {
+    if relative.is_empty() || relative.starts_with('/') || relative.contains('\\') {
+        return Err(format!("invalid CEF runtime manifest path {relative:?}"));
+    }
+    if relative
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(format!(
+            "un-normalized or escaping CEF runtime manifest path {relative:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_macos_manifest(manifest: &str) -> Result<Vec<(String, String)>, String> {
+    let mut entries = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in manifest.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -17,38 +29,195 @@ fn verify_bundled_cef_framework(
         else {
             return Err("malformed CEF runtime manifest entry".into());
         };
+        if expected.len() != 64 || !expected.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid CEF runtime manifest SHA-256 for {relative}"
+            ));
+        }
+        validate_manifest_relative_path(relative)?;
         if platform != "macos-x86_64" {
             continue;
         }
+        if !seen.insert(relative.to_string()) {
+            return Err(format!(
+                "duplicate CEF runtime manifest entry for {relative}"
+            ));
+        }
+        entries.push((relative.to_string(), expected.to_ascii_lowercase()));
+    }
+    if entries.is_empty() {
+        return Err("no pinned macOS CEF runtime entries were verified".into());
+    }
+    Ok(entries)
+}
+
+fn collect_bundled_framework_tree(
+    framework_dir: &std::path::Path,
+) -> Result<
+    (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    ),
+    String,
+> {
+    fn visit(
+        dir: &std::path::Path,
+        prefix: &str,
+        files: &mut std::collections::BTreeSet<String>,
+        dirs: &mut std::collections::BTreeSet<String>,
+    ) -> Result<(), String> {
+        let entries = std::fs::read_dir(dir).map_err(|error| {
+            format!(
+                "cannot read CEF framework directory {}: {error}",
+                dir.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "cannot read entry in CEF framework directory {}: {error}",
+                    dir.display()
+                )
+            })?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(format!(
+                    "non-UTF-8 entry name in CEF framework directory {}",
+                    dir.display()
+                ));
+            };
+            let path = entry.path();
+            let relative = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                format!(
+                    "cannot inspect bundled CEF runtime entry {}: {error}",
+                    path.display()
+                )
+            })?;
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink in bundled CEF framework tree: {}",
+                    path.display()
+                ));
+            }
+            if metadata.is_dir() {
+                if prefix.is_empty() && name == "_CodeSignature" {
+                    continue;
+                }
+                dirs.insert(relative.clone());
+                visit(&path, &relative, files, dirs)?;
+            } else if metadata.is_file() {
+                if name == ".DS_Store" {
+                    continue;
+                }
+                files.insert(relative);
+            } else {
+                return Err(format!(
+                    "refusing non-regular bundled CEF runtime entry {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = std::collections::BTreeSet::new();
+    let mut dirs = std::collections::BTreeSet::new();
+    visit(framework_dir, "", &mut files, &mut dirs)?;
+    Ok((files, dirs))
+}
+
+fn verify_framework_tree(
+    framework_dir: &std::path::Path,
+    entries: &[(String, String)],
+) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(framework_dir).map_err(|error| {
+        format!(
+            "missing bundled CEF framework directory {}: {error}",
+            framework_dir.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!(
+            "refusing symlinked or non-directory bundled CEF framework {}",
+            framework_dir.display()
+        ));
+    }
+
+    let mut expected_files = std::collections::BTreeSet::new();
+    let mut expected_dirs = std::collections::BTreeSet::new();
+    for (relative, _) in entries {
+        validate_manifest_relative_path(relative)?;
+        expected_files.insert(relative.clone());
+        let parts: Vec<&str> = relative.split('/').collect();
+        for depth in 1..parts.len() {
+            expected_dirs.insert(parts[..depth].join("/"));
+        }
+    }
+
+    let (actual_files, actual_dirs) = collect_bundled_framework_tree(framework_dir)?;
+    if let Some(extra) = actual_files.difference(&expected_files).next() {
+        return Err(format!(
+            "unlisted bundled CEF runtime file {} under {}",
+            extra,
+            framework_dir.display()
+        ));
+    }
+    if let Some(missing) = expected_files.difference(&actual_files).next() {
+        return Err(format!(
+            "missing bundled CEF runtime file {} under {}",
+            missing,
+            framework_dir.display()
+        ));
+    }
+    if let Some(extra_dir) = actual_dirs.difference(&expected_dirs).next() {
+        return Err(format!(
+            "unexpected bundled CEF framework directory {} under {}",
+            extra_dir,
+            framework_dir.display()
+        ));
+    }
+
+    for (relative, expected) in entries {
         let path = framework_dir.join(relative);
-        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+        let bytes = std::fs::read(&path).map_err(|error| {
             format!(
                 "missing bundled CEF runtime file {}: {error}",
                 path.display()
             )
         })?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(format!(
-                "refusing symlink or non-regular bundled CEF runtime file {}",
-                path.display()
-            )
-            .into());
-        }
-        let bytes = std::fs::read(&path)?;
         let actual = sha256_hex(&bytes);
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(format!(
                 "bundled CEF runtime file {} SHA-256 {actual} does not match pinned {expected}",
                 path.display()
-            )
-            .into());
+            ));
         }
-        verified += 1;
-    }
-    if verified == 0 {
-        return Err("no pinned macOS CEF runtime entries were verified".into());
     }
     Ok(())
+}
+
+fn verify_framework_manifest(
+    framework_dir: &std::path::Path,
+    manifest: &str,
+) -> Result<usize, String> {
+    let entries = parse_macos_manifest(manifest)?;
+    verify_framework_tree(framework_dir, &entries)?;
+    Ok(entries.len())
+}
+
+/// Verify every pinned macOS CEF framework runtime file before code signing.
+fn verify_bundled_cef_framework(
+    framework_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const MANIFEST: &str = include_str!("../../assets/cef-runtime.sha256");
+    verify_framework_manifest(framework_dir, MANIFEST)
+        .map(|_| ())
+        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
 }
 
 /// Parse the package version at compile time so the bundle can never drift

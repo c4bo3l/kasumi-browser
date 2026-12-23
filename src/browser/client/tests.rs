@@ -134,6 +134,43 @@ fn console_internal_bridge_requires_same_main_frame_origin() {
         "https://chat.example/room",
         ""
     ));
+    // file:// pages compare normalized file URLs, not empty opaque origins.
+    assert!(console_source_matches_main(
+        "file:///tmp/probe.html",
+        "file:///tmp/probe.html?ignored=1#frag"
+    ));
+    assert!(!console_source_matches_main(
+        "file:///tmp/probe.html",
+        "file:///tmp/other.html"
+    ));
+    assert!(!console_source_matches_main("file:///tmp/probe.html", ""));
+    assert!(!console_source_matches_main(
+        "file:///tmp/probe.html",
+        "https://evil.example/"
+    ));
+    // Forged/opaque/injected sources are rejected for http(s) too.
+    assert!(!console_source_matches_main("about:blank", "about:blank"));
+    assert!(!console_source_matches_main(
+        "https://chat.example/",
+        "javascript:alert(1)"
+    ));
+}
+
+#[test]
+fn utf8_truncation_never_panics_on_multibyte_boundaries() {
+    let text = "é".repeat(3000); // 2 bytes per char, 6000 bytes
+    let truncated = super::truncate_utf8_bytes(&text, 4096);
+    assert!(truncated.len() <= 4096);
+    assert_eq!(truncated.len(), 4096);
+    assert!(truncated.chars().all(|ch| ch == 'é'));
+    let emoji = "😀".repeat(1500); // 4 bytes per char
+    let truncated = super::truncate_utf8_bytes(&emoji, 4095);
+    assert!(truncated.len() <= 4095);
+    assert_eq!(truncated.len(), 4092);
+    assert_eq!(super::truncate_utf8_bytes("short", 4096), "short");
+    assert_eq!(super::truncate_utf8_bytes("😀", 1), "");
+    assert_eq!(super::truncate_utf8_bytes("é", 1), "");
+    assert_eq!(super::truncate_utf8_bytes("aé", 2), "a");
 }
 
 #[test]

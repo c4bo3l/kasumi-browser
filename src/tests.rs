@@ -809,6 +809,138 @@ fn fatal_startup_log_appends_under_runtime_data_dir() {
 }
 
 #[test]
+fn workspace_profile_root_is_the_single_cache_profile_parent() {
+    let data_dir = std::path::PathBuf::from("/tmp/kasumi-profile-data");
+    let profile_root = super::workspace_profile_root(&data_dir);
+    assert_eq!(profile_root, data_dir.join("cache"));
+    // Context profile paths are direct children of this root.
+    assert_eq!(
+        profile_root.join("shared").parent(),
+        Some(profile_root.as_path())
+    );
+    let lib = include_str!("lib.rs");
+    let helper_pos = lib
+        .find("workspace_profile_root(&data_dir)")
+        .expect("run derives profile root from helper");
+    let migration_pos = lib
+        .find("migrate_legacy_workspace_layout(&cache_dir)")
+        .expect("run migrates legacy layout");
+    let init_pos = lib.find("cef::initialize(").expect("initialize call");
+    assert!(
+        migration_pos < init_pos,
+        "legacy profile migration must run before cef::initialize"
+    );
+    assert!(
+        helper_pos < init_pos,
+        "profile root helper must be used before cef::initialize"
+    );
+    assert!(
+        !lib.contains("data_dir.join(\"cache\").join(\"workspaces\")"),
+        "nested legacy workspace profile root must not remain"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn debug_data_dir_override_is_validated_and_absolute_only() {
+    let fixture =
+        std::env::temp_dir().join(format!("kasumi-debug-data-dir-{}", std::process::id()));
+    let fixture_text = fixture.to_string_lossy().into_owned();
+    assert_eq!(
+        super::debug_data_dir_override(
+            |name| (name == "KASUMI_DATA_DIR").then(|| fixture_text.clone())
+        ),
+        Some(fixture.clone())
+    );
+    for invalid in [
+        "",
+        "   ",
+        "relative/data",
+        "/tmp/bad\0path",
+        &"x".repeat(5000),
+    ] {
+        assert_eq!(
+            super::debug_data_dir_override(|name| {
+                (name == "KASUMI_DATA_DIR").then(|| invalid.to_string())
+            }),
+            None,
+            "override accepted invalid value {invalid:?}"
+        );
+    }
+    assert_eq!(
+        super::debug_data_dir_override(|_| None),
+        None,
+        "missing override must fall through to the normal resolver"
+    );
+    #[cfg(unix)]
+    {
+        let base =
+            super::create_private_temp_dir("kasumi-debug-data-symlink").expect("fixture base");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&base, &link).expect("data symlink");
+        let link_text = link.to_string_lossy().into_owned();
+        assert_eq!(
+            super::debug_data_dir_override(|name| {
+                (name == "KASUMI_DATA_DIR").then(|| link_text.clone())
+            }),
+            None,
+            "symlinked debug override must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[test]
+fn fatal_startup_log_is_private_bounded_and_refuses_symlinks() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let fixture = std::env::temp_dir().join(format!(
+        "kasumi-fatal-log-hardening-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&fixture).expect("fixture");
+    let log_path = fixture.join(super::FATAL_STARTUP_LOG_FILE);
+
+    let oversized = "é".repeat(4000);
+    super::append_fatal_startup_log(&fixture, &oversized).expect("append bounded log");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&log_path)
+            .expect("log metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "fatal startup log must be owner-only");
+    }
+    let contents = std::fs::read_to_string(&log_path).expect("log readable");
+    let line = contents.lines().next().expect("bounded line");
+    assert_eq!(
+        line.chars().count(),
+        2048,
+        "message must be bounded to 2048 chars"
+    );
+    assert!(line.starts_with('é'));
+
+    #[cfg(unix)]
+    {
+        let log = fixture.join("target.log");
+        std::fs::write(&log, b"untouched").expect("symlink target");
+        std::fs::remove_file(&log_path).expect("remove real log");
+        std::os::unix::fs::symlink(&log, &log_path).expect("symlink log");
+        assert!(
+            super::append_fatal_startup_log(&fixture, "must not follow").is_err(),
+            "symlinked fatal log must be refused"
+        );
+        assert_eq!(std::fs::read(&log).expect("target intact"), b"untouched");
+        std::fs::remove_file(&log_path).expect("remove symlink");
+    }
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[test]
 fn cef_entry_points_receive_windows_sandbox_info_after_validation() {
     let lib = include_str!("lib.rs");
     let validate_pos = lib

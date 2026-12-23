@@ -5,8 +5,8 @@
 # root-owned mode-4755 `chrome-sandbox` helper beside the executable. This
 # script copies the release executable, the explicit CEF runtime list (the
 # release directory also contains build artifacts that must not be staged),
-# optional SwiftShader/Vulkan runtime files, locales, and optional filter
-# lists into the staging directory, then sets the staged `chrome-sandbox`
+# required manifest-pinned SwiftShader/Vulkan runtime files, locales, and
+# optional filter lists into the staging directory, then sets the staged `chrome-sandbox`
 # owner to `root:root` and mode to `4755` via root or sudo, and verifies the
 # metadata with `stat` before succeeding. Any missing artifact, sudo failure,
 # or metadata mismatch exits nonzero.
@@ -29,6 +29,7 @@ fail() {
 BINARY="$RELEASE_DIR/kasumi-browser"
 [ -f "$BINARY" ] || fail "missing Linux executable: $BINARY (run cargo build --release first)"
 [ -x "$BINARY" ] || fail "Linux executable is not executable: $BINARY"
+[ ! -L "$BINARY" ] || fail "refusing symlinked Linux executable: $BINARY"
 
 for required in \
     libcef.so \
@@ -37,10 +38,15 @@ for required in \
     v8_context_snapshot.bin \
     chrome_100_percent.pak \
     chrome_200_percent.pak \
-    resources.pak; do
+    resources.pak \
+    libvk_swiftshader.so \
+    libvulkan.so.1 \
+    vk_swiftshader_icd.json; do
     [ -f "$RELEASE_DIR/$required" ] || fail "missing CEF runtime artifact: $RELEASE_DIR/$required"
+    [ ! -L "$RELEASE_DIR/$required" ] || fail "refusing symlinked CEF runtime artifact: $RELEASE_DIR/$required"
 done
 [ -d "$RELEASE_DIR/locales" ] || fail "missing CEF locales directory: $RELEASE_DIR/locales"
+[ ! -L "$RELEASE_DIR/locales" ] || fail "refusing symlinked CEF locales directory: $RELEASE_DIR/locales"
 
 python3 "$REPO_ROOT/scripts/verify-cef-runtime.py" \
     --platform linux-x86_64 --root "$RELEASE_DIR" \
@@ -57,22 +63,31 @@ for runtime in \
     v8_context_snapshot.bin \
     chrome_100_percent.pak \
     chrome_200_percent.pak \
-    resources.pak; do
-    cp "$RELEASE_DIR/$runtime" "$STAGING_DIR/"
-done
-cp -R "$RELEASE_DIR/locales" "$STAGING_DIR/locales"
-
-# Optional pinned SwiftShader/Vulkan graphics runtime files when present in
-# the CEF distribution. These are not required for the sandbox layout and are
-# covered by the pinned runtime manifest.
-for optional in \
+    resources.pak \
     libvk_swiftshader.so \
     libvulkan.so.1 \
     vk_swiftshader_icd.json; do
-    if [ -f "$RELEASE_DIR/$optional" ]; then
-        cp "$RELEASE_DIR/$optional" "$STAGING_DIR/"
-    fi
+    cp "$RELEASE_DIR/$runtime" "$STAGING_DIR/$runtime" \
+        || fail "failed to stage CEF runtime file: $RELEASE_DIR/$runtime"
 done
+
+# Copy each verified locale file individually; never recursively copy the
+# locales directory. The manifest verifier above already rejected symlinks,
+# ancestors, unlisted/extra files, and ambiguous flattened candidates.
+mkdir -p "$STAGING_DIR/locales"
+bad_locale="$(find "$RELEASE_DIR/locales" -mindepth 1 \( -type l -o ! -type f \) -print -quit)" \
+    || fail "could not inspect CEF locales directory: $RELEASE_DIR/locales"
+[ -z "$bad_locale" ] || fail "refusing symlink or non-regular CEF locale entry: $bad_locale"
+while IFS= read -r -d '' locale_file; do
+    cp "$locale_file" "$STAGING_DIR/locales/${locale_file##*/}" \
+        || fail "failed to stage CEF locale file: $locale_file"
+done < <(find "$RELEASE_DIR/locales" -mindepth 1 -maxdepth 1 -type f -print0)
+
+# Verify the staged flattened layout as well so only manifest-pinned files
+# were copied into the CEF-owned runtime/locales sets.
+python3 "$REPO_ROOT/scripts/verify-cef-runtime.py" \
+    --platform linux-x86_64 --root "$STAGING_DIR" \
+    || fail "staged CEF runtime integrity verification failed for $STAGING_DIR"
 
 if [ -e "$REPO_ROOT/assets/filters" ] || [ -L "$REPO_ROOT/assets/filters" ]; then
     [ -d "$REPO_ROOT/assets/filters" ] && [ ! -L "$REPO_ROOT/assets/filters" ] \
@@ -114,7 +129,10 @@ for required in \
     v8_context_snapshot.bin \
     chrome_100_percent.pak \
     chrome_200_percent.pak \
-    resources.pak; do
+    resources.pak \
+    libvk_swiftshader.so \
+    libvulkan.so.1 \
+    vk_swiftshader_icd.json; do
     [ -s "$STAGING_DIR/$required" ] || fail "staging is missing $required in $STAGING_DIR"
 done
 [ -d "$STAGING_DIR/locales" ] || fail "staging is missing locales in $STAGING_DIR"

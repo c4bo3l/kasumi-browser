@@ -552,11 +552,7 @@ impl BrowserPreferences {
     }
 }
 
-/// Create a directory tree, applying private `0700` permissions only to the
-/// directory components this call actually creates. Existing components are
-/// never chmodded: a path may legitimately sit under a shared parent such as
-/// `/tmp`, and tightening that parent would break the rest of the system.
-pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+fn validate_directory_path_syntax(path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -569,32 +565,130 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
             "refusing a directory path containing a NUL byte",
         ));
     }
-    if let Ok(metadata) = std::fs::symlink_metadata(path) {
-        if metadata.file_type().is_symlink() {
-            return Err(io::Error::new(
+    Ok(())
+}
+
+/// Validate that `target` stays inside the application-owned `owned_root`
+/// directory chain and that no existing component from `owned_root` down to
+/// `target` (inclusive) is a symlink or non-directory. Legitimate OS parents
+/// above `owned_root` (for example `/tmp` or `/var` on macOS) are deliberately
+/// not inspected here.
+pub fn validate_owned_chain(owned_root: &Path, target: &Path) -> io::Result<()> {
+    validate_directory_path_syntax(owned_root)?;
+    validate_directory_path_syntax(target)?;
+    if !owned_root.is_absolute() || !target.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "owned directory paths must be absolute",
+        ));
+    }
+    let relative = target.strip_prefix(owned_root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is not inside owned root {}",
+                target.display(),
+                owned_root.display()
+            ),
+        )
+    })?;
+
+    let check = |path: &Path| -> io::Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("refusing symlinked directory path {}", path.display()),
-            ));
-        }
-        if !metadata.is_dir() {
-            return Err(io::Error::new(
+                format!("symlinked owned directory component {}", path.display()),
+            )),
+            Ok(metadata) if !metadata.is_dir() => Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("{} exists and is not a directory", path.display()),
-            ));
+            )),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    };
+
+    check(owned_root)?;
+    let mut current = owned_root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                current.push(part);
+                check(&current)?;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("ambiguous owned directory path {}", target.display()),
+                ));
+            }
         }
     }
+    Ok(())
+}
+
+/// Create `target` below `owned_root` while validating the whole owned chain
+/// before and after creation. Use this for workspace/cache paths where every
+/// component from the owned root must be a real directory.
+pub fn create_private_dir_all_owned(owned_root: &Path, target: &Path) -> io::Result<()> {
+    validate_owned_chain(owned_root, target)?;
+    create_private_dir_all(target)?;
+    validate_owned_chain(owned_root, target)
+}
+
+/// Create a directory tree, applying private `0700` permissions only to the
+/// directory components this call actually creates. Existing components are
+/// never chmodded: a path may legitimately sit under a shared parent such as
+/// `/tmp`, and tightening that parent would break the rest of the system.
+///
+/// The final path component must never be a symlink. Pre-existing OS parent
+/// symlinks that resolve to directories (for example `/tmp` on macOS) are
+/// permitted for general callers; callers that own a root chain must use
+/// [`create_private_dir_all_owned`] / [`validate_owned_chain`] instead.
+pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    validate_directory_path_syntax(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlinked directory path {}", path.display()),
+                ));
+            }
+            if !metadata.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a directory", path.display()),
+                ));
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
     let mut missing = Vec::new();
     let mut current = path.to_path_buf();
     loop {
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to traverse symlinked directory ancestor {}",
-                        current.display()
-                    ),
-                ));
+                // Permit a pre-existing OS parent symlink only when it resolves
+                // to a directory; owned-root callers validate their own chain.
+                match std::fs::metadata(&current) {
+                    Ok(target) if target.is_dir() => break,
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing symlinked directory ancestor {} that is not a directory",
+                                current.display()
+                            ),
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             Ok(metadata) if metadata.is_dir() => break,
             Ok(_) => {

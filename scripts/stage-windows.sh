@@ -26,9 +26,11 @@ fail() {
 
 BOOTSTRAP="$RELEASE_DIR/bootstrap.exe"
 [ -f "$BOOTSTRAP" ] || fail "missing CEF bootstrap executable: $BOOTSTRAP (cef-dll-sys copies bootstrap.exe into the release dir during the build)"
+[ ! -L "$BOOTSTRAP" ] || fail "refusing symlinked CEF bootstrap executable: $BOOTSTRAP"
 
 CLIENT_DLL="$RELEASE_DIR/kasumi-browser.dll"
 [ -f "$CLIENT_DLL" ] || fail "missing Windows client DLL: $CLIENT_DLL (copy kasumi_browser_client.dll to kasumi-browser.dll after building)"
+[ ! -L "$CLIENT_DLL" ] || fail "refusing symlinked Windows client DLL: $CLIENT_DLL"
 
 for required in \
     libcef.dll \
@@ -44,8 +46,10 @@ for required in \
     vk_swiftshader_icd.json \
     dxcompiler.dll; do
     [ -f "$RELEASE_DIR/$required" ] || fail "missing CEF runtime artifact: $RELEASE_DIR/$required"
+    [ ! -L "$RELEASE_DIR/$required" ] || fail "refusing symlinked CEF runtime artifact: $RELEASE_DIR/$required"
 done
 [ -d "$RELEASE_DIR/locales" ] || fail "missing CEF locales directory: $RELEASE_DIR/locales"
+[ ! -L "$RELEASE_DIR/locales" ] || fail "refusing symlinked CEF locales directory: $RELEASE_DIR/locales"
 
 ICON="$REPO_ROOT/assets/icons/windows/kasumi-browser.ico"
 [ -f "$ICON" ] || fail "missing Windows application icon: $ICON"
@@ -72,10 +76,12 @@ rm -rf "$STAGING_DIR"
 mkdir -p "$STAGING_DIR/assets/icons/windows"
 
 # The bootstrap loads the sibling DLL matching its own executable stem.
-cp "$BOOTSTRAP" "$STAGING_DIR/kasumi-browser.exe"
+cp "$BOOTSTRAP" "$STAGING_DIR/kasumi-browser.exe" \
+    || fail "failed to stage CEF bootstrap executable: $BOOTSTRAP"
 "$PYTHON_BIN" "$ICON_PATCHER" --target "$STAGING_DIR/kasumi-browser.exe" --icon "$ICON" \
     || fail "failed to embed the Kasumi icon into the staged bootstrap executable"
-cp "$CLIENT_DLL" "$STAGING_DIR/kasumi-browser.dll"
+cp "$CLIENT_DLL" "$STAGING_DIR/kasumi-browser.dll" \
+    || fail "failed to stage Windows client DLL: $CLIENT_DLL"
 for runtime in \
     libcef.dll \
     chrome_elf.dll \
@@ -89,10 +95,24 @@ for runtime in \
     vk_swiftshader.dll \
     vk_swiftshader_icd.json \
     dxcompiler.dll; do
-    cp "$RELEASE_DIR/$runtime" "$STAGING_DIR/"
+    cp "$RELEASE_DIR/$runtime" "$STAGING_DIR/$runtime" \
+        || fail "failed to stage CEF runtime file: $RELEASE_DIR/$runtime"
 done
-cp -R "$RELEASE_DIR/locales" "$STAGING_DIR/locales"
-cp "$ICON" "$STAGING_DIR/assets/icons/windows/kasumi-browser.ico"
+
+# Copy each verified locale file individually; never recursively copy the
+# locales directory. The manifest verifier above already rejected symlinks,
+# ancestors, unlisted/extra files, and ambiguous flattened candidates.
+mkdir -p "$STAGING_DIR/locales"
+bad_locale="$(find "$RELEASE_DIR/locales" -mindepth 1 \( -type l -o ! -type f \) -print -quit)" \
+    || fail "could not inspect CEF locales directory: $RELEASE_DIR/locales"
+[ -z "$bad_locale" ] || fail "refusing symlink or non-regular CEF locale entry: $bad_locale"
+while IFS= read -r -d '' locale_file; do
+    cp "$locale_file" "$STAGING_DIR/locales/${locale_file##*/}" \
+        || fail "failed to stage CEF locale file: $locale_file"
+done < <(find "$RELEASE_DIR/locales" -mindepth 1 -maxdepth 1 -type f -print0)
+
+cp "$ICON" "$STAGING_DIR/assets/icons/windows/kasumi-browser.ico" \
+    || fail "failed to stage Windows application icon: $ICON"
 
 if [ -e "$REPO_ROOT/assets/filters" ] || [ -L "$REPO_ROOT/assets/filters" ]; then
     [ -d "$REPO_ROOT/assets/filters" ] && [ ! -L "$REPO_ROOT/assets/filters" ] \

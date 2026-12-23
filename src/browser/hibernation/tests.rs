@@ -1,14 +1,15 @@
 use super::{
-    browser_close_applies_to_tab, browser_created_should_install, browser_created_spawn_matches,
-    browser_identity_matches, cef_window_bounds, closed_tab_from,
-    consume_desktop_capture_authorization, fallback_favicon_url, idle_timeout_for_pressure,
-    insertion_index, is_blank_navigation_url, is_critical_pressure, merge_print_defaults,
-    needs_initial_navigation, next_navigation_retry_delay, normalize_workspace_selection,
-    pinned_insert_index, preferred_favicon_url, ram_pressure, record_media_permission,
-    record_site_permission_decision, remembered_permission_decision, restore_insert_index,
-    should_hibernate_tab, should_sync_omnibox, take_pending_permission, BrowserSpawnMode,
-    DesktopCaptureAuthorization, FindResultSnapshot, ParallelRuntime, ParallelSegment,
-    PendingMediaPermission, Tab, TabManager, TabState,
+    browser_close_applies_to_tab, browser_created_installs_captured_bucket,
+    browser_created_should_install, browser_created_spawn_matches, browser_identity_matches,
+    cef_window_bounds, closed_tab_from, consume_desktop_capture_authorization,
+    fallback_favicon_url, idle_timeout_for_pressure, insertion_index, is_blank_navigation_url,
+    is_critical_pressure, merge_print_defaults, needs_initial_navigation,
+    next_navigation_retry_delay, normalize_workspace_selection, pinned_insert_index,
+    preferred_favicon_url, ram_pressure, record_media_permission, record_site_permission_decision,
+    remembered_permission_decision, restore_insert_index, should_hibernate_tab,
+    should_sync_omnibox, take_pending_permission, BrowserSpawnMode, DesktopCaptureAuthorization,
+    FindResultSnapshot, ParallelRuntime, ParallelSegment, PendingMediaPermission, Tab, TabManager,
+    TabState,
 };
 use crate::browser::parallel_download::SegmentRange;
 use crate::browser::workspace_context::{
@@ -382,6 +383,7 @@ fn committed_navigation_discards_permission_callback() {
     manager.handle_browser_event(BrowserEvent::AddressChange {
         tab_id: 1,
         url: "https://meet.example/call".to_string(),
+        sequence: 0,
     });
 
     assert_permission_discarded(&manager, &callback);
@@ -647,6 +649,7 @@ fn terminal_downloads_queue_native_notifications_once() {
         vec![],
     );
 
+    manager.tab_context_buckets.insert(1, ContextBucket::Shared);
     manager.record_download(test_download_info(DownloadState::InProgress), None);
     assert!(manager.consume_download_notifications().is_empty());
 
@@ -1709,10 +1712,12 @@ fn incognito_navigation_and_snapshots_never_emit_history_writes() {
     manager.handle_browser_event(BrowserEvent::AddressChange {
         tab_id: private_id,
         url: "https://secret.example/path".to_string(),
+        sequence: 0,
     });
     manager.handle_browser_event(BrowserEvent::TitleChange {
         tab_id: private_id,
         title: "Secret title".to_string(),
+        sequence: 0,
     });
     manager.sync_session();
 
@@ -2082,6 +2087,7 @@ fn display_picker_only_authorizes_after_script_delivery_and_clears_on_lifecycle(
     manager.handle_browser_event(BrowserEvent::AddressChange {
         tab_id: 7,
         url: "https://chat.example/room".to_string(),
+        sequence: 0,
     });
     assert!(manager.desktop_capture_authorizations.is_empty());
 
@@ -2256,12 +2262,12 @@ fn browser_created_and_closed_identity_checks_are_strict() {
 
     let mut manager = permission_test_manager();
     add_permission_test_tab(&mut manager, 7);
-    manager.pending_browser_closes.insert(77);
+    manager.pending_browser_closes.insert(77, Instant::now());
     manager.handle_browser_event(BrowserEvent::BrowserClosed {
         tab_id: 7,
         browser_id: Some(99),
     });
-    assert!(manager.pending_browser_closes.contains(&77));
+    assert!(manager.pending_browser_closes.contains_key(&77));
     manager.handle_browser_event(BrowserEvent::BrowserClosed {
         tab_id: 7,
         browser_id: Some(77),
@@ -2303,6 +2309,7 @@ fn pending_browser_spawns_are_purged_on_close_hibernate_and_shutdown() {
         .send(BrowserEvent::TitleChange {
             tab_id: first,
             title: "Late title".to_string(),
+            sequence: 0,
         })
         .expect("queue late title");
     let _ = manager.pump_events();
@@ -2615,10 +2622,12 @@ fn title_changes_coalesce_into_history_title_updates() {
     manager.handle_browser_event(BrowserEvent::TitleChange {
         tab_id,
         title: "Loading".to_string(),
+        sequence: 0,
     });
     manager.handle_browser_event(BrowserEvent::TitleChange {
         tab_id,
         title: "Final".to_string(),
+        sequence: 0,
     });
     let before_tick = drain_db_commands(&mut db_rx);
     assert!(before_tick.iter().all(|command| !matches!(
@@ -2764,6 +2773,7 @@ fn title_ingestion_sanitizes_control_and_bidi_text() {
     manager.handle_browser_event(BrowserEvent::TitleChange {
         tab_id: 7,
         title: "Doc\u{202E}txt.exe\u{202C}\nLine".to_string(),
+        sequence: 0,
     });
     let title = manager
         .tabs
@@ -2812,7 +2822,7 @@ fn stale_browser_closed_does_not_discard_newer_browser_prompts() {
 
     let mut manager = permission_test_manager();
     add_permission_test_tab(&mut manager, 7);
-    manager.pending_browser_closes.insert(77);
+    manager.pending_browser_closes.insert(77, Instant::now());
     let callback = add_pending_permission(&mut manager, 30, 7);
     manager.handle_browser_event(BrowserEvent::BrowserClosed {
         tab_id: 7,
@@ -2820,34 +2830,173 @@ fn stale_browser_closed_does_not_discard_newer_browser_prompts() {
     });
     // An id-less close must not pop an unrelated pending close entry, but can
     // still discard stale prompts once no live browser identifier exists.
-    assert!(manager.pending_browser_closes.contains(&77));
+    assert!(manager.pending_browser_closes.contains_key(&77));
     assert_eq!(manager.pending_browser_closes(), 1);
     assert_permission_discarded(&manager, &callback);
 }
 
+fn seed_pending_display_ack(
+    manager: &mut TabManager,
+    token: &str,
+    tab_id: u64,
+    device_id: &str,
+    origin: &str,
+    expires_at: Instant,
+) {
+    manager.pending_display_media_acks.insert(
+        token.to_string(),
+        super::PendingDisplayMediaAck {
+            tab_id,
+            origin: origin.to_string(),
+            device_id: device_id.to_string(),
+            audio_requested: false,
+            expires_at,
+        },
+    );
+}
+
 #[test]
-fn successful_picker_selection_grants_origin_bound_authorization() {
+fn display_picker_ack_grants_origin_bound_authorization() {
     let mut manager = permission_test_manager();
     add_permission_test_tab(&mut manager, 7);
-    manager.apply_display_picker_result(7, Some("screen:1:0"), true);
+    let future = Instant::now() + Duration::from_secs(30);
+    seed_pending_display_ack(
+        &mut manager,
+        "tok-ok",
+        7,
+        "screen:1:0",
+        "https://chat.example",
+        future,
+    );
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerAcknowledged {
+        tab_id: 7,
+        token: "tok-ok".to_string(),
+        device_id: Some("screen:1:0".to_string()),
+        audio_requested: false,
+    });
     let authorization = manager
         .desktop_capture_authorizations
         .get(&7)
-        .expect("authorization granted after successful delivery");
+        .expect("authorization granted after acknowledgement");
     assert_eq!(authorization.origin, "https://chat.example");
     assert_eq!(authorization.remaining, 1);
 
-    manager.apply_display_picker_result(7, Some("screen:1:0"), false);
-    assert!(manager.desktop_capture_authorizations.is_empty());
-    manager.apply_display_picker_result(7, Some("screen:1:0"), true);
-    manager.apply_display_picker_result(7, None, true);
+    // Audio fallback acknowledgement grants the bounded two-request budget.
+    manager.desktop_capture_authorizations.clear();
+    seed_pending_display_ack(
+        &mut manager,
+        "tok-audio",
+        7,
+        "screen:1:0",
+        "https://chat.example",
+        future,
+    );
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerAcknowledged {
+        tab_id: 7,
+        token: "tok-audio".to_string(),
+        device_id: Some("screen:1:0".to_string()),
+        audio_requested: true,
+    });
+    assert_eq!(
+        manager
+            .desktop_capture_authorizations
+            .get(&7)
+            .map(|a| a.remaining),
+        Some(2)
+    );
+
+    // Unmatched token, device mismatch, tab mismatch, expired ack, changed
+    // origin, and hibernated tab must never grant authorization.
+    manager.desktop_capture_authorizations.clear();
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerAcknowledged {
+        tab_id: 7,
+        token: "unknown".to_string(),
+        device_id: Some("screen:1:0".to_string()),
+        audio_requested: false,
+    });
     assert!(manager.desktop_capture_authorizations.is_empty());
 
-    manager.apply_display_picker_result(7, Some("screen:1:0"), true);
+    seed_pending_display_ack(
+        &mut manager,
+        "tok-device",
+        7,
+        "screen:1:0",
+        "https://chat.example",
+        future,
+    );
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerAcknowledged {
+        tab_id: 7,
+        token: "tok-device".to_string(),
+        device_id: Some("screen:2:0".to_string()),
+        audio_requested: false,
+    });
+    assert!(manager.desktop_capture_authorizations.is_empty());
+
+    seed_pending_display_ack(
+        &mut manager,
+        "tok-tab",
+        8,
+        "screen:1:0",
+        "https://chat.example",
+        future,
+    );
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerAcknowledged {
+        tab_id: 7,
+        token: "tok-tab".to_string(),
+        device_id: Some("screen:1:0".to_string()),
+        audio_requested: false,
+    });
+    assert!(manager.desktop_capture_authorizations.is_empty());
+
+    seed_pending_display_ack(
+        &mut manager,
+        "tok-expired",
+        7,
+        "screen:1:0",
+        "https://chat.example",
+        Instant::now() - Duration::from_secs(1),
+    );
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerAcknowledged {
+        tab_id: 7,
+        token: "tok-expired".to_string(),
+        device_id: Some("screen:1:0".to_string()),
+        audio_requested: false,
+    });
+    assert!(manager.desktop_capture_authorizations.is_empty());
+
+    seed_pending_display_ack(
+        &mut manager,
+        "tok-origin",
+        7,
+        "screen:1:0",
+        "https://other.example",
+        future,
+    );
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerAcknowledged {
+        tab_id: 7,
+        token: "tok-origin".to_string(),
+        device_id: Some("screen:1:0".to_string()),
+        audio_requested: false,
+    });
+    assert!(manager.desktop_capture_authorizations.is_empty());
+
+    seed_pending_display_ack(
+        &mut manager,
+        "tok-hibernated",
+        7,
+        "screen:1:0",
+        "https://chat.example",
+        future,
+    );
     if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 7) {
         tab.state = TabState::Hibernated;
     }
-    manager.apply_display_picker_result(7, Some("screen:1:0"), true);
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerAcknowledged {
+        tab_id: 7,
+        token: "tok-hibernated".to_string(),
+        device_id: Some("screen:1:0".to_string()),
+        audio_requested: false,
+    });
     assert!(manager.desktop_capture_authorizations.is_empty());
 }
 
@@ -3076,6 +3225,10 @@ fn install_parallel_test_download(
 ) {
     let mut info = test_download_info_with_id(id, DownloadState::InProgress);
     info.engine = DownloadEngine::Parallel;
+    manager
+        .tab_context_buckets
+        .entry(info.tab_id)
+        .or_insert(ContextBucket::Shared);
     manager.record_download(info, None);
     let mut runtime = test_parallel_runtime(
         1,
@@ -3993,7 +4146,7 @@ fn deleting_isolated_workspace_rehomes_tabs_and_removes_cache_dir_and_override()
         .insert(background_id, ContextBucket::Isolated(2));
     manager.pending_browser_spawns.clear();
     // Simulate a closing browser so isolated cleanup must be deferred.
-    manager.pending_browser_closes.insert(77);
+    manager.pending_browser_closes.insert(77, Instant::now());
     manager
         .pending_browser_close_buckets
         .insert(77, ContextBucket::Isolated(2));
@@ -4105,7 +4258,7 @@ fn deleted_workspace_context_cleanup_waits_for_live_browser_close_and_download()
     manager
         .tab_context_buckets
         .insert(live_tab, ContextBucket::Isolated(2));
-    manager.pending_browser_closes.insert(77);
+    manager.pending_browser_closes.insert(77, Instant::now());
     manager
         .pending_browser_close_buckets
         .insert(77, ContextBucket::Isolated(2));
@@ -4538,7 +4691,8 @@ fn banking_exit_failure_persists_report_and_fails_closed_next_launch() {
     assert!(root.join("workspace-2/keep.txt").is_file());
 
     // Next launch surfaces the persisted failure report, purges stale Bank
-    // residue, preserves a valid workspace-2 bucket, and removes orphan dirs.
+    // residue, purges a stale workspace-2 isolated cache for the now-Shared
+    // workspace, and preserves the Shared bucket.
     let mut restarted = bank_test_manager_with_workspaces(
         root.clone(),
         vec![
@@ -4565,7 +4719,10 @@ fn banking_exit_failure_persists_report_and_fails_closed_next_launch() {
     assert!(!root.join("bank").exists());
     assert!(!report_path.exists());
     assert!(root.join("shared/keep.txt").is_file());
-    assert!(root.join("workspace-2/keep.txt").is_file());
+    assert!(
+        !root.join("workspace-2").exists(),
+        "stale isolated cache for a Shared workspace must be purged at startup"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -5467,10 +5624,12 @@ fn banking_navigation_titles_and_downloads_never_emit_sqlite_writes() {
     manager.handle_browser_event(BrowserEvent::AddressChange {
         tab_id: bank_tab_id,
         url: "https://bank.example/account".to_string(),
+        sequence: 0,
     });
     manager.handle_browser_event(BrowserEvent::TitleChange {
         tab_id: bank_tab_id,
         title: "Bank Account".to_string(),
+        sequence: 0,
     });
     let mut download = test_download_info_with_id(700, DownloadState::InProgress);
     download.tab_id = bank_tab_id;
@@ -5787,6 +5946,825 @@ fn create_workspace_skips_leftover_cache_dirs_and_retired_ids() {
         .expect("second created workspace");
     assert_eq!(second_id, 4, "deleted workspace id must remain retired");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pending_browser_close_and_create_tracking_expire_and_requeue_active_tab() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 5);
+    manager.active_tab_id = Some(5);
+    manager
+        .pending_browser_closes
+        .insert(77, Instant::now() - Duration::from_secs(60));
+    manager
+        .pending_browser_close_buckets
+        .insert(77, ContextBucket::Isolated(2));
+    manager.pending_browser_closes.insert(78, Instant::now());
+    manager
+        .tab_bridge_tokens
+        .insert(5, Arc::new(std::sync::atomic::AtomicU64::new(42)));
+    manager.pending_browser_create_info.insert(
+        9,
+        super::PendingBrowserCreate {
+            tab_id: 5,
+            bucket: ContextBucket::Shared,
+            since: Instant::now() - Duration::from_secs(60),
+        },
+    );
+    manager.pending_browser_creates = 1;
+    manager.tab_active_spawn_generation.insert(5, 9);
+    manager.tab_context_buckets.insert(5, ContextBucket::Shared);
+    manager.pending_browser_spawns.clear();
+
+    manager.expire_orphaned_bank_tracking(Instant::now());
+
+    assert!(!manager.pending_browser_closes.contains_key(&77));
+    assert!(!manager.pending_browser_close_buckets.contains_key(&77));
+    assert!(
+        manager.pending_browser_closes.contains_key(&78),
+        "fresh pending closes must remain tracked"
+    );
+    assert!(manager.pending_browser_create_info.is_empty());
+    assert_eq!(manager.pending_browser_creates, 0);
+    assert!(!manager.tab_active_spawn_generation.contains_key(&5));
+    assert!(!manager.tab_context_buckets.contains_key(&5));
+    assert!(
+        manager
+            .pending_browser_spawns
+            .iter()
+            .any(|(tab_id, _, _)| *tab_id == 5),
+        "expired active creation must requeue the still-active tab"
+    );
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn bank_context_in_use_includes_pending_close_buckets() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    assert!(!manager.bank_context_in_use());
+    manager.bank_pending_creates = 0;
+    manager
+        .pending_browser_close_buckets
+        .insert(91, ContextBucket::Bank);
+    assert!(
+        manager.bank_context_in_use(),
+        "pending Bank close must keep Banking context in use"
+    );
+    manager.pending_browser_close_buckets.clear();
+    assert!(!manager.bank_context_in_use());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn record_bank_context_failure_removes_bank_cache_dir() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    assert!(root.join("bank").exists());
+    manager.record_bank_context_failure("lockdown failed".to_string(), Instant::now());
+    assert!(!root.join("bank").exists());
+    assert!(manager
+        .workspace_contexts
+        .get(ContextBucket::Bank)
+        .is_none());
+    assert!(matches!(
+        manager.bank_context_state,
+        super::BankContextState::Failed { .. }
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fail_incomplete_bank_cleanup_on_exit_handles_pending_context_branch() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    manager.bank_cleanup_requested = true;
+    assert!(manager.bank_cleanup_pending());
+    let message = manager
+        .fail_incomplete_bank_cleanup_on_exit()
+        .expect("pending cleanup context reports exit failure");
+    assert!(message.contains("pending context initialization"));
+    assert!(!manager.bank_cleanup_pending());
+    assert_eq!(manager.bank_exit_failure(), Some(message.as_str()));
+    assert_eq!(
+        manager.bank_context_state,
+        super::BankContextState::Uninitialized
+    );
+    let report = crate::browser::workspace_context::bank_failure_report_path(&root);
+    assert!(report.is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repeated_bank_cleanup_deferral_keeps_pending_state() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    seed_bank_cache_dir(&root);
+    let tab_id = add_bank_test_tab(&mut manager);
+    manager.bank_context_state = super::BankContextState::Pending {
+        token: 11,
+        since: Instant::now(),
+    };
+    manager.start_bank_cleanup(Instant::now());
+    assert!(manager.bank_cleanup_requested);
+    assert!(manager.bank_cleanup.is_none());
+    assert!(manager.bank_cleanup_pending());
+
+    // A second request while the context stays pending remains deferred and
+    // does not drop the pending flag or start a job early.
+    manager.start_bank_cleanup(Instant::now());
+    assert!(manager.bank_cleanup_requested);
+    assert!(manager.bank_cleanup.is_none());
+    assert!(manager.bank_cleanup_pending());
+    let _ = manager.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+    let _ = tab_id;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn expire_orphaned_bank_tracking_expires_seeded_stale_devtools_and_live_entries() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let tab_id = add_bank_test_tab(&mut manager);
+    let stale = Instant::now() - super::BANK_TRACKING_STALE_TIMEOUT - Duration::from_secs(1);
+    manager.bank_pending_devtools_creates.insert(tab_id, stale);
+    manager.bank_live_browsers.insert(404);
+    manager.bank_tracking_since.insert(404, stale);
+    manager.bank_main_browsers.insert(tab_id, 404);
+    manager.expire_orphaned_bank_tracking(Instant::now());
+    assert!(!manager.bank_pending_devtools_creates.contains_key(&tab_id));
+    assert!(!manager.bank_live_browsers.contains(&404));
+    assert!(manager.bank_main_browsers.is_empty());
+    assert!(!manager.bank_tracking_since.contains_key(&404));
+
+    // Fresh tracking is retained.
+    let fresh_tab = add_bank_test_tab(&mut manager);
+    manager
+        .bank_pending_devtools_creates
+        .insert(fresh_tab, Instant::now());
+    manager.expire_orphaned_bank_tracking(Instant::now());
+    assert!(manager
+        .bank_pending_devtools_creates
+        .contains_key(&fresh_tab));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn find_auth_rejects_wrong_token_and_accepts_matching() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 1);
+    manager.find_results.insert(
+        1,
+        FindResultSnapshot {
+            count: 1,
+            active_ordinal: 0,
+            final_update: false,
+            request_id: 5,
+            advanced: true,
+            pending: false,
+        },
+    );
+    manager.find_auth.insert(1, (5, 99));
+    let mut snippets = vec![FindSnippet {
+        ordinal: 1,
+        before: "a".to_string(),
+        matched: "b".to_string(),
+        after: "c".to_string(),
+        heading: String::new(),
+        href: String::new(),
+        line: "l".to_string(),
+        sentence: "s".to_string(),
+        term_index: 0,
+    }];
+    manager.handle_browser_event(BrowserEvent::FindResultRich {
+        tab_id: 1,
+        request_id: 5,
+        auth: 100,
+        count: 1,
+        active_ordinal: 1,
+        snippets: snippets.clone(),
+        error: String::new(),
+        cleared: false,
+    });
+    assert!(
+        !manager.find_snippets.contains_key(&1),
+        "wrong auth token must be ignored"
+    );
+    manager.handle_browser_event(BrowserEvent::FindResultRich {
+        tab_id: 1,
+        request_id: 5,
+        auth: 99,
+        count: 2,
+        active_ordinal: 1,
+        snippets: std::mem::take(&mut snippets),
+        error: String::new(),
+        cleared: false,
+    });
+    assert!(manager.find_snippets.contains_key(&1));
+    assert_eq!(
+        manager.find_results.get(&1).map(|result| result.count),
+        Some(2)
+    );
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn display_picker_enumeration_cooldown_suppresses_rapid_requests() {
+    let mut manager = permission_test_manager();
+    let tab_id = manager.create_tab(None, true);
+    manager.tabs.iter_mut().for_each(|tab| tab.browser = None);
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerRequested {
+        tab_id,
+        token: "kdm-1".to_string(),
+        origin: "https://example.com".to_string(),
+    });
+    assert!(manager
+        .display_picker_last_enumeration
+        .contains_key(&tab_id));
+    // Clear any pending picker state so the second request is rejected solely
+    // by the enumeration cooldown.
+    manager.pending_display_media_pickers.clear();
+    manager.pending_display_media_queue.clear();
+    manager.handle_browser_event(BrowserEvent::DisplayMediaPickerRequested {
+        tab_id,
+        token: "kdm-2".to_string(),
+        origin: "https://example.com".to_string(),
+    });
+    assert!(
+        !manager.pending_display_media_pickers.contains_key("kdm-2"),
+        "rapid enumeration inside cooldown must be ignored"
+    );
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn pending_display_ack_cleanup_on_close_and_rehome() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 1);
+    let future = Instant::now() + Duration::from_secs(30);
+    manager.pending_display_media_acks.insert(
+        "ack-close".to_string(),
+        super::PendingDisplayMediaAck {
+            tab_id: 1,
+            origin: "https://chat.example".to_string(),
+            device_id: "screen:1:0".to_string(),
+            audio_requested: false,
+            expires_at: future,
+        },
+    );
+    manager.close_tab(1);
+    assert!(
+        manager.pending_display_media_acks.is_empty(),
+        "closing a tab must discard its pending display acks"
+    );
+
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 1);
+    manager.workspaces.push(Workspace {
+        id: 2,
+        name: "Work".to_string(),
+        icon: WorkspaceIcon::Code,
+        color: WorkspaceColor::Green,
+        storage_mode: Some(WorkspaceStorageMode::Isolated),
+        is_default: false,
+        is_active: false,
+    });
+    manager
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    manager.tab_context_buckets.insert(1, ContextBucket::Shared);
+    manager.pending_display_media_acks.insert(
+        "ack-rehome".to_string(),
+        super::PendingDisplayMediaAck {
+            tab_id: 1,
+            origin: "https://chat.example".to_string(),
+            device_id: "screen:1:0".to_string(),
+            audio_requested: false,
+            expires_at: future,
+        },
+    );
+    manager.move_tab_to_workspace(1, 2);
+    assert!(
+        manager.pending_display_media_acks.is_empty(),
+        "rehoming across buckets must discard pending display acks"
+    );
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn handler_popup_and_view_source_events_validate_schemes() {
+    let mut manager = permission_test_manager();
+    let tab_id = manager.create_tab(Some("https://example.com".to_string()), true);
+    let before = manager.tabs.len();
+    manager.handle_browser_event(BrowserEvent::NewWindow {
+        url: "javascript:alert(1)".to_string(),
+    });
+    manager.handle_browser_event(BrowserEvent::NewWindow {
+        url: "file:///tmp/x".to_string(),
+    });
+    manager.handle_browser_event(BrowserEvent::OpenUrlFromTab {
+        tab_id,
+        url: "data:text/html,hi".to_string(),
+        background: false,
+    });
+    manager.handle_browser_event(BrowserEvent::ViewSource {
+        tab_id,
+        url: "javascript:alert(1)".to_string(),
+    });
+    manager.handle_browser_event(BrowserEvent::ViewSource {
+        tab_id,
+        url: "data:text/html,hi".to_string(),
+    });
+    assert_eq!(manager.tabs.len(), before);
+    manager.handle_browser_event(BrowserEvent::ViewSource {
+        tab_id,
+        url: "https://example.com".to_string(),
+    });
+    assert_eq!(manager.tabs.len(), before + 1);
+    assert!(manager
+        .tabs
+        .iter()
+        .any(|tab| tab.url == "view-source:https://example.com"));
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn coalesced_address_title_flush_marks_session_sync_pending_and_save_session() {
+    let (mut manager, mut db_rx, normal_tab_id) = test_manager_with_storage();
+    // Prevent the watchdog tick from spawning a real CEF browser in this unit test.
+    manager.pending_browser_spawns.clear();
+    manager.pending_navigation_checks.clear();
+    let _ = drain_db_commands(&mut db_rx);
+    manager
+        .event_sender
+        .send(BrowserEvent::AddressChange {
+            tab_id: normal_tab_id,
+            url: "https://final.example/page".to_string(),
+            sequence: 0,
+        })
+        .expect("queue address");
+    manager
+        .event_sender
+        .send(BrowserEvent::TitleChange {
+            tab_id: normal_tab_id,
+            title: "Final title".to_string(),
+            sequence: 0,
+        })
+        .expect("queue title");
+    manager.pump_events();
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == normal_tab_id)
+        .expect("tab");
+    assert_eq!(tab.url, "https://final.example/page");
+    assert_eq!(tab.title, "Final title");
+    assert!(manager.session_sync_pending);
+    manager.sys = None;
+    manager.last_ram_check = Instant::now() + Duration::from_secs(60);
+    manager.last_tick = Instant::now() - crate::config::TAB_WATCHDOG_TICK_INTERVAL;
+    let _ = manager.tick();
+    assert!(!manager.session_sync_pending);
+    let commands = drain_db_commands(&mut db_rx);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, DbCommand::SaveSession { tabs } if tabs.iter().any(|tab| tab.url == "https://final.example/page" && tab.title == "Final title"))),
+        "coalesced address/title must reach SaveSession: {commands:?}"
+    );
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn download_record_keeps_captured_bucket_after_tab_closed_and_fails_closed_without_one() {
+    let (mut manager, mut db_rx, _tab_id) = test_manager_with_storage();
+    manager.pending_browser_spawns.clear();
+    let root = manager.workspace_cache_root.clone();
+    let _ = drain_db_commands(&mut db_rx);
+    let mut info = test_download_info_with_id(61, DownloadState::InProgress);
+    info.tab_id = 404;
+    manager
+        .download_context_buckets
+        .insert(61, ContextBucket::Isolated(2));
+    manager.record_download(info, None);
+    assert_eq!(
+        manager.download_context_buckets.get(&61),
+        Some(&ContextBucket::Isolated(2)),
+        "captured originating bucket must not be overwritten with Shared"
+    );
+
+    let mut orphan = test_download_info_with_id(62, DownloadState::InProgress);
+    orphan.tab_id = 405;
+    assert!(!manager.record_download(orphan, None));
+    assert!(
+        !manager.download_context_buckets.contains_key(&62),
+        "download without a captured bucket or live tab must fail closed"
+    );
+    assert!(
+        manager.download_snapshot(62).is_none(),
+        "rejected active download must not be inserted"
+    );
+    let commands = drain_db_commands(&mut db_rx);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, DbCommand::SaveDownload { item } if item.id == 62)),
+        "rejected active download must not be persisted: {commands:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pre_cef_hygiene_failure_skips_startup_cache_mutation() {
+    let root = test_workspace_cache_root();
+    std::fs::create_dir_all(root.join("workspace-9")).expect("seed orphan workspace dir");
+    std::fs::create_dir_all(root.join("bank")).expect("seed bank cache dir");
+    std::fs::write(root.join("bank/Cookies"), b"bank-data").expect("seed bank file");
+    let report_path = crate::browser::workspace_context::bank_failure_report_path(&root);
+    std::fs::write(&report_path, b"previous cleanup failure").expect("seed report");
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut manager = TabManager::new_with_initial_hygiene_failure(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        root.clone(),
+        Some("pre-CEF legacy migration failed".to_string()),
+        &BrowserPreferences::default(),
+        vec![Workspace::default_workspace()],
+        vec![],
+    );
+    assert!(manager.workspace_cache_hygiene_failure.is_some());
+    assert!(
+        !root.join(".workspace-id-high-water").exists(),
+        "floor must not be written after pre-CEF hygiene failure"
+    );
+    assert!(
+        root.join("workspace-9").exists(),
+        "orphan purge must be skipped after pre-CEF hygiene failure"
+    );
+    assert!(
+        root.join("bank/Cookies").is_file(),
+        "bank startup purge must be skipped after pre-CEF hygiene failure"
+    );
+    assert!(
+        report_path.is_file(),
+        "bank failure report must not be consumed after pre-CEF hygiene failure"
+    );
+    assert!(manager
+        .resolve_workspace_context(ContextBucket::Shared)
+        .is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn new_banking_workspace_refuses_when_cache_hygiene_failed() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    manager.record_workspace_cache_hygiene_failure("legacy profile migration failed".to_string());
+    manager.new_banking_workspace();
+    assert!(
+        !manager
+            .workspaces
+            .iter()
+            .any(|workspace| Workspace::is_bank_id(workspace.id)),
+        "hygiene failure must block creating a Banking workspace"
+    );
+    assert!(manager.tabs.is_empty());
+    assert!(manager.pending_browser_spawns.is_empty());
+    let toasts = manager.consume_bank_toasts();
+    assert!(toasts.iter().any(|(kind, title, message)| {
+        *kind == ToastKind::Error
+            && title == "Banking unavailable"
+            && message.contains("legacy profile migration failed")
+    }));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn older_channel_fallback_address_cannot_overwrite_newer_coalesced_value() {
+    let (mut manager, mut db_rx, tab_id) = test_manager_with_storage();
+    manager.pending_browser_spawns.clear();
+    manager.pending_navigation_checks.clear();
+    let _ = drain_db_commands(&mut db_rx);
+    let sender = manager.event_sender.clone();
+    // Fill one capped pump batch with cosmetic events so the fallback event
+    // sits beyond the 2048-event per-pump channel batch.
+    for index in 0..2048u64 {
+        sender
+            .send(BrowserEvent::RequestBlocked {
+                tab_id: 900_000 + index,
+            })
+            .expect("queue cosmetic backlog");
+    }
+    // Fill the bounded coalescing slots to force the next new-tab address to
+    // fall back to the reliable channel.
+    for index in 0..crate::events::MAX_COALESCED_PAGE_TABS as u64 {
+        sender
+            .send(BrowserEvent::AddressChange {
+                tab_id: 100_000 + index,
+                url: format!("https://slot.example/{index}"),
+                sequence: 0,
+            })
+            .expect("fill coalescing slots");
+    }
+    sender
+        .send(BrowserEvent::AddressChange {
+            tab_id,
+            url: "https://older-fallback.example/".to_string(),
+            sequence: 0,
+        })
+        .expect("queue channel-fallback address");
+    // Free the coalescing slots (discarding unrelated drained events), then
+    // send a newer coalesced address for the same tab.
+    let drained = sender.drain_coalesced_page_events();
+    assert_eq!(drained.len(), crate::events::MAX_COALESCED_PAGE_TABS);
+    drop(drained);
+    sender
+        .send(BrowserEvent::AddressChange {
+            tab_id,
+            url: "https://newer-coalesced.example/".to_string(),
+            sequence: 0,
+        })
+        .expect("queue newer coalesced address");
+
+    // First pump processes the capped cosmetic batch and then the newer
+    // coalesced value; the older fallback remains queued.
+    manager.pump_events();
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.as_str()),
+        Some("https://newer-coalesced.example/")
+    );
+    // Second pump applies the older fallback event, which must be ignored by
+    // sender sequence ordering.
+    manager.pump_events();
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.as_str()),
+        Some("https://newer-coalesced.example/")
+    );
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn startup_purge_keeps_only_currently_isolated_cache_dirs() {
+    let root = test_workspace_cache_root();
+    for dir in ["workspace-2", "workspace-3"] {
+        std::fs::create_dir_all(root.join(dir)).expect("seed cache");
+        std::fs::write(root.join(dir).join("Cookies"), b"stale").expect("seed file");
+    }
+    let mut prefs = BrowserPreferences::default();
+    prefs
+        .workspace_storage_overrides
+        .insert(3, WorkspaceStorageMode::Isolated);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let manager = TabManager::new(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        root.clone(),
+        &prefs,
+        vec![
+            Workspace::default_workspace(),
+            Workspace {
+                id: 2,
+                name: "Shared".to_string(),
+                icon: WorkspaceIcon::Code,
+                color: WorkspaceColor::Green,
+                storage_mode: Some(WorkspaceStorageMode::Shared),
+                is_default: false,
+                is_active: false,
+            },
+            Workspace {
+                id: 3,
+                name: "Isolated".to_string(),
+                icon: WorkspaceIcon::Code,
+                color: WorkspaceColor::Blue,
+                storage_mode: Some(WorkspaceStorageMode::Isolated),
+                is_default: false,
+                is_active: false,
+            },
+        ],
+        vec![],
+    );
+    assert!(
+        !root.join("workspace-2").exists(),
+        "stale isolated cache for a Shared workspace must be purged"
+    );
+    assert!(
+        root.join("workspace-3/Cookies").is_file(),
+        "currently Isolated workspace cache must be retained"
+    );
+    assert!(manager.workspace_cache_hygiene_failure.is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn workspace_cache_hygiene_failure_blocks_persistent_and_bank_spawns() {
+    let mut manager = permission_test_manager();
+    let root = manager.workspace_cache_root.clone();
+    manager.record_workspace_cache_hygiene_failure("legacy migration failed".to_string());
+    assert!(manager.workspace_cache_hygiene_failure.is_some());
+    assert!(manager
+        .resolve_workspace_context(ContextBucket::Shared)
+        .is_err());
+    assert!(manager
+        .resolve_workspace_context(ContextBucket::Isolated(2))
+        .is_err());
+    assert!(manager.create_bank_context(Instant::now()).is_err());
+    // The combined failure message keeps both startup and recorded reasons.
+    manager.record_workspace_cache_hygiene_failure("second failure".to_string());
+    let combined = manager
+        .workspace_cache_hygiene_failure
+        .as_deref()
+        .unwrap_or_default();
+    assert!(combined.contains("legacy migration failed"));
+    assert!(combined.contains("second failure"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn close_all_browsers_captures_open_buckets_before_clearing() {
+    let mut manager = permission_test_manager();
+    manager
+        .tab_context_buckets
+        .insert(7, ContextBucket::Isolated(2));
+    manager.tab_context_buckets.insert(8, ContextBucket::Bank);
+    let captured = manager.capture_open_tab_buckets();
+    assert_eq!(captured.get(&7), Some(&ContextBucket::Isolated(2)));
+    assert_eq!(captured.get(&8), Some(&ContextBucket::Bank));
+    assert!(
+        manager.tab_context_buckets.is_empty(),
+        "live tracking map is cleared after capture"
+    );
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn browser_created_uses_captured_spawn_bucket_not_live_preferences() {
+    assert!(browser_created_installs_captured_bucket(
+        true,
+        Some(7),
+        7,
+        ContextBucket::Isolated(2),
+        Some(ContextBucket::Isolated(2)),
+    ));
+    assert!(
+        !browser_created_installs_captured_bucket(
+            true,
+            Some(8),
+            7,
+            ContextBucket::Isolated(2),
+            Some(ContextBucket::Isolated(2)),
+        ),
+        "superseded generation must not install"
+    );
+    assert!(
+        !browser_created_installs_captured_bucket(
+            true,
+            Some(7),
+            7,
+            ContextBucket::Isolated(2),
+            Some(ContextBucket::Shared),
+        ),
+        "tab tracked bucket mismatch must reject the captured creation"
+    );
+    assert!(!browser_created_installs_captured_bucket(
+        false,
+        Some(7),
+        7,
+        ContextBucket::Shared,
+        Some(ContextBucket::Shared),
+    ));
+}
+
+#[test]
+fn cancel_scheduled_requests_cancels_all_started_and_skips_missing() {
+    let mut canceled = Vec::new();
+    super::cancel_scheduled_requests(vec![Some(4), None, Some(9)], |request| {
+        canceled.push(request);
+    });
+    assert_eq!(canceled, vec![4, 9]);
+}
+
+#[test]
+fn segment_resume_without_context_removes_stale_runtime_once() {
+    let mut manager = permission_test_manager();
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let dir = std::env::temp_dir().join(format!(
+        "kasumi-segment-fail-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let final_path = dir.join("file.bin");
+    let part_path = super::part_path_for_id(&final_path, 71);
+    let mut info = test_download_info_with_id(71, DownloadState::Paused);
+    info.full_path = final_path.to_string_lossy().to_string();
+    info.temp_path = part_path.to_string_lossy().to_string();
+    manager
+        .tab_context_buckets
+        .insert(info.tab_id, ContextBucket::Shared);
+    manager.record_download(info.clone(), None);
+    manager.parallel_downloads.insert(
+        71,
+        test_parallel_runtime(1, final_path.clone(), part_path.clone(), false),
+    );
+    manager.resume_segment_requests(71);
+    assert!(!manager.parallel_downloads.contains_key(&71));
+    assert_eq!(
+        manager.download_snapshot(71).map(|row| row.state),
+        Some(DownloadState::Interrupted)
+    );
+    let notifications = manager.consume_download_notifications();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].download_id, 71);
+    assert_eq!(notifications[0].kind, DownloadNotificationKind::Failed);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn address_title_backlog_over_cap_preserves_final_state_and_adblock_url() {
+    let (mut manager, mut db_rx, tab_id) = test_manager_with_storage();
+    let _ = drain_db_commands(&mut db_rx);
+    let first_party = super::adblocker::FirstPartyUrl::new("https://old.example/");
+    manager
+        .top_frame_urls
+        .insert(tab_id, Arc::clone(&first_party));
+    for index in 0..5000u32 {
+        manager
+            .event_sender
+            .send(BrowserEvent::AddressChange {
+                tab_id,
+                url: format!("https://rapid.example/{index}"),
+                sequence: 0,
+            })
+            .expect("queue address change");
+        manager
+            .event_sender
+            .send(BrowserEvent::TitleChange {
+                tab_id,
+                title: format!("Title {index}"),
+                sequence: 0,
+            })
+            .expect("queue title change");
+    }
+    assert!(
+        manager.event_sender.coalesced_len() <= 2,
+        "per-tab updates must coalesce to latest values"
+    );
+    manager.pump_events();
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("tab");
+    assert_eq!(tab.url, "https://rapid.example/4999");
+    assert_eq!(tab.title, "Title 4999");
+    assert_eq!(first_party.snapshot(), "https://rapid.example/4999");
+    assert!(manager.session_sync_pending);
+    assert_eq!(manager.event_sender.coalesced_len(), 0);
+    // History records the final URL and, after the bounded title flush, final
+    // title.
+    manager.flush_pending_history_titles();
+    let commands = drain_db_commands(&mut db_rx);
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        DbCommand::RecordVisit { url, .. } if url == "https://rapid.example/4999"
+    )));
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        DbCommand::UpdateHistoryTitle { url, title }
+            if url == "https://rapid.example/4999" && title == "Title 4999"
+    )));
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
 }
 
 #[test]

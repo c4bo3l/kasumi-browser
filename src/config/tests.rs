@@ -327,6 +327,67 @@ fn create_private_dir_all_rejects_symlinked_leaf_directory() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[cfg(unix)]
+#[test]
+fn create_private_dir_all_allows_os_parent_symlink_but_owned_chain_rejects_it() {
+    let base = create_private_temp_dir_in(&std::env::temp_dir(), "kasumi-private-parent-test")
+        .expect("create fixture base");
+    let real_parent = base.join("real-parent");
+    std::fs::create_dir(&real_parent).expect("create real parent");
+    let linked_parent = base.join("linked-parent");
+    std::os::unix::fs::symlink(&real_parent, &linked_parent).expect("parent symlink");
+
+    // General caller: a pre-existing OS-style parent symlink is allowed, the
+    // leaf itself is still created privately as a real directory.
+    let child = linked_parent.join("child");
+    create_private_dir_all(&child).expect("general caller allows parent symlink");
+    assert!(real_parent.join("child").is_dir());
+    assert!(!std::fs::symlink_metadata(&child)
+        .expect("child metadata")
+        .file_type()
+        .is_symlink());
+
+    // Owned-root caller: the same symlinked component inside the owned chain is
+    // rejected and no directory is created through it.
+    let target = linked_parent.join("owned-child");
+    assert!(validate_owned_chain(&linked_parent, &target).is_err());
+    assert!(create_private_dir_all_owned(&linked_parent, &target).is_err());
+    assert!(!real_parent.join("owned-child").exists());
+
+    // Symlinked data dir above the target is rejected with the data dir owned
+    // root, and the target is not created through the symlink.
+    let outside = base.join("outside");
+    std::fs::create_dir(&outside).expect("outside dir");
+    let data = base.join("data");
+    std::os::unix::fs::symlink(&outside, &data).expect("data symlink");
+    let cache = data.join("cache");
+    assert!(validate_owned_chain(&base, &cache).is_err());
+    assert!(create_private_dir_all_owned(&base, &cache).is_err());
+    assert!(!outside.join("cache").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn create_private_dir_all_owned_creates_missing_chain_privately() {
+    let base = create_private_temp_dir_in(&std::env::temp_dir(), "kasumi-private-owned-test")
+        .expect("create fixture base");
+    let data_dir = base.join("data");
+    let profile_root = data_dir.join("cache");
+    create_private_dir_all_owned(&data_dir, &profile_root).expect("create owned profile root");
+    assert!(profile_root.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&profile_root)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn search_engines_have_distinct_query_prefixes_and_homepages() {
     let prefixes: Vec<_> = SearchEngine::ALL
