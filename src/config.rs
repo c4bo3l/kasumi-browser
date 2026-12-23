@@ -747,7 +747,7 @@ const O_NOFOLLOW_FLAG: i32 = 0x0100;
 #[cfg(target_os = "linux")]
 const O_NOFOLLOW_FLAG: i32 = 0x20000;
 #[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: i32 = 0x0020_0000;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 fn reject_symlink_or_non_file(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
