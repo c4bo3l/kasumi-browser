@@ -1,0 +1,4 @@
+# Filter lists and their provenance manifest are integrity-checked by exact
+# bytes; never apply platform line-ending conversion to them.
+assets/filters/*.txt -text
+assets/filters/provenance.json -text
