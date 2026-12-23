@@ -2,7 +2,8 @@
 use super::{add_capture_usage_keys, insert_plist_string_key, xml_escape};
 use super::{
     bundle_version, codesign_sign_args, codesign_verify_args, copy_optional_filter_assets,
-    framework_library_macho_files, signing_plan, verification_targets, HelperRole, SignTargetKind,
+    framework_library_macho_files, sha256_hex, signing_plan, verification_targets,
+    verify_framework_manifest, HelperRole, SignTargetKind,
 };
 use std::path::Path;
 
@@ -93,16 +94,42 @@ fn installer_script_has_required_safety_guards() {
     assert!(uninstall.contains("Abort"));
 }
 
+fn cargo_toml_package_version(cargo_toml: &str) -> String {
+    let mut in_package = false;
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[package]" {
+            in_package = true;
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_package = false;
+            continue;
+        }
+        if in_package {
+            if let Some(rest) = trimmed.strip_prefix("version = \"") {
+                if let Some(version) = rest.strip_suffix('"') {
+                    return version.to_string();
+                }
+            }
+        }
+    }
+    panic!("Cargo.toml is missing a [package] version");
+}
+
 #[test]
 fn documented_and_installer_versions_match_cargo_toml() {
     let cargo_toml = repo_file("Cargo.toml");
-    assert!(cargo_toml.contains(&format!("version = \"{PACKAGE_VERSION}\"")));
+    // Read the version from Cargo.toml at test time so documentation checks
+    // follow a version bump even if the test binary predates a concurrent edit.
+    let version = cargo_toml_package_version(&cargo_toml);
+    assert!(cargo_toml.contains(&format!("version = \"{version}\"")));
 
     let agents = repo_file("AGENTS.md");
-    assert!(agents.contains(&format!("version = \"{PACKAGE_VERSION}\"")));
+    assert!(agents.contains(&format!("version = \"{version}\"")));
 
     let readme = repo_file("README.md");
-    assert!(readme.contains(&format!("Current version: **{PACKAGE_VERSION}**")));
+    assert!(readme.contains(&format!("Current version: **{version}**")));
 
     let release_notes = repo_file("RELEASE_NOTES.md");
     let latest_heading = release_notes
@@ -110,13 +137,13 @@ fn documented_and_installer_versions_match_cargo_toml() {
         .find(|line| line.starts_with("## v"))
         .unwrap_or_default();
     assert!(
-        latest_heading.starts_with(&format!("## v{PACKAGE_VERSION}")),
-        "latest release-notes heading was {latest_heading:?}, expected v{PACKAGE_VERSION}"
+        latest_heading.starts_with(&format!("## v{version}")),
+        "latest release-notes heading was {latest_heading:?}, expected v{version}"
     );
 
     let installer = repo_file("installer/kasumi-browser.nsi");
     assert!(
-        installer.contains(&format!("!define APPVERSION \"{PACKAGE_VERSION}\"")),
+        installer.contains(&format!("!define APPVERSION \"{version}\"")),
         "NSIS default version must match Cargo.toml"
     );
 }
@@ -738,19 +765,21 @@ fn linux_sandbox_docs_cover_staging_xwayland_and_manual_smoke() {
     assert!(agents.contains("4755"));
 
     let release_notes = repo_file("RELEASE_NOTES.md");
-    let latest_start = release_notes
-        .find("## v")
-        .expect("release notes have a version heading");
-    let latest_end = release_notes[latest_start + 1..]
+    let heading = format!("## v{PACKAGE_VERSION}");
+    let section_start = release_notes
+        .find(&heading)
+        .unwrap_or_else(|| panic!("RELEASE_NOTES.md is missing latest section {heading}"));
+    let after_heading = &release_notes[section_start + heading.len()..];
+    let section_end = after_heading
         .find("\n## v")
-        .map(|offset| latest_start + 1 + offset)
+        .map(|offset| section_start + heading.len() + offset)
         .unwrap_or(release_notes.len());
-    let latest = &release_notes[latest_start..latest_end];
-    assert!(latest.contains("Linux"));
-    assert!(latest.contains("not available yet"));
-    assert!(latest.contains("chrome-sandbox"));
-    assert!(latest.contains("4755"));
-    assert!(latest.contains("XWayland") || latest.contains("X11"));
+    let latest_section = &release_notes[section_start..section_end];
+    assert!(latest_section.contains("Linux"));
+    assert!(latest_section.contains("not available yet"));
+    assert!(latest_section.contains("chrome-sandbox"));
+    assert!(latest_section.contains("4755"));
+    assert!(latest_section.contains("XWayland") || latest_section.contains("X11"));
 }
 
 #[test]
@@ -794,5 +823,148 @@ fn filter_asset_copy_rejects_symlinks() {
     std::os::unix::fs::symlink(&secret, filters.join("easylist.txt")).expect("symlink fixture");
     assert!(copy_optional_filter_assets(&root, &output).is_err());
     assert!(!output.join("assets/filters/easylist.txt").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn framework_fixture_root(name: &str) -> std::path::PathBuf {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let root = std::env::temp_dir().join(format!(
+        "kasumi-bundle-framework-{name}-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).expect("create framework fixture root");
+    root
+}
+
+fn seed_framework_fixture(
+    root: &Path,
+) -> (
+    std::path::PathBuf,
+    Vec<(&'static str, &'static [u8])>,
+    String,
+) {
+    let framework = root.join("Test.framework");
+    let files: Vec<(&'static str, &'static [u8])> = vec![
+        ("Chromium Embedded Framework", b"framework binary"),
+        ("Libraries/libcef_sandbox.dylib", b"dylib"),
+        ("Resources/icudtl.dat", b"icudtl"),
+        ("Resources/en.lproj/locale.pak", b"locale"),
+    ];
+    let mut manifest = String::from("# fixture manifest\n");
+    for (relative, bytes) in &files {
+        let path = framework.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create framework fixture directory");
+        }
+        std::fs::write(&path, bytes).expect("write framework fixture file");
+        manifest.push_str(&format!("macos-x86_64|{}|{relative}\n", sha256_hex(bytes)));
+    }
+    // Other platform lines must be parsed/validated but ignored by the macOS verifier.
+    manifest.push_str(&format!("windows-x86_64|{}|libcef.dll\n", "0".repeat(64)));
+    (framework, files, manifest)
+}
+
+#[test]
+fn bundled_cef_framework_verification_accepts_complete_tree_and_signing_metadata() {
+    let root = framework_fixture_root("accept");
+    let (framework, _, manifest) = seed_framework_fixture(&root);
+    assert_eq!(verify_framework_manifest(&framework, &manifest), Ok(4));
+
+    // Signing-created metadata and Finder metadata are not part of the pinned
+    // CEF-owned runtime set and must not fail verification.
+    let signature = framework.join("_CodeSignature");
+    std::fs::create_dir_all(&signature).expect("create signature dir");
+    std::fs::write(signature.join("CodeResources"), b"signature").expect("write signature");
+    std::fs::write(framework.join(".DS_Store"), b"finder").expect("write root DS_Store");
+    std::fs::write(framework.join("Resources/.DS_Store"), b"finder")
+        .expect("write resource DS_Store");
+    assert_eq!(verify_framework_manifest(&framework, &manifest), Ok(4));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bundled_cef_framework_verification_rejects_extra_and_unlisted_files() {
+    let root = framework_fixture_root("extra");
+    let (framework, _, manifest) = seed_framework_fixture(&root);
+
+    std::fs::write(framework.join("Resources/extra.pak"), b"extra").expect("write extra file");
+    let error = verify_framework_manifest(&framework, &manifest).expect_err("extra file rejected");
+    assert!(error.contains("unlisted"), "{error}");
+    std::fs::remove_file(framework.join("Resources/extra.pak")).expect("remove extra file");
+
+    // A flattened copy at the framework root is ambiguous/unlisted.
+    std::fs::write(framework.join("icudtl.dat"), b"icudtl").expect("write flattened file");
+    let error =
+        verify_framework_manifest(&framework, &manifest).expect_err("flattened file rejected");
+    assert!(error.contains("unlisted"), "{error}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bundled_cef_framework_verification_rejects_missing_and_unexpected_directory() {
+    let root = framework_fixture_root("missing");
+    let (framework, _, manifest) = seed_framework_fixture(&root);
+    std::fs::remove_file(framework.join("Resources/icudtl.dat")).expect("remove pinned file");
+    let error =
+        verify_framework_manifest(&framework, &manifest).expect_err("missing file rejected");
+    assert!(error.contains("missing"), "{error}");
+
+    std::fs::write(framework.join("Resources/icudtl.dat"), b"icudtl").expect("restore file");
+    std::fs::create_dir_all(framework.join("Resources/empty.lproj")).expect("create extra dir");
+    let error = verify_framework_manifest(&framework, &manifest)
+        .expect_err("unexpected directory rejected");
+    assert!(error.contains("unexpected"), "{error}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bundled_cef_framework_verification_rejects_escaping_manifest_paths() {
+    let root = framework_fixture_root("escaping");
+    let (framework, _, manifest) = seed_framework_fixture(&root);
+    let escaping = format!("macos-x86_64|{}|../outside\n", sha256_hex(b"outside"));
+    let error = verify_framework_manifest(&framework, &format!("{manifest}{escaping}"))
+        .expect_err("escaping path rejected");
+    assert!(error.contains("escaping"), "{error}");
+    let absolute = format!("macos-x86_64|{}|/etc/passwd\n", sha256_hex(b"outside"));
+    let error = verify_framework_manifest(&framework, &format!("{manifest}{absolute}"))
+        .expect_err("absolute path rejected");
+    assert!(error.contains("invalid"), "{error}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_cef_framework_verification_rejects_symlinked_leaf() {
+    let root = framework_fixture_root("leaf-symlink");
+    let (framework, _, manifest) = seed_framework_fixture(&root);
+    let outside = root.join("outside.dat");
+    std::fs::write(&outside, b"icudtl").expect("write outside file");
+    let target = framework.join("Resources/icudtl.dat");
+    std::fs::remove_file(&target).expect("remove pinned file");
+    std::os::unix::fs::symlink(&outside, &target).expect("create leaf symlink");
+    let error =
+        verify_framework_manifest(&framework, &manifest).expect_err("leaf symlink rejected");
+    assert!(error.contains("symlink"), "{error}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_cef_framework_verification_rejects_symlinked_ancestor() {
+    let root = framework_fixture_root("ancestor-symlink");
+    let (framework, _, manifest) = seed_framework_fixture(&root);
+    let outside = root.join("outside-resources");
+    std::fs::create_dir_all(outside.join("en.lproj")).expect("create outside resources");
+    std::fs::write(outside.join("icudtl.dat"), b"icudtl").expect("write outside icudtl");
+    std::fs::write(outside.join("en.lproj/locale.pak"), b"locale").expect("write outside locale");
+    std::fs::remove_dir_all(framework.join("Resources")).expect("remove resources dir");
+    std::os::unix::fs::symlink(&outside, framework.join("Resources"))
+        .expect("create ancestor symlink");
+    let error =
+        verify_framework_manifest(&framework, &manifest).expect_err("ancestor symlink rejected");
+    assert!(error.contains("symlink"), "{error}");
     let _ = std::fs::remove_dir_all(&root);
 }

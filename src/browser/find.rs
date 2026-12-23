@@ -17,6 +17,10 @@ pub const FIND_RESULT_CONSOLE_PREFIX: &str = "__KASUMI_FIND_RESULT__:";
 /// Upper bound for a console control payload before serde is allowed to build
 /// strings from it. The shim itself emits at most 80 snippets.
 pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+/// Largest integer JavaScript can represent exactly (`Number.MAX_SAFE_INTEGER`,
+/// 2^53 - 1). Bridge tokens embedded as JS number literals must fit in this
+/// range or JS rounds them and the round-trip comparison fails.
+pub const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// JSON payload emitted by the renderer shim.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -26,6 +30,8 @@ pub struct FindResultPayload {
     pub request_id: u64,
     #[serde(default)]
     pub auth: u64,
+    #[serde(default)]
+    pub bridge_token: u64,
     #[serde(default)]
     pub count: i32,
     #[serde(default)]
@@ -39,6 +45,9 @@ pub struct FindResultPayload {
 }
 
 /// Parse an internal console message emitted by the find shim.
+///
+/// Parsing stays permissive about the numeric fields: callers compare
+/// `bridge_token`/`auth` against the currently expected JS-safe tokens.
 pub fn parse_result(message: &str) -> Option<FindResultPayload> {
     let payload = message.strip_prefix(FIND_RESULT_CONSOLE_PREFIX)?.trim();
     if payload.is_empty() || payload.len() > MAX_PAYLOAD_BYTES || !payload.starts_with('{') {
@@ -47,11 +56,18 @@ pub fn parse_result(message: &str) -> Option<FindResultPayload> {
     serde_json::from_str(payload).ok()
 }
 
+/// Whether `token` is a nonzero integer that round-trips exactly through a
+/// JavaScript number.
+pub fn safe_bridge_token(token: u64) -> bool {
+    token != 0 && token <= JS_MAX_SAFE_INTEGER
+}
+
 static NEXT_BRIDGE_TOKEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
 /// Allocate an unguessable per-load token used to tag shim installations and
-/// per-request rich results.
+/// per-request rich results. The token is always nonzero and fits in
+/// `JS_MAX_SAFE_INTEGER` so it survives the Rust -> JS -> JSON round-trip.
 pub fn fresh_bridge_token() -> u64 {
     let counter =
         NEXT_BRIDGE_TOKEN.fetch_add(0x9E37_79B9_7F4A_7C15, std::sync::atomic::Ordering::Relaxed);
@@ -59,12 +75,20 @@ pub fn fresh_bridge_token() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as u64)
         .unwrap_or(0);
-    counter ^ nanos ^ ((std::process::id() as u64) << 32) | 1
+    let mixed = counter ^ nanos.rotate_left(17) ^ ((std::process::id() as u64) << 32);
+    // Fold the upper bits into the 53-bit JS-safe range and mix once more so
+    // every source (counter, clock, pid) contributes to the retained bits.
+    let folded = (mixed >> 53) ^ mixed;
+    let mixed = folded.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let token = ((mixed >> 53) ^ mixed) & JS_MAX_SAFE_INTEGER;
+    token | 1
 }
 
-/// Renderer shim for one tab/load owner token.
-pub fn shim_script(owner: u64) -> String {
-    RENDERER_SHIM.replace("__KASUMI_FIND_OWNER__", &owner.to_string())
+/// Renderer shim for one tab/load owner token and per-load bridge token.
+pub fn shim_script(owner: u64, bridge_token: u64) -> String {
+    RENDERER_SHIM
+        .replace("__KASUMI_FIND_OWNER__", &owner.to_string())
+        .replace("__KASUMI_FIND_BRIDGE_TOKEN__", &bridge_token.to_string())
 }
 
 /// Build the script that runs a new find request. The shim is re-installed on
@@ -72,6 +96,7 @@ pub fn shim_script(owner: u64) -> String {
 /// supports find immediately.
 pub fn run_script(
     owner: u64,
+    bridge_token: u64,
     request_id: u64,
     auth: u64,
     query: &str,
@@ -88,33 +113,33 @@ pub fn run_script(
         "wholeWord": whole_word,
         "multiTerm": multi_term,
     });
-    let shim = shim_script(owner);
+    let shim = shim_script(owner, bridge_token);
     format!(
-        "{shim}\n(function(){{const f=window.__kasumiFind;if(!f||f.__kasumiOwner!=={owner})return;f.run({options},{auth});}})();"
+        "{shim}\n(function(){{const f=window.__kasumiFind;if(!f||f.__kasumiOwner!=={owner}||f.__kasumiBridgeToken!=={bridge_token})return;f.run({options},{auth});}})();"
     )
 }
 
 /// Build the script that removes all highlights and ranges.
-pub fn clear_script(owner: u64) -> String {
-    let shim = shim_script(owner);
+pub fn clear_script(owner: u64, bridge_token: u64) -> String {
+    let shim = shim_script(owner, bridge_token);
     format!(
-        "{shim}\n(function(){{const f=window.__kasumiFind;if(f&&f.__kasumiOwner==={owner})f.clear();}})();"
+        "{shim}\n(function(){{const f=window.__kasumiFind;if(f&&f.__kasumiOwner==={owner}&&f.__kasumiBridgeToken==={bridge_token})f.clear();}})();"
     )
 }
 
 /// Build the script that focuses the one-based match ordinal.
-pub fn focus_script(owner: u64, ordinal: i32) -> String {
+pub fn focus_script(owner: u64, bridge_token: u64, ordinal: i32) -> String {
     let zero_based = ordinal.saturating_sub(1).max(0);
     format!(
-        "(function(){{const f=window.__kasumiFind;if(f&&f.__kasumiOwner==={owner})f.focus({zero_based});}})();"
+        "(function(){{const f=window.__kasumiFind;if(f&&f.__kasumiOwner==={owner}&&f.__kasumiBridgeToken==={bridge_token})f.focus({zero_based});}})();"
     )
 }
 
 /// Build the script that advances the active rich match.
-pub fn next_script(owner: u64, forward: bool) -> String {
+pub fn next_script(owner: u64, bridge_token: u64, forward: bool) -> String {
     let forward = if forward { "true" } else { "false" };
     format!(
-        "(function(){{const f=window.__kasumiFind;if(f&&f.__kasumiOwner==={owner})f.next({forward});}})();"
+        "(function(){{const f=window.__kasumiFind;if(f&&f.__kasumiOwner==={owner}&&f.__kasumiBridgeToken==={bridge_token})f.next({forward});}})();"
     )
 }
 
@@ -123,9 +148,12 @@ pub fn next_script(owner: u64, forward: bool) -> String {
 pub const RENDERER_SHIM: &str = r##"
 (() => {
   const OWNER = __KASUMI_FIND_OWNER__;
+  const BRIDGE_TOKEN = __KASUMI_FIND_BRIDGE_TOKEN__;
   const existing = window.__kasumiFind;
-  if (existing && existing.__kasumiOwner === OWNER) return;
-  if (existing) return;
+  if (existing && existing.__kasumiOwner === OWNER && existing.__kasumiBridgeToken === BRIDGE_TOKEN) return;
+  // A page-seeded object is never replaced; only a previous Kasumi shim may
+  // be reinstalled with a new per-load bridge token.
+  if (existing && existing.__kasumiShim !== true) return;
 
   const PREFIX = '__KASUMI_FIND_RESULT__:';
   const HIGHLIGHT_PREFIX = 'kasumi-find-';
@@ -147,6 +175,7 @@ pub const RENDERER_SHIM: &str = r##"
   const post = (payload) => {
     try {
       payload.auth = state.auth;
+      payload.bridgeToken = BRIDGE_TOKEN;
       console.log(PREFIX + JSON.stringify(payload));
     } catch (_) {}
   };
@@ -368,7 +397,9 @@ pub const RENDERER_SHIM: &str = r##"
   };
 
   const api = Object.freeze({
+    __kasumiShim: true,
     __kasumiOwner: OWNER,
+    __kasumiBridgeToken: BRIDGE_TOKEN,
     run: run,
     clear: clear,
     focus: focus,
@@ -378,7 +409,7 @@ pub const RENDERER_SHIM: &str = r##"
     Object.defineProperty(window, '__kasumiFind', {
       value: api,
       writable: false,
-      configurable: false,
+      configurable: true,
       enumerable: false
     });
   } catch (_) {}

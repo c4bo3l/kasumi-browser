@@ -1,10 +1,14 @@
 use super::{
-    adblock_applies_to, create_adblock_engine, filter_list_candidates, map_resource_type,
-    read_filter_list_limited, route_open_url, MAX_FILTER_LIST_BYTES, STARTER_RULES,
+    adblock_applies_to, create_adblock_engine, filter_list_candidates, filter_list_hash_matches,
+    load_filter_list_from_candidates, map_resource_type, read_filter_list_limited, route_open_url,
+    FirstPartyUrl, MAX_FILTER_LIST_BYTES, STARTER_RULES,
 };
+use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use cef::{ResourceType, WindowOpenDisposition};
 use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Barrier};
 
 #[test]
 fn resource_types_map_to_adblock_names() {
@@ -242,4 +246,257 @@ fn malformed_urls_do_not_panic() {
     )
     .expect("valid unmatched request");
     let _ = engine.check_network_request(&request);
+}
+
+fn shipped_filter_list(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets/filters")
+        .join(name);
+    std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+fn temp_filter_dir(prefix: &str) -> std::path::PathBuf {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    std::env::temp_dir().join(format!("kasumi-{prefix}-{}-{unique}", std::process::id()))
+}
+
+#[test]
+fn filter_list_hash_accepts_pinned_lists_and_rejects_mutations() {
+    let pinned = [
+        ("easylist.txt", env!("KASUMI_EASYLIST_SHA256")),
+        ("easyprivacy.txt", env!("KASUMI_EASYPRIVACY_SHA256")),
+    ];
+    for (name, expected_hash) in pinned {
+        assert!(
+            !expected_hash.is_empty(),
+            "build script must pin the {name} SHA-256"
+        );
+        let content = shipped_filter_list(name);
+        assert_eq!(crate::sha256::sha256_hex(&content), expected_hash);
+        assert!(
+            filter_list_hash_matches(name, &content),
+            "{name} must match its compile-time pin"
+        );
+
+        let mut appended = content.clone();
+        appended.extend_from_slice(b"\n||mutated.example^");
+        assert!(
+            !filter_list_hash_matches(name, &appended),
+            "appended {name} must be rejected"
+        );
+
+        let mut flipped = content.clone();
+        if let Some(byte) = flipped.get_mut(content.len() / 2) {
+            *byte ^= 0x01;
+        }
+        assert!(
+            !filter_list_hash_matches(name, &flipped),
+            "flipped-byte {name} must be rejected"
+        );
+    }
+    assert!(!filter_list_hash_matches("unknown.txt", b"||ads.example^"));
+    assert!(!filter_list_hash_matches("easylist.txt", b""));
+}
+
+#[test]
+fn filter_loader_accepts_pinned_candidates_and_rejects_mutated_or_unknown_ones() {
+    let directory = temp_filter_dir("adblock-pin");
+    let filter_dir = directory.join("assets/filters");
+    std::fs::create_dir_all(&filter_dir).expect("create filter dir");
+    std::fs::write(
+        filter_dir.join("easylist.txt"),
+        shipped_filter_list("easylist.txt"),
+    )
+    .expect("write pinned list");
+
+    let candidates = filter_list_candidates("easylist.txt", Some(&directory), None);
+    let mut filter_set = FilterSet::default();
+    assert!(
+        load_filter_list_from_candidates(
+            "easylist.txt",
+            &candidates,
+            &mut filter_set,
+            ParseOptions::default()
+        ),
+        "pinned list must load"
+    );
+    let engine = adblock::Engine::new_with_filter_set(filter_set);
+    let request = Request::new(
+        "https://ad.doubleclick.net/pagead/ad.js",
+        "https://example.com/",
+        "script",
+        "GET",
+    )
+    .expect("valid request");
+    assert!(
+        engine.check_network_request(&request).filter.is_some(),
+        "verified list rules must be active"
+    );
+
+    let mut mutated = shipped_filter_list("easylist.txt");
+    mutated.extend_from_slice(b"\n||mutated.example^");
+    std::fs::write(filter_dir.join("easylist.txt"), &mutated).expect("write mutated list");
+    let mut mutated_set = FilterSet::default();
+    assert!(
+        !load_filter_list_from_candidates(
+            "easylist.txt",
+            &candidates,
+            &mut mutated_set,
+            ParseOptions::default()
+        ),
+        "mutated list must be refused"
+    );
+    let mutated_engine = adblock::Engine::new_with_filter_set(mutated_set);
+    assert!(
+        mutated_engine
+            .check_network_request(&request)
+            .filter
+            .is_none(),
+        "refused list must not add rules"
+    );
+
+    std::fs::write(
+        filter_dir.join("unknown.txt"),
+        shipped_filter_list("easylist.txt"),
+    )
+    .expect("write unknown list");
+    let unknown_candidates = filter_list_candidates("unknown.txt", Some(&directory), None);
+    let mut unknown_set = FilterSet::default();
+    assert!(
+        !load_filter_list_from_candidates(
+            "unknown.txt",
+            &unknown_candidates,
+            &mut unknown_set,
+            ParseOptions::default()
+        ),
+        "unknown list names have no pin and must be refused"
+    );
+
+    // First candidate (mutated) is refused; second candidate (pinned) loads.
+    std::fs::write(
+        filter_dir.join("easylist.txt"),
+        shipped_filter_list("easylist.txt"),
+    )
+    .expect("restore pinned list");
+    let mutated_exe = directory.join("mutated-exe");
+    let mutated_exe_filters = mutated_exe.join("assets/filters");
+    std::fs::create_dir_all(&mutated_exe_filters).expect("create mutated exe filter dir");
+    std::fs::write(mutated_exe_filters.join("easylist.txt"), &mutated)
+        .expect("write mutated exe list");
+    let fallthrough_candidates =
+        filter_list_candidates("easylist.txt", Some(&mutated_exe), Some(&directory));
+    let mut fallthrough_set = FilterSet::default();
+    assert!(
+        load_filter_list_from_candidates(
+            "easylist.txt",
+            &fallthrough_candidates,
+            &mut fallthrough_set,
+            ParseOptions::default()
+        ),
+        "a later pinned candidate must still load after a rejected one"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn first_party_url_store_reclaims_retired_strings_without_readers() {
+    let url = FirstPartyUrl::new("https://example.com/0");
+    let freed = url.freed_allocations_handle();
+    assert_eq!(url.snapshot(), "https://example.com/0");
+    assert_eq!(url.retained_allocations(), 1);
+    assert_eq!(freed.load(Ordering::Relaxed), 0);
+
+    for i in 1..=256 {
+        let next = format!("https://example.com/{i}");
+        url.store(&next);
+        assert_eq!(url.snapshot(), next);
+        assert_eq!(
+            url.retained_allocations(),
+            1,
+            "old strings must be reclaimed on a later store"
+        );
+    }
+    assert_eq!(freed.load(Ordering::Relaxed), 256);
+    drop(url);
+    assert_eq!(freed.load(Ordering::Relaxed), 257);
+}
+
+#[test]
+fn first_party_url_defers_reclamation_while_readers_are_active() {
+    let url = FirstPartyUrl::new("https://example.com/a");
+    let freed = url.freed_allocations_handle();
+    // Simulate an in-flight reader that already loaded the old pointer.
+    url.readers.fetch_add(1, Ordering::SeqCst);
+    url.store("https://example.com/b");
+    assert_eq!(url.retained_allocations(), 2);
+    assert_eq!(freed.load(Ordering::Relaxed), 0);
+    url.store("https://example.com/c");
+    assert_eq!(url.retained_allocations(), 3);
+    assert_eq!(freed.load(Ordering::Relaxed), 0);
+
+    // Releasing the reader lets the next store reclaim every retired string.
+    url.readers.fetch_sub(1, Ordering::Release);
+    url.store("https://example.com/d");
+    assert_eq!(url.retained_allocations(), 1);
+    assert_eq!(freed.load(Ordering::Relaxed), 3);
+    assert_eq!(url.snapshot(), "https://example.com/d");
+    drop(url);
+    assert_eq!(freed.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn first_party_url_concurrent_store_and_snapshot_is_safe_and_bounded() {
+    let url = FirstPartyUrl::new("https://example.com/seed/path");
+    let freed = url.freed_allocations_handle();
+    let readers = 4usize;
+    let reader_iterations = 4_000usize;
+    let writer_iterations = 1_500usize;
+    let barrier = Arc::new(Barrier::new(readers + 1));
+
+    std::thread::scope(|scope| {
+        for _ in 0..readers {
+            let url = &url;
+            let barrier = Arc::clone(&barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for _ in 0..reader_iterations {
+                    let snapshot = url.snapshot();
+                    assert!(!snapshot.is_empty(), "snapshot must never be empty");
+                    let rest = snapshot
+                        .strip_prefix("https://example.com/")
+                        .unwrap_or_else(|| panic!("corrupt snapshot {snapshot:?}"));
+                    if rest == "seed/path" {
+                        continue;
+                    }
+                    let index = rest
+                        .strip_suffix("/path")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or_else(|| panic!("torn snapshot {snapshot:?}"));
+                    assert!(index < writer_iterations);
+                }
+            });
+        }
+        {
+            let url = &url;
+            let barrier = Arc::clone(&barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for i in 0..writer_iterations {
+                    url.store(&format!("https://example.com/{i}/path"));
+                }
+            });
+        }
+    });
+
+    // Once the readers have joined, one more store must reclaim everything
+    // retired while they were active.
+    url.store("https://example.com/final/path");
+    assert_eq!(url.retained_allocations(), 1);
+    assert_eq!(url.snapshot(), "https://example.com/final/path");
+    assert_eq!(freed.load(Ordering::Relaxed), writer_iterations + 1);
+    drop(url);
+    assert_eq!(freed.load(Ordering::Relaxed), writer_iterations + 2);
 }

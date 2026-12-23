@@ -1,8 +1,10 @@
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use crate::browser::workspace_context::BankClearStep;
+use crate::browser::workspace_context::{BankClearStep, ContextBucket};
 use crate::config::{BrowserPreferences, WorkspaceColor, WorkspaceIcon};
 use crate::storage::import::{BrowserProfile, ImportReport};
 use cef::{ImplMediaAccessCallback, ImplPermissionPromptCallback};
@@ -206,12 +208,23 @@ impl std::fmt::Debug for MediaPermissionCallback {
 
 /// Normalize a CEF requesting origin into the key used by `site_permissions`.
 /// CEF may supply either `https://example.com` or `https://example.com/`; both
-/// must resolve to the same saved decision.
+/// must resolve to the same saved decision. For local `file://` documents the
+/// normalized file URL (without query or fragment) is the stable identity so
+/// file-page notifications and display capture have a defined origin key;
+/// opaque/non-web schemes still normalize to an empty string.
 pub fn normalize_permission_origin(origin: &str) -> String {
     let trimmed = origin.trim();
-    let Ok(parsed) = url::Url::parse(trimmed) else {
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
         return String::new();
     };
+    if parsed.scheme() == "file" {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        if parsed.path().is_empty() || parsed.path() == "/" {
+            return String::new();
+        }
+        return parsed.to_string();
+    }
     if !matches!(parsed.scheme(), "http" | "https") {
         return String::new();
     }
@@ -553,10 +566,15 @@ pub enum BrowserEvent {
     TitleChange {
         tab_id: u64,
         title: String,
+        /// Sender-assigned ordering sequence (0 for directly constructed test
+        /// events) so stale channel-fallback updates never overwrite newer
+        /// coalesced values.
+        sequence: u64,
     },
     AddressChange {
         tab_id: u64,
         url: String,
+        sequence: u64,
     },
     LoadingStateChange {
         tab_id: u64,
@@ -619,6 +637,9 @@ pub enum BrowserEvent {
         tab_id: u64,
         browser: cef::Browser,
         generation: u64,
+        /// Originating request-context bucket captured by the tab client, used
+        /// when rejecting unknown/expired creations so cleanup stays scoped.
+        context_bucket: ContextBucket,
     },
     /// CEF accepted a download and supplied its UI-thread confirmation callback.
     /// Destination selection is deferred to the main UI thread so the CEF
@@ -629,6 +650,9 @@ pub enum BrowserEvent {
         suggested_name: String,
         ask_where_to_save: bool,
         directory: String,
+        /// Request-context bucket of the originating browser captured when CEF
+        /// accepted the download, before the source tab can close or rehome.
+        context_bucket: ContextBucket,
         callback: cef::BeforeDownloadCallback,
     },
     /// A dedicated docked or windowed DevTools browser was created for a tab.
@@ -641,8 +665,6 @@ pub enum BrowserEvent {
         tab_id: u64,
         browser_id: Option<i32>,
     },
-    /// A CEF download was accepted and is about to start.
-    DownloadStarted(DownloadInfo),
     /// A download item changed state, bytes, speed, or destination. The CEF
     /// callback is retained only on the UI thread so pause/resume/cancel can be
     /// dispatched from native chrome without touching CEF handler threads.
@@ -885,15 +907,25 @@ pub enum BrowserShortcut {
 impl std::fmt::Debug for BrowserEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TitleChange { tab_id, title } => f
+            Self::TitleChange {
+                tab_id,
+                title,
+                sequence,
+            } => f
                 .debug_struct("TitleChange")
                 .field("tab_id", tab_id)
                 .field("title", title)
+                .field("sequence", sequence)
                 .finish(),
-            Self::AddressChange { tab_id, url } => f
+            Self::AddressChange {
+                tab_id,
+                url,
+                sequence,
+            } => f
                 .debug_struct("AddressChange")
                 .field("tab_id", tab_id)
                 .field("url", url)
+                .field("sequence", sequence)
                 .finish(),
             Self::LoadingStateChange {
                 tab_id,
@@ -973,12 +1005,6 @@ impl std::fmt::Debug for BrowserEvent {
                 .debug_struct("DevToolsClosed")
                 .field("tab_id", tab_id)
                 .field("browser_id", browser_id)
-                .finish(),
-            Self::DownloadStarted(info) => f
-                .debug_struct("DownloadStarted")
-                .field("id", &info.id)
-                .field("tab_id", &info.tab_id)
-                .field("suggested_name", &info.suggested_name)
                 .finish(),
             Self::DownloadUpdated { info, .. } => f
                 .debug_struct("DownloadUpdated")
@@ -1184,6 +1210,7 @@ impl std::fmt::Debug for BrowserEvent {
                 suggested_name,
                 ask_where_to_save,
                 directory,
+                context_bucket,
                 ..
             } => f
                 .debug_struct("DownloadBefore")
@@ -1192,6 +1219,7 @@ impl std::fmt::Debug for BrowserEvent {
                 .field("suggested_name", suggested_name)
                 .field("ask_where_to_save", ask_where_to_save)
                 .field("directory", directory)
+                .field("context_bucket", context_bucket)
                 .finish_non_exhaustive(),
         }
     }
@@ -1204,12 +1232,33 @@ impl BrowserEvent {
     pub fn is_droppable_page_event(&self) -> bool {
         matches!(
             self,
-            Self::TitleChange { .. }
-                | Self::AddressChange { .. }
-                | Self::LoadingProgressChange { .. }
+            Self::LoadingProgressChange { .. }
                 | Self::RequestBlocked { .. }
                 | Self::FaviconUrlChanged { .. }
         )
+    }
+}
+
+/// Bounded per-tab latest-value coalescing slots for address and title
+/// updates. Address/title events are the sole updaters of URL, history,
+/// session, adblock and prompt state, so they must never be rate-limited or
+/// dropped; the sender keeps only the latest value per tab and the UI drains
+/// them on the next pump/tick.
+pub(crate) const MAX_COALESCED_PAGE_TABS: usize = 4096;
+
+#[derive(Default)]
+struct CoalescedPageUpdates {
+    titles: HashMap<u64, (u64, String)>,
+    addresses: HashMap<u64, (u64, String)>,
+}
+
+impl CoalescedPageUpdates {
+    fn tracked_tabs(&self) -> usize {
+        self.titles.len().max(self.addresses.len())
+    }
+
+    fn total_entries(&self) -> usize {
+        self.titles.len().saturating_add(self.addresses.len())
     }
 }
 
@@ -1221,6 +1270,8 @@ impl BrowserEvent {
 pub struct BrowserEventSender {
     sender: Sender<BrowserEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    coalesced: Arc<Mutex<CoalescedPageUpdates>>,
+    page_sequence: Arc<AtomicU64>,
 }
 
 impl BrowserEventSender {
@@ -1228,12 +1279,28 @@ impl BrowserEventSender {
         Self {
             sender,
             wake: Arc::new(wake),
+            coalesced: Arc::new(Mutex::new(CoalescedPageUpdates::default())),
+            page_sequence: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    pub fn send(&self, event: BrowserEvent) -> Result<(), SendError<BrowserEvent>> {
-        // Lifecycle and callback-bearing events must never be dropped. Page
-        // driven high-frequency events are bounded once the backlog grows so a
+    fn next_page_sequence(&self) -> u64 {
+        loop {
+            let current = self.page_sequence.load(Ordering::Relaxed);
+            let next = current.wrapping_add(1).max(1);
+            if self
+                .page_sequence
+                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return next;
+            }
+        }
+    }
+
+    fn send_through_channel(&self, event: BrowserEvent) -> Result<(), SendError<BrowserEvent>> {
+        // Lifecycle and callback-bearing events must never be dropped. Cosmetic
+        // page-driven events are bounded once the backlog grows so a
         // misbehaving page cannot grow the UI queue without bound.
         const MAX_PENDING_PAGE_EVENTS: usize = 4096;
         if event.is_droppable_page_event() && self.sender.len() >= MAX_PENDING_PAGE_EVENTS {
@@ -1243,6 +1310,124 @@ impl BrowserEventSender {
         self.sender.send(event)?;
         (self.wake)();
         Ok(())
+    }
+
+    fn coalesce_or_return(&self, event: BrowserEvent) -> Result<(), BrowserEvent> {
+        let mut state = match self.coalesced.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return Err(event),
+        };
+        match event {
+            BrowserEvent::TitleChange {
+                tab_id,
+                title,
+                sequence,
+            } => {
+                if !state.titles.contains_key(&tab_id)
+                    && state.tracked_tabs() >= MAX_COALESCED_PAGE_TABS
+                {
+                    return Err(BrowserEvent::TitleChange {
+                        tab_id,
+                        title,
+                        sequence,
+                    });
+                }
+                state.titles.insert(tab_id, (sequence, title));
+                Ok(())
+            }
+            BrowserEvent::AddressChange {
+                tab_id,
+                url,
+                sequence,
+            } => {
+                if !state.addresses.contains_key(&tab_id)
+                    && state.tracked_tabs() >= MAX_COALESCED_PAGE_TABS
+                {
+                    return Err(BrowserEvent::AddressChange {
+                        tab_id,
+                        url,
+                        sequence,
+                    });
+                }
+                state.addresses.insert(tab_id, (sequence, url));
+                Ok(())
+            }
+            other => Err(other),
+        }
+    }
+
+    pub fn send(&self, event: BrowserEvent) -> Result<(), SendError<BrowserEvent>> {
+        match event {
+            BrowserEvent::TitleChange { tab_id, title, .. } => {
+                let sequence = self.next_page_sequence();
+                let event = BrowserEvent::TitleChange {
+                    tab_id,
+                    title,
+                    sequence,
+                };
+                match self.coalesce_or_return(event) {
+                    Ok(()) => {
+                        (self.wake)();
+                        Ok(())
+                    }
+                    Err(event) => self.send_through_channel(event),
+                }
+            }
+            BrowserEvent::AddressChange { tab_id, url, .. } => {
+                let sequence = self.next_page_sequence();
+                let event = BrowserEvent::AddressChange {
+                    tab_id,
+                    url,
+                    sequence,
+                };
+                match self.coalesce_or_return(event) {
+                    Ok(()) => {
+                        (self.wake)();
+                        Ok(())
+                    }
+                    Err(event) => self.send_through_channel(event),
+                }
+            }
+            other => self.send_through_channel(other),
+        }
+    }
+
+    /// Drain coalesced latest-value address/title updates in deterministic
+    /// order (addresses before titles so history/session state uses the final
+    /// committed URL). Called by the UI pump/tick on the main thread.
+    pub fn drain_coalesced_page_events(&self) -> Vec<BrowserEvent> {
+        let mut state = match self.coalesced.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut addresses: Vec<(u64, (u64, String))> = state.addresses.drain().collect();
+        let mut titles: Vec<(u64, (u64, String))> = state.titles.drain().collect();
+        addresses.sort_by_key(|(tab_id, _)| *tab_id);
+        titles.sort_by_key(|(tab_id, _)| *tab_id);
+        let mut events = Vec::with_capacity(addresses.len() + titles.len());
+        for (tab_id, (sequence, url)) in addresses {
+            events.push(BrowserEvent::AddressChange {
+                tab_id,
+                url,
+                sequence,
+            });
+        }
+        for (tab_id, (sequence, title)) in titles {
+            events.push(BrowserEvent::TitleChange {
+                tab_id,
+                title,
+                sequence,
+            });
+        }
+        events
+    }
+
+    /// Number of currently buffered coalesced (address + title) entries.
+    pub fn coalesced_len(&self) -> usize {
+        match self.coalesced.lock() {
+            Ok(guard) => guard.total_entries(),
+            Err(poisoned) => poisoned.into_inner().total_entries(),
+        }
     }
 }
 

@@ -952,7 +952,241 @@ fn workspace_id_high_water_prevents_reuse_after_delete_and_cleanup() {
     let root = temp_cache_root("kasumi-ws-highwater");
     assert_eq!(reserve_next_workspace_id(&root, &[1, 2]), Some(3));
     assert_eq!(next_available_workspace_id(&root, &[1]), Some(4));
-    ensure_workspace_id_high_water(&root, 9);
+    ensure_workspace_id_high_water(&root, 9).expect("persist high water floor");
     assert_eq!(next_available_workspace_id(&root, &[1]), Some(9));
+    let floor_path = root.join(".workspace-id-high-water");
+    assert_eq!(
+        std::fs::read_to_string(&floor_path).expect("floor readable"),
+        "9\n"
+    );
+    // Atomic replace leaves no temporary files behind.
+    let temp_leftovers: Vec<String> = std::fs::read_dir(&root)
+        .expect("root readable")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp-"))
+        .collect();
+    assert!(
+        temp_leftovers.is_empty(),
+        "temp leftovers: {temp_leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn corrupt_or_unwritable_high_water_floor_fails_closed() {
+    let root = temp_cache_root("kasumi-ws-highwater-corrupt");
+    let floor_path = root.join(".workspace-id-high-water");
+    assert_eq!(next_available_workspace_id(&root, &[1]), Some(2));
+    std::fs::write(&floor_path, b"not-a-number").expect("seed corrupt floor");
+    assert!(ensure_workspace_id_high_water(&root, 5).is_err());
+    assert_eq!(
+        next_available_workspace_id(&root, &[1]),
+        None,
+        "corrupt floor must not fall back to 0 and reuse ids"
+    );
+    assert_eq!(reserve_next_workspace_id(&root, &[1]), None);
+
+    // A directory at the floor path is also corrupt and fails closed.
+    std::fs::remove_file(&floor_path).expect("remove corrupt floor");
+    std::fs::create_dir(&floor_path).expect("seed directory floor");
+    assert!(ensure_workspace_id_high_water(&root, 5).is_err());
+    assert_eq!(next_available_workspace_id(&root, &[1]), None);
+    std::fs::remove_dir(&floor_path).expect("remove directory floor");
+
+    #[cfg(unix)]
+    {
+        let target = root.join("target-floor");
+        std::fs::write(&target, b"11\n").expect("seed symlink target");
+        std::os::unix::fs::symlink(&target, &floor_path).expect("symlink floor");
+        assert!(ensure_workspace_id_high_water(&root, 5).is_err());
+        assert_eq!(next_available_workspace_id(&root, &[1]), None);
+        assert_eq!(std::fs::read(&target).expect("target intact"), b"11\n");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn profile_paths_are_explicit_direct_children_of_the_profile_root() {
+    let root = temp_cache_root("kasumi-ws-direct-child");
+    for (bucket, expected_name) in [
+        (ContextBucket::Shared, "shared"),
+        (ContextBucket::Isolated(2), "workspace-2"),
+        (ContextBucket::Bank, "bank"),
+    ] {
+        let path = context_cache_path(&root, bucket)
+            .expect("direct child path")
+            .expect("persistent path");
+        assert_eq!(path.parent(), Some(root.as_path()));
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(expected_name)
+        );
+        validate_direct_child_profile_path(&root, bucket, &path).expect("valid direct child");
+    }
+    let nested = root.join("workspaces").join("shared");
+    assert!(
+        validate_direct_child_profile_path(&root, ContextBucket::Shared, &nested).is_err(),
+        "nested legacy path must be rejected before any CEF call"
+    );
+    let wrong_name = root.join("workspace-3");
+    assert!(
+        validate_direct_child_profile_path(&root, ContextBucket::Isolated(2), &wrong_name).is_err()
+    );
+    assert!(validate_direct_child_profile_path(
+        &root,
+        ContextBucket::Isolated(2),
+        &root.join("shared")
+    )
+    .is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_data_dir_is_rejected_while_os_parent_symlink_is_allowed() {
+    use std::os::unix::fs::symlink;
+
+    let base = temp_cache_root("kasumi-ws-data-symlink");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let data = base.join("data");
+    symlink(&outside, &data).expect("data symlink");
+    let profile_root = data.join("cache");
+    assert!(
+        resolve_context_spec(&profile_root, ContextBucket::Shared).is_err(),
+        "symlinked data dir above the profile root must be rejected"
+    );
+    assert!(!outside.join("cache").exists());
+    let _ = std::fs::remove_dir_all(&base);
+
+    // A real data dir reached through a legitimate OS parent symlink (/tmp on
+    // macOS) still works.
+    let data_dir = crate::config::create_private_temp_dir_in(Path::new("/tmp"), "kasumi-ws-tmp")
+        .expect("create /tmp data dir");
+    let profile_root = data_dir.join("cache");
+    resolve_context_spec(&profile_root, ContextBucket::Shared)
+        .expect("OS parent symlink must remain allowed");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn legacy_layout_migration_moves_floor_and_report_and_removes_tree() {
+    let root = temp_cache_root("kasumi-ws-legacy-migrate");
+    let legacy = root.join(LEGACY_WORKSPACES_DIR_NAME);
+    std::fs::create_dir_all(legacy.join("shared")).expect("legacy shared");
+    std::fs::create_dir_all(legacy.join("workspace-2")).expect("legacy isolated");
+    std::fs::create_dir_all(legacy.join("bank")).expect("legacy bank");
+    std::fs::write(legacy.join("shared/profile-file"), b"legacy").expect("legacy file");
+    std::fs::write(legacy.join(".workspace-id-high-water"), b"9\n").expect("legacy floor");
+    std::fs::write(
+        legacy.join("bank-cleanup-failure.txt"),
+        b"cleanup failed at FlushStore",
+    )
+    .expect("legacy report");
+    ensure_workspace_id_high_water(&root, 4).expect("existing floor");
+
+    let outcome = migrate_legacy_workspace_layout(&root).expect("migration succeeds");
+    assert!(outcome.migrated_floor);
+    assert!(outcome.migrated_report);
+    assert!(outcome.removed_legacy_tree);
+    assert!(outcome.quarantined_path.is_none());
+    assert!(!legacy.exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join(".workspace-id-high-water")).expect("floor moved"),
+        "9\n"
+    );
+    assert_eq!(next_available_workspace_id(&root, &[1]), Some(9));
+    assert_eq!(
+        take_bank_failure_report(&root).expect("report moved"),
+        Some("cleanup failed at FlushStore".to_string())
+    );
+    // No quarantine residue remains after a clean removal.
+    let residue: Vec<String> = std::fs::read_dir(&root)
+        .expect("root readable")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("quarantine"))
+        .collect();
+    assert!(
+        residue.is_empty(),
+        "unexpected quarantine residue: {residue:?}"
+    );
+
+    // Fresh profile root is a no-op.
+    let fresh = temp_cache_root("kasumi-ws-legacy-fresh");
+    let noop = migrate_legacy_workspace_layout(&fresh).expect("fresh migration");
+    assert_eq!(noop, LegacyLayoutMigration::default());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&fresh);
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_layout_symlink_or_irregular_content_quarantines_and_fails_closed() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_cache_root("kasumi-ws-legacy-quarantine");
+    let outside = temp_cache_root("kasumi-ws-legacy-outside");
+    std::fs::write(outside.join("keep.txt"), b"keep").expect("outside file");
+    let legacy = root.join(LEGACY_WORKSPACES_DIR_NAME);
+    std::fs::create_dir_all(&legacy).expect("legacy dir");
+    symlink(outside.join("keep.txt"), legacy.join("linked-profile")).expect("legacy symlink");
+    let error = migrate_legacy_workspace_layout(&root).expect_err("symlink must fail closed");
+    assert!(matches!(error, WorkspaceContextError::LegacyLayout { .. }));
+    assert!(!legacy.exists());
+    let quarantined: Vec<PathBuf> = std::fs::read_dir(&root)
+        .expect("root readable")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".legacy-workspaces-quarantine-"))
+        })
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert!(
+        std::fs::symlink_metadata(quarantined[0].join("linked-profile"))
+            .expect("quarantine symlink preserved")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read(outside.join("keep.txt")).expect("outside readable"),
+        b"keep"
+    );
+
+    // A symlinked legacy tree itself is quarantined without following it.
+    let root2 = temp_cache_root("kasumi-ws-legacy-root-symlink");
+    symlink(&outside, root2.join(LEGACY_WORKSPACES_DIR_NAME)).expect("legacy root symlink");
+    assert!(migrate_legacy_workspace_layout(&root2).is_err());
+    assert_eq!(
+        std::fs::read(outside.join("keep.txt")).expect("outside still readable"),
+        b"keep"
+    );
+
+    // Destination report symlink is refused before moving legacy data.
+    let root3 = temp_cache_root("kasumi-ws-legacy-dest-report");
+    std::fs::create_dir_all(root3.join(LEGACY_WORKSPACES_DIR_NAME)).expect("legacy dir 3");
+    let target = root3.join("target-report");
+    std::fs::write(&target, b"target").expect("target report");
+    symlink(&target, bank_failure_report_path(&root3)).expect("destination report symlink");
+    assert!(migrate_legacy_workspace_layout(&root3).is_err());
+    assert_eq!(std::fs::read(&target).expect("target intact"), b"target");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+    let _ = std::fs::remove_dir_all(&root2);
+    let _ = std::fs::remove_dir_all(&root3);
+}
+
+#[test]
+fn bank_failure_report_uses_dot_prefixed_name() {
+    let root = temp_cache_root("kasumi-ws-bank-report-name");
+    let path = bank_failure_report_path(&root);
+    assert_eq!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(".bank-cleanup-failure.txt")
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

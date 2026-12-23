@@ -7,8 +7,24 @@
 //! resolves `getDisplayMedia` through Chromium's legacy desktop-capture
 //! `getUserMedia` constraints, which do carry the selected `DesktopMediaID`.
 
+use crate::browser::find::safe_bridge_token;
 use crate::ui::chrome::DisplayMediaSource;
 use serde::Deserialize;
+
+/// Maximum bytes accepted for a display-capture bridge payload.
+const MAX_BRIDGE_PAYLOAD_BYTES: usize = 2048;
+/// Maximum bytes accepted for a picker token or device id.
+const MAX_ID_BYTES: usize = 128;
+
+/// Picker request emitted by the renderer shim after `getDisplayMedia`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayMediaRequestPayload {
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub bridge_token: u64,
+}
 
 /// Renderer acknowledgement emitted after the shim consumed a picker token.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -20,29 +36,61 @@ pub struct DisplayMediaAckPayload {
     pub device_id: String,
     #[serde(default)]
     pub audio_requested: bool,
+    #[serde(default)]
+    pub bridge_token: u64,
+}
+
+pub fn parse_request_message(message: &str) -> Option<DisplayMediaRequestPayload> {
+    let payload = message
+        .strip_prefix(crate::events::DISPLAY_MEDIA_CONSOLE_PREFIX)?
+        .trim();
+    if payload.is_empty() || payload.len() > MAX_BRIDGE_PAYLOAD_BYTES {
+        return None;
+    }
+    let parsed: DisplayMediaRequestPayload = serde_json::from_str(payload).ok()?;
+    let token = parsed.token.trim();
+    if token.is_empty() || token.len() > MAX_ID_BYTES {
+        return None;
+    }
+    if !safe_bridge_token(parsed.bridge_token) {
+        return None;
+    }
+    Some(DisplayMediaRequestPayload {
+        token: token.to_string(),
+        bridge_token: parsed.bridge_token,
+    })
 }
 
 pub fn parse_ack_message(message: &str) -> Option<DisplayMediaAckPayload> {
     let payload = message
         .strip_prefix(crate::events::DISPLAY_MEDIA_ACK_CONSOLE_PREFIX)?
         .trim();
-    if payload.is_empty() || payload.len() > 2048 {
+    if payload.is_empty() || payload.len() > MAX_BRIDGE_PAYLOAD_BYTES {
         return None;
     }
     let parsed: DisplayMediaAckPayload = serde_json::from_str(payload).ok()?;
     let token = parsed.token.trim();
-    if token.is_empty() || token.len() > 128 {
+    if token.is_empty() || token.len() > MAX_ID_BYTES {
         return None;
     }
     let device_id = parsed.device_id.trim();
-    if device_id.len() > 128 {
+    if device_id.len() > MAX_ID_BYTES {
+        return None;
+    }
+    if !safe_bridge_token(parsed.bridge_token) {
         return None;
     }
     Some(DisplayMediaAckPayload {
         token: token.to_string(),
         device_id: device_id.to_string(),
         audio_requested: parsed.audio_requested,
+        bridge_token: parsed.bridge_token,
     })
+}
+
+/// Build the display-capture shim with the per-load bridge token embedded.
+pub fn shim_script(bridge_token: u64) -> String {
+    RENDERER_SHIM.replace("__KASUMI_DISPLAY_BRIDGE_TOKEN__", &bridge_token.to_string())
 }
 
 /// Page shim installed by the browser process after each main-frame load.
@@ -54,6 +102,7 @@ pub fn parse_ack_message(message: &str) -> Option<DisplayMediaAckPayload> {
 /// well after load end.
 pub const RENDERER_SHIM: &str = r#"
 (() => {
+  const BRIDGE_TOKEN = __KASUMI_DISPLAY_BRIDGE_TOKEN__;
   const SHIM_FLAG = '__kasumiBrowserShimInstalled__';
   // Never consult a page-writable window flag to decide whether to install:
   // a page could pre-seed a property (even a non-configurable getter that
@@ -139,7 +188,8 @@ pub const RENDERER_SHIM: &str = r#"
         console.log('__KASUMI_DISPLAY_MEDIA_ACK__:' + JSON.stringify({
           token: key,
           deviceId: String(deviceId),
-          audioRequested: !!audioRequested
+          audioRequested: !!audioRequested,
+          bridgeToken: BRIDGE_TOKEN
         }));
       } catch (_) {}
       const video = constraints.video && typeof constraints.video === 'object'
@@ -186,7 +236,7 @@ pub const RENDERER_SHIM: &str = r#"
     try {
       Object.defineProperty(window, '__kasumiResolveDisplayMedia', {
         value: resolveDisplayMedia,
-        configurable: false,
+        configurable: true,
         enumerable: false,
         writable: false
       });
@@ -200,7 +250,10 @@ pub const RENDERER_SHIM: &str = r#"
           }
         }, 120000);
         pendingDisplays.set(token, { resolve, reject, constraints, timer });
-        console.log('__KASUMI_DISPLAY_MEDIA_REQUEST__:' + token);
+        console.log('__KASUMI_DISPLAY_MEDIA_REQUEST__:' + JSON.stringify({
+          token: token,
+          bridgeToken: BRIDGE_TOKEN
+        }));
       });
     };
     if (proto) proto.getDisplayMedia = requestDisplaySource;

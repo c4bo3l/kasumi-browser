@@ -53,6 +53,7 @@ fn try_compile(program: &str, args: &[&str], current_dir: &Path) -> CompileAttem
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/sha256.rs");
     println!("cargo:rerun-if-changed=assets/icons/windows/kasumi-browser.ico");
     println!("cargo:rerun-if-changed=assets/filters/easylist.txt");
     println!("cargo:rerun-if-changed=assets/filters/easyprivacy.txt");

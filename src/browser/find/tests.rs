@@ -1,15 +1,18 @@
 use super::{
-    clear_script, focus_script, next_script, parse_result, run_script, shim_script, RENDERER_SHIM,
+    clear_script, focus_script, fresh_bridge_token, next_script, parse_result, run_script,
+    safe_bridge_token, shim_script, JS_MAX_SAFE_INTEGER, RENDERER_SHIM,
 };
 
 #[test]
 fn parses_bounded_rich_find_payloads() {
     let message = concat!(
         "__KASUMI_FIND_RESULT__:",
-        r#"{"requestId":7,"count":2,"activeOrdinal":1,"snippets":[],"error":"","cleared":false}"#
+        r#"{"requestId":7,"auth":99,"bridgeToken":12345,"count":2,"activeOrdinal":1,"snippets":[],"error":"","cleared":false}"#
     );
     let payload = parse_result(message).expect("valid payload");
     assert_eq!(payload.request_id, 7);
+    assert_eq!(payload.auth, 99);
+    assert_eq!(payload.bridge_token, 12345);
     assert_eq!(payload.count, 2);
     assert_eq!(payload.active_ordinal, 1);
     assert!(parse_result("ordinary page logging").is_none());
@@ -26,21 +29,73 @@ fn rejects_oversized_payloads() {
 
 #[test]
 fn renderer_scripts_target_the_installed_shim() {
-    let run = run_script(11, 3, 99, "error|timeout", true, false, false, true);
+    let bridge_token = fresh_bridge_token();
+    let run = run_script(
+        11,
+        bridge_token,
+        3,
+        99,
+        "error|timeout",
+        true,
+        false,
+        false,
+        true,
+    );
     assert!(run.contains("f.run("));
     assert!(run.contains("requestId"));
     assert!(run.contains("f.__kasumiOwner!==11"));
-    assert!(clear_script(11).contains("f.clear()"));
+    assert!(run.contains(&format!("f.__kasumiBridgeToken!=={bridge_token}")));
+    assert!(run.contains(&format!("const BRIDGE_TOKEN = {bridge_token};")));
+    assert!(clear_script(11, bridge_token).contains("f.clear()"));
     assert!(
         run.contains("clear(false)"),
         "internal reset must stay silent"
     );
-    assert!(focus_script(11, 4).contains("f.focus(3)"));
-    assert!(next_script(11, true).contains("f.next(true)"));
+    assert!(focus_script(11, bridge_token, 4).contains("f.focus(3)"));
+    assert!(next_script(11, bridge_token, true).contains("f.next(true)"));
     assert!(RENDERER_SHIM.contains("CSS.highlights"));
     assert!(RENDERER_SHIM.contains("createTreeWalker"));
-    assert!(shim_script(42).contains("const OWNER = 42;"));
-    assert!(shim_script(42).contains("__kasumiFind"));
+    assert!(RENDERER_SHIM.contains("__KASUMI_FIND_BRIDGE_TOKEN__"));
+    assert!(RENDERER_SHIM.contains("payload.bridgeToken = BRIDGE_TOKEN;"));
+    assert!(shim_script(42, 77).contains("const OWNER = 42;"));
+    assert!(shim_script(42, 77).contains("const BRIDGE_TOKEN = 77;"));
+    assert!(shim_script(42, 77).contains("__kasumiFind"));
+}
+
+#[test]
+fn shim_script_embeds_per_load_bridge_token_and_reinstalls_on_new_token() {
+    let first = shim_script(42, 77);
+    assert!(first.contains("const OWNER = 42;"));
+    assert!(first.contains("const BRIDGE_TOKEN = 77;"));
+    assert!(!first.contains("__KASUMI_FIND_BRIDGE_TOKEN__"));
+    assert!(first.contains("existing.__kasumiBridgeToken === BRIDGE_TOKEN"));
+    assert!(
+        first.contains("existing.__kasumiShim !== true"),
+        "page-seeded objects must not be clobbered"
+    );
+    assert!(
+        first.contains("__kasumiShim: true"),
+        "our shim must be recognizable for reinstall"
+    );
+    assert!(
+        first.contains("configurable: true"),
+        "a new per-load token must be able to replace the previous shim"
+    );
+
+    let second = shim_script(42, 78);
+    assert!(second.contains("const BRIDGE_TOKEN = 78;"));
+    assert!(!second.contains("const BRIDGE_TOKEN = 77;"));
+
+    for script in [
+        run_script(42, 77, 1, 77, "x", false, false, false, false),
+        clear_script(42, 77),
+        focus_script(42, 77, 1),
+        next_script(42, 77, false),
+    ] {
+        assert!(script.contains("f.__kasumiOwner===42") || script.contains("f.__kasumiOwner!==42"));
+        assert!(script.contains("f.__kasumiBridgeToken"));
+        assert!(script.contains("77"));
+    }
 }
 
 #[test]
@@ -52,6 +107,8 @@ fn parse_result_rejects_malformed_and_wrong_typed_payloads() {
         "__KASUMI_FIND_RESULT__:null",
         "__KASUMI_FIND_RESULT__:[]",
         "__KASUMI_FIND_RESULT__:{\"requestId\":\"not-a-number\"}",
+        "__KASUMI_FIND_RESULT__:{\"bridgeToken\":\"not-a-number\"}",
+        "__KASUMI_FIND_RESULT__:{\"bridgeToken\":-1}",
         "__KASUMI_FIND_RESULT__:{\"snippets\":\"not-an-array\"}",
         "__KASUMI_FIND_RESULT__:{\"cleared\":\"yes\"}",
     ] {
@@ -62,10 +119,12 @@ fn parse_result_rejects_malformed_and_wrong_typed_payloads() {
 #[test]
 fn parse_result_preserves_cleared_error_and_snippets() {
     let payload = parse_result(
-            "__KASUMI_FIND_RESULT__:{\"requestId\":9,\"count\":0,\"activeOrdinal\":0,\"snippets\":[{\"ordinal\":1,\"before\":\"a\",\"matched\":\"b\",\"after\":\"c\",\"heading\":\"h\",\"href\":\"https://x.example/\",\"line\":\"l\",\"sentence\":\"s\"}],\"error\":\"bad regex\",\"cleared\":true,\"unknown\":123}",
+            "__KASUMI_FIND_RESULT__:{\"requestId\":9,\"auth\":7,\"bridgeToken\":456,\"count\":0,\"activeOrdinal\":0,\"snippets\":[{\"ordinal\":1,\"before\":\"a\",\"matched\":\"b\",\"after\":\"c\",\"heading\":\"h\",\"href\":\"https://x.example/\",\"line\":\"l\",\"sentence\":\"s\"}],\"error\":\"bad regex\",\"cleared\":true,\"unknown\":123}",
         )
         .expect("valid payload");
     assert_eq!(payload.request_id, 9);
+    assert_eq!(payload.auth, 7);
+    assert_eq!(payload.bridge_token, 456);
     assert!(payload.cleared);
     assert_eq!(payload.error, "bad regex");
     assert_eq!(payload.snippets.len(), 1);
@@ -75,7 +134,7 @@ fn parse_result_preserves_cleared_error_and_snippets() {
 #[test]
 fn run_script_escapes_untrusted_queries_into_json_literals() {
     let query = "line1\nline2 \"quote\" \\slash \\u{2028} 日本語";
-    let script = run_script(11, 4, 98, query, false, true, true, false);
+    let script = run_script(11, 77, 4, 98, query, false, true, true, false);
     let escaped = serde_json::to_string(query).expect("serialize query");
     assert!(
         script.contains(&format!("\"query\":{escaped}")),
@@ -90,11 +149,11 @@ fn run_script_escapes_untrusted_queries_into_json_literals() {
 
 #[test]
 fn find_script_ordinals_saturate_at_zero() {
-    assert!(focus_script(11, 0).contains("f.focus(0)"));
-    assert!(focus_script(11, -7).contains("f.focus(0)"));
-    assert!(focus_script(11, i32::MIN).contains("f.focus(0)"));
-    assert!(next_script(11, false).contains("f.next(false)"));
-    assert!(next_script(11, true).contains("f.next(true)"));
+    assert!(focus_script(11, 77, 0).contains("f.focus(0)"));
+    assert!(focus_script(11, 77, -7).contains("f.focus(0)"));
+    assert!(focus_script(11, 77, i32::MIN).contains("f.focus(0)"));
+    assert!(next_script(11, 77, false).contains("f.next(false)"));
+    assert!(next_script(11, 77, true).contains("f.next(true)"));
 }
 
 #[test]
@@ -113,4 +172,86 @@ fn find_payload_size_limit_is_enforced_at_boundary() {
         parse_result(&near).is_some(),
         "payload just under cap should parse"
     );
+}
+
+#[test]
+fn fresh_bridge_tokens_are_nonzero_js_safe_and_round_trip() {
+    assert_eq!(JS_MAX_SAFE_INTEGER, (1u64 << 53) - 1);
+    assert_eq!(
+        (JS_MAX_SAFE_INTEGER as f64) as u64,
+        JS_MAX_SAFE_INTEGER,
+        "the maximum safe integer must survive a JS Number round-trip"
+    );
+    assert!(!safe_bridge_token(0));
+    assert!(safe_bridge_token(JS_MAX_SAFE_INTEGER));
+    assert!(!safe_bridge_token(JS_MAX_SAFE_INTEGER + 1));
+
+    let mut previous = 0u64;
+    for _ in 0..10_000 {
+        let token = fresh_bridge_token();
+        assert_ne!(token, 0, "bridge tokens must be nonzero");
+        assert!(
+            token <= JS_MAX_SAFE_INTEGER,
+            "token {token} exceeds JS Number.MAX_SAFE_INTEGER"
+        );
+        assert!(safe_bridge_token(token));
+        // Exact IEEE-754 double / JavaScript number round-trip.
+        let as_number = token as f64;
+        assert_eq!(as_number as u64, token);
+        // JSON number round-trip, as used by the console bridge.
+        let json = serde_json::to_string(&token).expect("serialize token");
+        let parsed: u64 = serde_json::from_str(&json).expect("parse token");
+        assert_eq!(parsed, token);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json value");
+        assert_eq!(value.as_u64(), Some(token));
+        assert_eq!(value.as_f64(), Some(as_number));
+        if previous != 0 {
+            assert_ne!(token, previous, "consecutive tokens must differ");
+        }
+        previous = token;
+    }
+}
+
+#[test]
+fn tokens_above_js_safe_integer_do_not_round_trip_and_are_not_generated() {
+    // 2^53 + 1 is the classic integer JavaScript cannot represent exactly.
+    let unsafe_token = JS_MAX_SAFE_INTEGER + 2;
+    assert!(!safe_bridge_token(unsafe_token));
+    assert_ne!(
+        (unsafe_token as f64) as u64,
+        unsafe_token,
+        "test premise: token must be unrepresentable as a JS Number"
+    );
+
+    // Parsing stays permissive, but the client compares it against a safe
+    // current token, so an unsafe or forged payload can never match.
+    let payload = parse_result(&format!(
+        "__KASUMI_FIND_RESULT__:{{\"requestId\":1,\"bridgeToken\":{unsafe_token}}}"
+    ))
+    .expect("permissive parse");
+    assert_eq!(payload.bridge_token, unsafe_token);
+    assert!(!safe_bridge_token(payload.bridge_token));
+
+    // A legacy payload without bridgeToken defaults to 0 and is rejected by
+    // the same safe-token predicate.
+    let missing =
+        parse_result("__KASUMI_FIND_RESULT__:{\"requestId\":1}").expect("legacy payload parses");
+    assert_eq!(missing.bridge_token, 0);
+    assert!(!safe_bridge_token(missing.bridge_token));
+}
+
+#[test]
+fn find_result_payload_round_trips_bridge_token_and_auth() {
+    let bridge_token = fresh_bridge_token();
+    let auth = fresh_bridge_token();
+    let message = format!(
+        "__KASUMI_FIND_RESULT__:{{\"requestId\":7,\"auth\":{auth},\"bridgeToken\":{bridge_token},\"count\":2,\"activeOrdinal\":1,\"snippets\":[],\"error\":\"\",\"cleared\":false}}"
+    );
+    let payload = parse_result(&message).expect("valid payload");
+    assert_eq!(payload.request_id, 7);
+    assert_eq!(payload.auth, auth);
+    assert_eq!(payload.bridge_token, bridge_token);
+    assert_eq!(payload.bridge_token, bridge_token as f64 as u64);
+    assert!(safe_bridge_token(payload.bridge_token));
+    assert!(safe_bridge_token(payload.auth));
 }

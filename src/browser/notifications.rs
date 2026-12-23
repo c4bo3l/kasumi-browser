@@ -7,6 +7,7 @@
 //! messages. The browser process owns the native permission prompt, the
 //! transient notification window, and the click-through back into the page.
 
+use crate::browser::find::safe_bridge_token;
 use serde::Deserialize;
 
 /// Console marker used by the shim when a page calls
@@ -30,6 +31,8 @@ pub struct NotificationPermissionPayload {
     pub token: String,
     #[serde(default)]
     pub origin: String,
+    #[serde(default, rename = "bridgeToken")]
+    pub bridge_token: u64,
 }
 
 /// Notification payload sent by the renderer shim.
@@ -48,6 +51,8 @@ pub struct NotificationPayload {
     pub require_interaction: bool,
     #[serde(default)]
     pub origin: String,
+    #[serde(default, rename = "bridgeToken")]
+    pub bridge_token: u64,
 }
 
 /// Close payload sent by `notification.close()`.
@@ -55,6 +60,8 @@ pub struct NotificationPayload {
 pub struct NotificationClosePayload {
     #[serde(default)]
     pub id: String,
+    #[serde(default, rename = "bridgeToken")]
+    pub bridge_token: u64,
 }
 
 /// Truncate text on a character boundary so multibyte site content cannot make
@@ -85,19 +92,20 @@ where
 pub fn parse_permission_message(message: &str) -> Option<NotificationPermissionPayload> {
     let payload: NotificationPermissionPayload =
         parse_payload(message, NOTIFICATION_PERMISSION_CONSOLE_PREFIX)?;
-    if payload.token.trim().is_empty() {
+    if !safe_bridge_token(payload.bridge_token) || payload.token.trim().is_empty() {
         return None;
     }
     Some(NotificationPermissionPayload {
         token: payload.token.trim().to_string(),
         origin: payload.origin.trim().to_string(),
+        bridge_token: payload.bridge_token,
     })
 }
 
 pub fn parse_show_message(message: &str) -> Option<NotificationPayload> {
     let payload: NotificationPayload = parse_payload(message, NOTIFICATION_SHOW_CONSOLE_PREFIX)?;
     let id = payload.id.trim();
-    if id.is_empty() {
+    if !safe_bridge_token(payload.bridge_token) || id.is_empty() {
         return None;
     }
     Some(NotificationPayload {
@@ -107,18 +115,28 @@ pub fn parse_show_message(message: &str) -> Option<NotificationPayload> {
         tag: truncate_chars(payload.tag.trim(), MAX_TITLE_CHARS),
         require_interaction: payload.require_interaction,
         origin: payload.origin.trim().to_string(),
+        bridge_token: payload.bridge_token,
     })
 }
 
 pub fn parse_close_message(message: &str) -> Option<NotificationClosePayload> {
     let payload: NotificationClosePayload =
         parse_payload(message, NOTIFICATION_CLOSE_CONSOLE_PREFIX)?;
-    if payload.id.trim().is_empty() {
+    if !safe_bridge_token(payload.bridge_token) || payload.id.trim().is_empty() {
         return None;
     }
     Some(NotificationClosePayload {
         id: payload.id.trim().to_string(),
+        bridge_token: payload.bridge_token,
     })
+}
+
+/// Build the notification shim with the per-load bridge token embedded.
+pub fn shim_script(bridge_token: u64) -> String {
+    RENDERER_SHIM.replace(
+        "__KASUMI_NOTIFICATION_BRIDGE_TOKEN__",
+        &bridge_token.to_string(),
+    )
 }
 
 /// Page shim installed by the browser process after each main-frame load.
@@ -137,6 +155,7 @@ pub const RENDERER_SHIM: &str = r#"
     });
   } catch (_) {}
 
+  const BRIDGE_TOKEN = __KASUMI_NOTIFICATION_BRIDGE_TOKEN__;
   const PERMISSION_PREFIX = '__KASUMI_NOTIFICATION_PERMISSION__:';
   const SHOW_PREFIX = '__KASUMI_NOTIFICATION_SHOW__:';
   const CLOSE_PREFIX = '__KASUMI_NOTIFICATION_CLOSE__:';
@@ -151,7 +170,10 @@ pub const RENDERER_SHIM: &str = r#"
   const live = new Map();
 
   const post = (prefix, payload) => {
-    try { console.log(prefix + JSON.stringify(payload)); } catch (_) {}
+    try {
+      payload.bridgeToken = BRIDGE_TOKEN;
+      console.log(prefix + JSON.stringify(payload));
+    } catch (_) {}
   };
   const makeId = () => 'kn-' + Date.now() + '-' + Math.random().toString(36).slice(2);
   const dispatch = (notification, type) => {
@@ -300,7 +322,7 @@ pub const RENDERER_SHIM: &str = r#"
     try {
       Object.defineProperty(window, name, {
         value,
-        configurable: false,
+        configurable: true,
         enumerable: false,
         writable: false
       });

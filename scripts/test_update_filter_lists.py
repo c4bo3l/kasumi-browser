@@ -700,9 +700,15 @@ class RepositoryTests(unittest.TestCase):
         self.assertIn("contents: write", workflow)
         self.assertIn("pull-requests: write", workflow)
         self.assertIn("python3 scripts/update-filter-lists.py", workflow)
+        self.assertIn("python3 scripts/verify-filter-list-provenance.py", workflow)
+        self.assertIn(
+            "python3 -m unittest discover -s scripts -p 'test_update_filter_lists.py' -v",
+            workflow,
+        )
         self.assertIn("peter-evans/create-pull-request@", workflow)
         self.assertIn("branch: chore/update-adblock-filter-lists", workflow)
         self.assertIn("base: main", workflow)
+        self.assertIn("if: success()", workflow)
         for path in (
             "assets/filters/easylist.txt",
             "assets/filters/easyprivacy.txt",
@@ -715,15 +721,27 @@ class RepositoryTests(unittest.TestCase):
         ):
             self.assertIn(path, workflow)
 
-
-if __name__ == "__main__":
-    unittest.main()
+        # Validation must execute after the updater and before the PR
+        # create/update step so a failure blocks PR creation/update.
+        update_pos = workflow.index("python3 scripts/update-filter-lists.py")
+        provenance_pos = workflow.index("scripts/verify-filter-list-provenance.py", update_pos)
+        test_pos = workflow.index(
+            "python3 -m unittest discover -s scripts -p 'test_update_filter_lists.py' -v",
+            update_pos,
+        )
+        pr_pos = workflow.index("peter-evans/create-pull-request@", update_pos)
+        self.assertLess(update_pos, provenance_pos)
+        self.assertLess(update_pos, test_pos)
+        self.assertLess(provenance_pos, pr_pos)
+        self.assertLess(test_pos, pr_pos)
 
 
 class HardeningTests(unittest.TestCase):
-    def test_vendored_provenance_matches_files_and_script_passes(self) -> None:
+    def test_vendored_provenance_matches_files_and_verifier_script_passes(self) -> None:
         import hashlib
         import json
+        import subprocess
+        import sys
 
         repo = SCRIPT_PATH.parent.parent
         provenance = json.loads(
@@ -737,6 +755,48 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(entry["sha256"], hashlib.sha256(raw).hexdigest())
             self.assertTrue(entry["url"].startswith("https://"))
 
+        verifier = repo / "scripts" / "verify-filter-list-provenance.py"
+        result = subprocess.run(
+            [sys.executable, str(verifier)],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Filter-list provenance verified", result.stdout)
+        if os.name == "posix":
+            self.assertTrue(os.access(verifier, os.X_OK), "provenance verifier must be executable")
+
+    def test_provenance_verifier_refuses_mutated_filter_lists(self) -> None:
+        import shutil
+        import subprocess
+        import sys
+
+        repo = SCRIPT_PATH.parent.parent
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "scripts"
+            filters = root / "assets" / "filters"
+            scripts.mkdir(parents=True)
+            filters.mkdir(parents=True)
+            verifier = scripts / "verify-filter-list-provenance.py"
+            shutil.copy2(repo / "scripts" / "verify-filter-list-provenance.py", verifier)
+            for source in (repo / "assets" / "filters").iterdir():
+                if source.is_file() and not source.is_symlink():
+                    shutil.copy2(source, filters / source.name)
+            mutated = filters / "easylist.txt"
+            mutated.write_bytes(mutated.read_bytes() + b"||mutated.example^\n")
+            result = subprocess.run(
+                [sys.executable, str(verifier)],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match provenance", result.stderr)
+
     def test_workflows_pin_actions_and_use_scoped_token(self) -> None:
         import re
 
@@ -748,8 +808,38 @@ class HardeningTests(unittest.TestCase):
                     self.assertRegex(line, r"@[0-9a-f]{40}\b")
         filters = (repo / ".github/workflows/filter-lists.yml").read_text(encoding="utf-8")
         self.assertNotIn("FILTER_UPDATE_TOKEN", filters)
+        self.assertNotIn("secrets.PAT", filters)
         self.assertIn("persist-credentials: false", filters)
         self.assertIn("verify-filter-list-provenance.py", filters)
+        pr = (repo / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+        self.assertIn("workflow_dispatch:", pr)
+        self.assertIn(
+            "group: pr-${{ github.event.pull_request.number || github.run_id }}",
+            pr,
+        )
+
+    def test_monthly_workflow_documents_scoped_token_check_limitation(self) -> None:
+        repo = SCRIPT_PATH.parent.parent
+        filters = (repo / ".github/workflows/filter-lists.yml").read_text(encoding="utf-8")
+        # Keep the scoped workflow token, never a PAT.
+        self.assertIn("token: ${{ secrets.GITHUB_TOKEN }}", filters)
+        self.assertNotIn("FILTER_UPDATE_TOKEN", filters)
+        # Document that GITHUB_TOKEN-created PRs do not trigger pull_request
+        # workflows and name the manual dispatch/merge path.
+        self.assertIn("GitHub suppresses `pull_request` workflow runs", filters)
+        self.assertIn("do not trigger", filters)
+        self.assertIn("`workflow_dispatch`", filters)
+        self.assertIn("dispatch/merge path", filters)
+        self.assertIn("GITHUB_STEP_SUMMARY", filters)
+        # The validation gate is ordered before the PR step and the PR step
+        # only runs on success.
+        validation_pos = filters.index("Validate filter lists before PR update")
+        pr_pos = filters.index("Create or update pull request")
+        self.assertLess(validation_pos, pr_pos)
+        pr_block = filters[pr_pos:]
+        self.assertIn("if: success()", pr_block.split("uses:", 1)[0])
+        document_pos = filters.index("Document scoped-token check limitation")
+        self.assertIn("if: success()", filters[document_pos : document_pos + 400])
 
     def test_cef_manifest_covers_all_staged_platforms(self) -> None:
         repo = SCRIPT_PATH.parent.parent
@@ -757,3 +847,26 @@ class HardeningTests(unittest.TestCase):
         platforms = {line.split("|", 1)[0] for line in lines if line and not line.startswith("#")}
         self.assertEqual(platforms, {"macos-x86_64", "windows-x86_64", "linux-x86_64"})
         self.assertTrue((repo / "scripts/verify-cef-runtime.py").is_file())
+
+        macos_paths = {
+            line.split("|", 2)[2]
+            for line in lines
+            if line.startswith("macos-x86_64|")
+        }
+        self.assertGreaterEqual(len(macos_paths), 233)
+        for required in (
+            "Chromium Embedded Framework",
+            "Libraries/libcef_sandbox.dylib",
+            "Libraries/vk_swiftshader_icd.json",
+            "Resources/Info.plist",
+            "Resources/icudtl.dat",
+            "Resources/gpu_shader_cache.bin",
+            "Resources/webui_code_cache.x86_64.pak",
+            "Resources/en.lproj/locale.pak",
+            "Resources/en_GB_FEMININE.lproj/locale.pak",
+        ):
+            self.assertIn(required, macos_paths)
+
+
+if __name__ == "__main__":
+    unittest.main()

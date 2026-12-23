@@ -4,6 +4,27 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.24.2 — Unreleased
+
+### Fixed
+
+- Fixed workspace profile persistence: Shared, Isolated, and Banking CEF request-context profiles are now direct children of the single `<data_dir>/cache` profile root (`cache/shared`, `cache/workspace-<id>`, `cache/bank`) derived from one helper, so CEF creates persistent profiles instead of rejecting nested paths and falling back to off-the-record profiles.
+- Added pre-CEF legacy `<data_dir>/cache/workspaces` migration/quarantine: the workspace-id floor and Banking failure report move to dot-prefixed files in `<data_dir>/cache` (`.workspace-id-high-water`, `.bank-cleanup-failure.txt`), legacy trees are removed safely, and migration/hygiene failures fail closed for persistent and Banking spawns while private contexts remain available.
+- Hardened cache/id privacy edges: atomic fail-closed workspace-id floor writes, isolated-only orphan cache purge, captured originating download buckets, owned-root symlink-chain validation, and general directory creation that permits OS parent symlinks like `/tmp` while rejecting leaf symlinks.
+- Fixed lifecycle regressions: shutdown captures close buckets before clearing tracking, stale/id-less close tracking is acknowledged and expires boundedly, Banking in-use includes pending closes, `BrowserCreated` installs the captured spawn bucket and requeues active tabs on rejection, and all pending creations expire boundedly.
+- Fixed browser hardening regressions: address/title updates are never dropped or rate-limited and coalesce per tab with UTF-8-safe truncation; rich find tokens are JavaScript-safe integers with per-load bridge tokens validated across find, notification, and display shims with scheme-aware `file://` source identity; `FirstPartyUrl` uses bounded lock-free deferred reclamation; failed segment resume/start cancels already-started requests; dead `DownloadStarted` event removed.
+- Completed CEF runtime integrity hardening: macOS manifest generated from the pinned framework tree, strict no-extra/symlink/ambiguous-path verification before bundling and per-file staging, SHA-256 known-answer vectors and build rerun dependency, filter-hash accept/reject tests, provenance verifier execution in tests, and pre-PR validation in the monthly filter-list workflow with the scoped-token check limitation documented.
+
+### Changed
+
+- Added the seeded real-profile runtime probe (`scripts/verify-workspace-profiles.py`) and manual Banking/credential/cleanup verification checklist (`docs/verification/workspace-banking-runtime-check.md`).
+- Added regression tests for the hardening gaps (bridge ack/expiry/cooldown/cleanup, Banking tracking/exit/cache failure, event backlog/coalescing, popup/view-source validation, SaveSession flush, sanitizer/log limits).
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes or any UI loop starts, while the deferred Linux sandbox groundwork (`chrome-sandbox` `root:root` mode `4755`), XWayland/X11 backend behavior, and manual smoke documentation remain passing.
+- Updated README/AGENTS paths and wording to the direct-child profile layout and concrete app-database memory-only Banking wording.
+- Bumped the package, canonical spec, docs, and installer default version from `0.24.1` to `0.24.2`.
+
+---
+
 ## v0.24.1 — Unreleased
 
 ### Fixed

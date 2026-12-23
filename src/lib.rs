@@ -24,8 +24,9 @@ use browser::hibernation::TabManager;
 use browser::workspace_context::BANK_EXIT_CLEANUP_TIMEOUT;
 use cef::CefString;
 use config::{
-    clamp_devtools_height, create_private_dir_all, create_private_temp_dir, rail_width,
-    BrowserPreferences, DEVTOOLS_HEADER_HEIGHT, SHUTDOWN_MAX_WAIT_TICKS, TOP_HUD_HEIGHT,
+    clamp_devtools_height, create_private_dir_all, create_private_dir_all_owned,
+    create_private_temp_dir, rail_width, BrowserPreferences, DEVTOOLS_HEADER_HEIGHT,
+    SHUTDOWN_MAX_WAIT_TICKS, TOP_HUD_HEIGHT,
 };
 use events::{BrowserEventSender, BrowserShortcut, UiAction};
 use storage::db::{StorageHandle, StorageManager};
@@ -951,6 +952,9 @@ struct KasumiBrowserHandler {
     // Set when wgpu/chrome/window startup failed; main() exits with status 1
     // after the regular CEF teardown path runs.
     startup_failed: bool,
+    // Pre-CEF legacy profile-layout migration failure; blocks persistent and
+    // Banking workspace spawns for this launch while private stays allowed.
+    workspace_cache_hygiene_failure: Option<String>,
     // Wakes the winit loop when a CEF/worker callback sends a BrowserEvent.
     wake_proxy: Option<WakeProxy>,
 
@@ -1008,6 +1012,7 @@ impl KasumiBrowserHandler {
             #[cfg(not(target_os = "macos"))]
             cef_shutdown_completed: false,
             startup_failed: false,
+            workspace_cache_hygiene_failure: None,
             wake_proxy: None,
             #[cfg(target_os = "macos")]
             shortcut_monitor: None,
@@ -2415,7 +2420,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             }
         };
         let db_path = data_dir.join("kasumi_browser.db");
-        let workspace_cache_root = data_dir.join("cache").join("workspaces");
+        let workspace_cache_root = workspace_profile_root(&data_dir);
         let preferences = StorageManager::load_preferences(&db_path);
 
         #[allow(unused_mut)]
@@ -2535,13 +2540,14 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                 proxy.wake();
             }
         });
-        let mut tab_manager = TabManager::new(
+        let mut tab_manager = TabManager::new_with_initial_hygiene_failure(
             event_sender,
             rx,
             parent_view,
             rect,
             Some(storage_handle.clone()),
             workspace_cache_root,
+            self.workspace_cache_hygiene_failure.clone(),
             &preferences,
             restored_workspaces,
             restored_bookmarks,
@@ -3428,6 +3434,14 @@ fn cached_runtime_data_dir(
 }
 
 fn compute_runtime_data_dir() -> Result<PathBuf, String> {
+    #[cfg(debug_assertions)]
+    if let Some(directory) = debug_data_dir_override(|name| std::env::var(name).ok()) {
+        return prepare_runtime_data_dir(Some(directory), || {
+            create_private_temp_dir("KasumiBrowser").map_err(|error| {
+                format!("cannot create private temporary application data directory: {error}")
+            })
+        });
+    }
     let current_exe = std::env::current_exe().unwrap_or_default();
     let dev_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target"));
     let resolved =
@@ -3439,6 +3453,37 @@ fn compute_runtime_data_dir() -> Result<PathBuf, String> {
             format!("cannot create private temporary application data directory: {error}")
         })
     })
+}
+
+/// Single helper deriving CEF's user-data/profile root from the runtime data
+/// directory. Both `CefSettings.root_cache_path`/`cache_path` and the
+/// workspace-context profile directories derive from this root so every
+/// persistent profile is a direct child of the same `<data_dir>/cache` tree.
+pub fn workspace_profile_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("cache")
+}
+
+/// Debug-only `KASUMI_DATA_DIR` override used by the runtime profile probe.
+/// Relative, empty, oversized, or NUL-containing values are ignored.
+#[cfg(debug_assertions)]
+fn debug_data_dir_override(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let value = env("KASUMI_DATA_DIR")?;
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.contains('\0')
+        || !Path::new(trimmed).is_absolute()
+    {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => return None,
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(path)
 }
 
 static RUNTIME_DATA_DIRECTORY: OnceLock<Result<PathBuf, String>> = OnceLock::new();
@@ -4247,8 +4292,8 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
             std::process::exit(1);
         }
     };
-    let cache_dir = data_dir.join("cache");
-    if let Err(error) = create_private_dir_all(&cache_dir) {
+    let cache_dir = workspace_profile_root(&data_dir);
+    if let Err(error) = create_private_dir_all_owned(&data_dir, &cache_dir) {
         let message = format!(
             "FATAL: could not create private CEF cache dir {}: {error}",
             cache_dir.display()
@@ -4257,6 +4302,33 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
         persist_fatal_startup_error(&message);
         std::process::exit(1);
     }
+    // Migrate pre-fix `<cache>/workspaces` residue before CEF initializes or
+    // any request context can be created. A migration/quarantine failure is
+    // reported and kept fail-closed: persistent and Banking spawns are refused
+    // for this launch while private contexts remain available.
+    let workspace_cache_hygiene_failure =
+        match browser::workspace_context::migrate_legacy_workspace_layout(&cache_dir) {
+            Ok(outcome) => {
+                if outcome.migrated_floor || outcome.migrated_report || outcome.removed_legacy_tree
+                {
+                    tracing::info!(
+                        "Migrated legacy workspace profile layout (floor={}, report={}, tree_removed={})",
+                        outcome.migrated_floor,
+                        outcome.migrated_report,
+                        outcome.removed_legacy_tree
+                    );
+                }
+                None
+            }
+            Err(error) => {
+                let message = format!(
+                    "Legacy workspace profile migration failed; persistent and Banking workspaces are disabled for this launch: {error}"
+                );
+                tracing::error!("{message}");
+                persist_fatal_startup_error(&message);
+                Some(message)
+            }
+        };
     if let Some(s) = cache_dir.to_str() {
         settings.root_cache_path = CefString::from(s);
         settings.cache_path = CefString::from(s);
@@ -4402,6 +4474,7 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
     }
 
     let mut handler = KasumiBrowserHandler::new();
+    handler.workspace_cache_hygiene_failure = workspace_cache_hygiene_failure;
     handler.wake_proxy = Some(WakeProxy(event_loop.create_proxy()));
 
     let run_error = match event_loop.run_app(&mut handler) {

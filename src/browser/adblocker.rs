@@ -8,7 +8,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::browser::client::new_tab_disposition;
@@ -58,16 +58,26 @@ fn expected_filter_list_hash(name: &str) -> &'static str {
     }
 }
 
-/// Lock-free UI-thread -> CEF IO-thread top-level URL snapshot. Readers load
-/// one atomic pointer and clone the immutable string; retired allocations stay
-/// owned by this snapshot and are freed only when the browser client drops.
+/// Lock-free UI-thread -> CEF IO-thread top-level URL snapshot.
+///
+/// Readers (CEF IO thread) increment `readers` with `SeqCst` before loading
+/// and cloning the current pointer, then decrement with `Release` after the
+/// clone completes. The writer (browser UI thread) swaps in a new pointer,
+/// pushes the old pointer onto a writer-only retired list, and frees retired
+/// allocations only when `readers` is zero on a later `store` or on `Drop`.
+/// There is no UI-thread wait loop and retired strings stay valid for every
+/// concurrent reader.
 pub struct FirstPartyUrl {
     current: AtomicPtr<String>,
-    allocations: Mutex<Vec<*mut String>>,
+    readers: AtomicUsize,
+    retired: Mutex<Vec<*mut String>>,
+    #[cfg(test)]
+    freed_allocations: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-// SAFETY: the current pointer and every retired allocation are immutable
-// Strings; writers serialize only in `allocations` and readers never mutate.
+// SAFETY: `current` and every retired allocation point at immutable Strings.
+// The writer swaps `current` and mutates `retired`; readers only touch
+// `readers` and read `current` under the deferred-free protocol above.
 unsafe impl Send for FirstPartyUrl {}
 unsafe impl Sync for FirstPartyUrl {}
 
@@ -76,52 +86,110 @@ impl FirstPartyUrl {
         let ptr = Box::into_raw(Box::new(url.to_string()));
         Arc::new(Self {
             current: AtomicPtr::new(ptr),
-            allocations: Mutex::new(vec![ptr]),
+            readers: AtomicUsize::new(0),
+            retired: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            freed_allocations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
     pub fn store(&self, url: &str) {
         let new = Box::into_raw(Box::new(url.to_string()));
-        let old = self.current.swap(new, Ordering::AcqRel);
-        let mut allocations = match self.allocations.lock() {
+        let old = self.current.swap(new, Ordering::SeqCst);
+        let mut retired = match self.retired.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        allocations.push(new);
         if !old.is_null() {
-            allocations.push(old);
+            retired.push(old);
+        }
+        // Readers that increment after this check load the already-swapped
+        // `new` pointer; readers still holding an old pointer keep the count
+        // nonzero so the retired list is reclaimed on a later store or Drop.
+        if self.readers.load(Ordering::SeqCst) == 0 {
+            self.free_retired(&mut retired);
         }
     }
 
     pub fn snapshot(&self) -> String {
-        let ptr = self.current.load(Ordering::Acquire);
-        if ptr.is_null() {
+        // Publish the reader before loading the pointer. The CAS loop avoids
+        // wrapping the count (which could let a writer free an in-use string).
+        let mut readers = self.readers.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = readers.checked_add(1) else {
+                return String::new();
+            };
+            match self.readers.compare_exchange_weak(
+                readers,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => readers = observed,
+            }
+        }
+        let ptr = self.current.load(Ordering::SeqCst);
+        let snapshot = if ptr.is_null() {
             String::new()
         } else {
-            // SAFETY: allocations are retained until `Drop`, which cannot run
-            // while this `&self` borrow is live.
+            // SAFETY: being counted as a reader prevents the writer from
+            // reclaiming this pointer until after the clone and decrement.
             unsafe { (*ptr).clone() }
+        };
+        self.readers.fetch_sub(1, Ordering::Release);
+        snapshot
+    }
+
+    fn free_retired(&self, retired: &mut Vec<*mut String>) {
+        for ptr in retired.drain(..) {
+            self.free_pointer(ptr);
         }
+    }
+
+    fn free_pointer(&self, ptr: *mut String) {
+        if ptr.is_null() {
+            return;
+        }
+        #[cfg(test)]
+        self.freed_allocations.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: every pointer came from Box::into_raw and is no longer
+        // reachable by any reader when this is called.
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_allocations(&self) -> usize {
+        let retired = match self.retired.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let current = if self.current.load(Ordering::SeqCst).is_null() {
+            0
+        } else {
+            1
+        };
+        current + retired.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn freed_allocations_handle(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.freed_allocations.clone()
     }
 }
 
 impl Drop for FirstPartyUrl {
     fn drop(&mut self) {
-        let mut allocations = match self.allocations.lock() {
+        let current = self.current.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        // No reader can be active while the owning Arc is dropped.
+        self.free_pointer(current);
+        let mut retired = match self.retired.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        allocations.sort_unstable();
-        allocations.dedup();
-        for ptr in allocations.drain(..) {
-            if !ptr.is_null() {
-                // SAFETY: every pointer came from Box::into_raw and is freed
-                // once when the owning snapshot is dropped.
-                unsafe {
-                    drop(Box::from_raw(ptr));
-                }
-            }
-        }
+        self.free_retired(&mut retired);
     }
 }
 
@@ -179,14 +247,23 @@ pub fn read_filter_list_limited(path: &Path, max_bytes: u64) -> std::io::Result<
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-fn load_filter_list(name: &str, filter_set: &mut FilterSet, parse_opts: ParseOptions) -> bool {
+/// Check `content` against the compile-time SHA-256 pin for `name`. Unknown
+/// lists (no pin) and mismatched content are refused.
+pub(crate) fn filter_list_hash_matches(name: &str, content: &[u8]) -> bool {
     let expected = expected_filter_list_hash(name);
-    for path in current_filter_list_candidates(name) {
-        match read_filter_list_limited(&path, MAX_FILTER_LIST_BYTES) {
+    !expected.is_empty() && crate::sha256::sha256_hex(content).eq_ignore_ascii_case(expected)
+}
+
+fn load_filter_list_from_candidates(
+    name: &str,
+    candidates: &[PathBuf],
+    filter_set: &mut FilterSet,
+    parse_opts: ParseOptions,
+) -> bool {
+    for path in candidates {
+        match read_filter_list_limited(path, MAX_FILTER_LIST_BYTES) {
             Ok(Some(content)) => {
-                if expected.is_empty()
-                    || !crate::sha256::sha256_hex(content.as_bytes()).eq_ignore_ascii_case(expected)
-                {
+                if !filter_list_hash_matches(name, content.as_bytes()) {
                     tracing::error!(
                         "Refusing adblock filter list {}: SHA-256 does not match the pinned build manifest",
                         path.display()
@@ -208,6 +285,15 @@ fn load_filter_list(name: &str, filter_set: &mut FilterSet, parse_opts: ParseOpt
         }
     }
     false
+}
+
+fn load_filter_list(name: &str, filter_set: &mut FilterSet, parse_opts: ParseOptions) -> bool {
+    load_filter_list_from_candidates(
+        name,
+        &current_filter_list_candidates(name),
+        filter_set,
+        parse_opts,
+    )
 }
 
 /// Create and compile the adblock engine.
