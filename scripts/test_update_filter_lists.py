@@ -718,3 +718,42 @@ class RepositoryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HardeningTests(unittest.TestCase):
+    def test_vendored_provenance_matches_files_and_script_passes(self) -> None:
+        import hashlib
+        import json
+
+        repo = SCRIPT_PATH.parent.parent
+        provenance = json.loads(
+            (repo / "assets/filters/provenance.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(provenance.get("schema"), 1)
+        by_name = {entry["file"]: entry for entry in provenance["lists"]}
+        self.assertEqual(set(by_name), {"easylist.txt", "easyprivacy.txt"})
+        for name, entry in by_name.items():
+            raw = (repo / "assets/filters" / name).read_bytes()
+            self.assertEqual(entry["sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertTrue(entry["url"].startswith("https://"))
+
+    def test_workflows_pin_actions_and_use_scoped_token(self) -> None:
+        import re
+
+        repo = SCRIPT_PATH.parent.parent
+        for workflow in ("pr.yml", "filter-lists.yml"):
+            text = (repo / ".github/workflows" / workflow).read_text(encoding="utf-8")
+            for line in text.splitlines():
+                if "uses:" in line:
+                    self.assertRegex(line, r"@[0-9a-f]{40}\b")
+        filters = (repo / ".github/workflows/filter-lists.yml").read_text(encoding="utf-8")
+        self.assertNotIn("FILTER_UPDATE_TOKEN", filters)
+        self.assertIn("persist-credentials: false", filters)
+        self.assertIn("verify-filter-list-provenance.py", filters)
+
+    def test_cef_manifest_covers_all_staged_platforms(self) -> None:
+        repo = SCRIPT_PATH.parent.parent
+        lines = (repo / "assets/cef-runtime.sha256").read_text(encoding="utf-8").splitlines()
+        platforms = {line.split("|", 1)[0] for line in lines if line and not line.startswith("#")}
+        self.assertEqual(platforms, {"macos-x86_64", "windows-x86_64", "linux-x86_64"})
+        self.assertTrue((repo / "scripts/verify-cef-runtime.py").is_file())

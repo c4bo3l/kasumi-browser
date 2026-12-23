@@ -1,6 +1,6 @@
 use crate::browser::find::{
-    parse_result as parse_find_result, FIND_RESULT_CONSOLE_PREFIX, MAX_PAYLOAD_BYTES,
-    RENDERER_SHIM as FIND_RENDERER_SHIM,
+    parse_result as parse_find_result, shim_script as find_shim_script, FIND_RESULT_CONSOLE_PREFIX,
+    MAX_PAYLOAD_BYTES,
 };
 use crate::browser::notifications::{
     parse_close_message, parse_permission_message, parse_show_message,
@@ -10,7 +10,7 @@ use crate::browser::notifications::{
 use crate::events::{
     normalize_permission_origin, BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine,
     DownloadInfo, DownloadState, MediaAccessPermissions, MediaPermissionCallback, PrintOptions,
-    WebNotification, DISPLAY_MEDIA_CONSOLE_PREFIX,
+    WebNotification, DISPLAY_MEDIA_ACK_CONSOLE_PREFIX, DISPLAY_MEDIA_CONSOLE_PREFIX,
 };
 use cef::*;
 use crossbeam_channel::Receiver;
@@ -24,6 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// unbounded stream of renderer events on the UI channel.
 const MAX_CONSOLE_MESSAGE_BYTES: usize = 64 * 1024;
 const CONSOLE_EVENTS_PER_SECOND: u64 = 64;
+const PAGE_EVENTS_PER_SECOND: u64 = 24;
 /// Rich find payloads legitimately exceed ordinary console message caps.
 const MAX_FIND_MESSAGE_BYTES: usize = MAX_PAYLOAD_BYTES + 64;
 
@@ -31,12 +32,18 @@ const MAX_FIND_MESSAGE_BYTES: usize = MAX_PAYLOAD_BYTES + 64;
 /// mutex or blocks under a page console flood.
 struct ConsoleRateLimiter {
     state: AtomicU64,
+    limit: u64,
 }
 
 impl ConsoleRateLimiter {
     fn new() -> Self {
+        Self::with_limit(CONSOLE_EVENTS_PER_SECOND)
+    }
+
+    fn with_limit(limit: u64) -> Self {
         Self {
             state: AtomicU64::new(0),
+            limit: limit.max(1),
         }
     }
 
@@ -47,7 +54,7 @@ impl ConsoleRateLimiter {
             let count = state & 0xffff_ffff;
             let next = if window != window_secs {
                 (window_secs << 32) | 1
-            } else if count >= CONSOLE_EVENTS_PER_SECOND {
+            } else if count >= self.limit {
                 return false;
             } else {
                 state + 1
@@ -78,12 +85,114 @@ pub(crate) fn trusted_notification_origin(main_frame_url: &str, _payload_origin:
     normalize_permission_origin(main_frame_url)
 }
 
-fn browser_main_frame_origin(browser: Option<&mut Browser>) -> String {
-    let url = browser
-        .and_then(|browser| browser.main_frame())
-        .map(|frame| CefString::from(&frame.url()).to_string())
-        .unwrap_or_default();
-    trusted_notification_origin(&url, "")
+/// Internal console control messages are accepted only when the reported
+/// console source has the same web origin as the tab's main frame. This blocks
+/// a cross-origin subframe from borrowing the main-frame origin to mint a
+/// notification or display-capture prompt.
+pub(crate) fn console_source_matches_main(main_frame_url: &str, source_url: &str) -> bool {
+    let main = normalize_permission_origin(main_frame_url);
+    let source = normalize_permission_origin(source_url);
+    !main.is_empty() && main == source
+}
+
+/// Only ordinary web navigations may be opened through renderer popup routes.
+/// Internal/privileged schemes (javascript:, data:, file:, view-source:,
+/// devtools:, chrome-devtools:) must never become a new tab's initial URL.
+pub(crate) fn validate_popup_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\0') {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Some("about:blank".to_string());
+    }
+    match url::Url::parse(trimmed) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Some(trimmed.to_string()),
+        _ => None,
+    }
+}
+
+/// Apply saved media content-setting masks to a request context. Called from
+/// `WorkspaceRequestContextHandler::on_request_context_initialized` on CEF's
+/// UI thread for Shared/Isolated contexts, matching Banking initialization.
+pub(crate) fn apply_content_setting_masks_to_context(
+    context: &RequestContext,
+    masks: &[(String, u32, u32)],
+) {
+    for (origin, allowed, blocked) in masks {
+        if origin.is_empty() {
+            continue;
+        }
+        let requesting_url = CefString::from(origin.as_str());
+        for (bits, content_type) in [
+            (*allowed, ContentSettingTypes::MEDIASTREAM_MIC),
+            (*allowed, ContentSettingTypes::MEDIASTREAM_CAMERA),
+        ] {
+            if bits & MediaAccessPermissions::AUDIO != 0
+                && content_type == ContentSettingTypes::MEDIASTREAM_MIC
+            {
+                context.set_content_setting(
+                    Some(&requesting_url),
+                    None,
+                    content_type,
+                    ContentSettingValues::ALLOW,
+                );
+            }
+            if bits & MediaAccessPermissions::VIDEO != 0
+                && content_type == ContentSettingTypes::MEDIASTREAM_CAMERA
+            {
+                context.set_content_setting(
+                    Some(&requesting_url),
+                    None,
+                    content_type,
+                    ContentSettingValues::ALLOW,
+                );
+            }
+        }
+        if *blocked != 0 {
+            for (bit, content_type) in [
+                (
+                    MediaAccessPermissions::AUDIO,
+                    ContentSettingTypes::MEDIASTREAM_MIC,
+                ),
+                (
+                    MediaAccessPermissions::VIDEO,
+                    ContentSettingTypes::MEDIASTREAM_CAMERA,
+                ),
+            ] {
+                if *blocked & bit != 0 {
+                    context.set_content_setting(
+                        Some(&requesting_url),
+                        None,
+                        content_type,
+                        ContentSettingValues::BLOCK,
+                    );
+                }
+            }
+        }
+    }
+}
+
+wrap_request_context_handler! {
+    pub struct WorkspaceRequestContextHandler {
+        masks: Vec<(String, u32, u32)>,
+    }
+
+    impl RequestContextHandler {
+        fn on_request_context_initialized(&self, request_context: Option<&mut RequestContext>) {
+            if let Some(context) = request_context {
+                apply_content_setting_masks_to_context(context, &self.masks);
+            }
+        }
+    }
+}
+
+/// Build the initialization handler for a Shared/Isolated workspace context so
+/// saved media content settings are applied once CEF finishes creating it.
+pub fn create_workspace_request_context_handler(
+    masks: Vec<(String, u32, u32)>,
+) -> RequestContextHandler {
+    WorkspaceRequestContextHandler::new(masks).into()
 }
 
 /// Shared snapshot of download preferences exposed to the CEF download
@@ -129,6 +238,7 @@ impl SharedDownloadPreferences {
 wrap_life_span_handler! {
     pub struct TabLifeSpanHandler {
         tab_id: u64,
+        generation: u64,
         event_sender: BrowserEventSender,
     }
 
@@ -138,6 +248,7 @@ wrap_life_span_handler! {
                 let _ = self.event_sender.send(BrowserEvent::BrowserCreated {
                     tab_id: self.tab_id,
                     browser: browser.clone(),
+                    generation: self.generation,
                 });
             }
         }
@@ -203,15 +314,17 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
             if let Some(url) = target_url {
-                let url_str = url.to_string();
-                if url_str.is_empty() {
+                let Some(url_str) = validate_popup_url(&url.to_string()) else {
+                    tracing::warn!(
+                        "Blocked popup for tab {} with disallowed target scheme",
+                        self.tab_id
+                    );
                     return 1;
-                }
-
+                };
                 // Never allow CEF to create an untracked popup that inherits
                 // this tab's client and tab_id (its BrowserCreated would
-                // overwrite tab.browser). Route every popup, including
-                // view-source/devtools URLs, through Kasumi's tab manager.
+                // overwrite tab.browser). Route validated web targets through
+                // Kasumi's tab manager.
                 let background = new_tab_disposition(target_disposition).unwrap_or(false);
                 let _ = self.event_sender.send(BrowserEvent::OpenUrlFromTab {
                     tab_id: self.tab_id,
@@ -584,6 +697,7 @@ wrap_permission_handler! {
 wrap_load_handler! {
     pub struct TabLoadHandler {
         tab_id: u64,
+        find_owner: u64,
         event_sender: BrowserEventSender,
     }
 
@@ -656,10 +770,12 @@ wrap_load_handler! {
                 None,
                 0,
             );
-            // Install the non-destructive find highlighter. It is idempotent and
-            // also re-installed by each find request, so a search typed during
-            // the initial navigation still works.
-            frame.execute_java_script(Some(&CefString::from(FIND_RENDERER_SHIM)), None, 0);
+            // Install the non-destructive find highlighter with this tab's
+            // one-token owner marker. It is also re-installed by each find
+            // request, so a search typed during the initial navigation still
+            // works.
+            let find_shim = find_shim_script(self.find_owner);
+            frame.execute_java_script(Some(&CefString::from(find_shim.as_str())), None, 0);
         }
     }
 }
@@ -699,6 +815,9 @@ wrap_display_handler! {
         tab_id: u64,
         event_sender: BrowserEventSender,
         console_limiter: Arc<ConsoleRateLimiter>,
+        address_limiter: Arc<ConsoleRateLimiter>,
+        title_limiter: Arc<ConsoleRateLimiter>,
+        progress_limiter: Arc<ConsoleRateLimiter>,
     }
 
     impl DisplayHandler {
@@ -709,10 +828,14 @@ wrap_display_handler! {
             url: Option<&CefString>,
         ) {
             if let (Some(frame), Some(url)) = (frame, url) {
-                if frame.is_main() != 0 {
+                if frame.is_main() != 0 && self.address_limiter.allow_now() {
+                    let mut url_text = url.to_string();
+                    if url_text.len() > 4096 {
+                        url_text.truncate(4096);
+                    }
                     let _ = self.event_sender.send(BrowserEvent::AddressChange {
                         tab_id: self.tab_id,
-                        url: url.to_string(),
+                        url: url_text,
                     });
                 }
             }
@@ -724,10 +847,17 @@ wrap_display_handler! {
             title: Option<&CefString>,
         ) {
             if let Some(title) = title {
-                let _ = self.event_sender.send(BrowserEvent::TitleChange {
-                    tab_id: self.tab_id,
-                    title: title.to_string(),
-                });
+                if self.title_limiter.allow_now() {
+                    let bounded: String = title
+                        .to_string()
+                        .chars()
+                        .take(crate::events::MAX_CHROME_TEXT_CHARS)
+                        .collect();
+                    let _ = self.event_sender.send(BrowserEvent::TitleChange {
+                        tab_id: self.tab_id,
+                        title: bounded,
+                    });
+                }
             }
         }
 
@@ -753,6 +883,9 @@ wrap_display_handler! {
             _browser: Option<&mut Browser>,
             progress: f64,
         ) {
+            if !self.progress_limiter.allow_now() {
+                return;
+            }
             let _ = self.event_sender.send(BrowserEvent::LoadingProgressChange {
                 tab_id: self.tab_id,
                 progress,
@@ -764,7 +897,7 @@ wrap_display_handler! {
             browser: Option<&mut Browser>,
             _level: LogSeverity,
             message: Option<&CefString>,
-            _source: Option<&CefString>,
+            source: Option<&CefString>,
             _line: i32,
         ) -> i32 {
             let Some(message) = message else {
@@ -790,7 +923,50 @@ wrap_display_handler! {
             if message.len() > allowed_len {
                 return 1;
             }
-            let trusted_origin = browser_main_frame_origin(browser);
+            let main_frame_url = browser
+                .and_then(|browser| browser.main_frame())
+                .map(|frame| CefString::from(&frame.url()).to_string())
+                .unwrap_or_default();
+            let trusted_origin = trusted_notification_origin(&main_frame_url, "");
+            let source_url = source
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let internal_source_allowed =
+                console_source_matches_main(&main_frame_url, &source_url);
+            let is_internal = message.starts_with(DISPLAY_MEDIA_CONSOLE_PREFIX)
+                || message.starts_with(DISPLAY_MEDIA_ACK_CONSOLE_PREFIX)
+                || message.starts_with(FIND_RESULT_CONSOLE_PREFIX)
+                || message.starts_with(NOTIFICATION_PERMISSION_CONSOLE_PREFIX)
+                || message.starts_with(NOTIFICATION_SHOW_CONSOLE_PREFIX)
+                || message.starts_with(NOTIFICATION_CLOSE_CONSOLE_PREFIX);
+            if is_internal && !internal_source_allowed {
+                tracing::warn!(
+                    "Ignoring internal console bridge message for tab {} from non-main-frame source",
+                    self.tab_id
+                );
+                return 1;
+            }
+
+            if message.starts_with(DISPLAY_MEDIA_ACK_CONSOLE_PREFIX) {
+                let Some(payload) = crate::browser::display_capture::parse_ack_message(&message)
+                else {
+                    return 0;
+                };
+                let device_id = if payload.device_id.is_empty() {
+                    None
+                } else {
+                    Some(payload.device_id)
+                };
+                let _ = self
+                    .event_sender
+                    .send(BrowserEvent::DisplayMediaPickerAcknowledged {
+                        tab_id: self.tab_id,
+                        token: payload.token,
+                        device_id,
+                        audio_requested: payload.audio_requested,
+                    });
+                return 1;
+            }
 
             if message.starts_with(DISPLAY_MEDIA_CONSOLE_PREFIX) {
                 let Some(token) = message.strip_prefix(DISPLAY_MEDIA_CONSOLE_PREFIX) else {
@@ -816,6 +992,7 @@ wrap_display_handler! {
                 let _ = self.event_sender.send(BrowserEvent::FindResultRich {
                     tab_id: self.tab_id,
                     request_id: payload.request_id,
+                    auth: payload.auth,
                     count: payload.count,
                     active_ordinal: payload.active_ordinal,
                     snippets: payload.snippets,
@@ -1105,7 +1282,7 @@ fn download_state(item: &DownloadItem) -> DownloadState {
 /// Build the absolute path CEF should hand to the native save dialog. CEF
 /// expects a full file path (not just a directory); without the filename it
 /// can lose the suggested extension and fall back to an extensionless name.
-fn download_target_path(directory: &Path, suggested_name: &str) -> Option<PathBuf> {
+pub(crate) fn download_target_path(directory: &Path, suggested_name: &str) -> Option<PathBuf> {
     if directory.as_os_str().is_empty()
         || !directory.is_absolute()
         || suggested_name.trim().is_empty()
@@ -1208,8 +1385,6 @@ wrap_download_handler! {
                     PathBuf::new()
                 }
             } else if ask {
-                // The native Save-As dialog chooses the destination; avoid
-                // computing the pure fallback path on the CEF callback thread.
                 PathBuf::new()
             } else {
                 crate::config::default_download_directory()
@@ -1219,15 +1394,31 @@ wrap_download_handler! {
                 tracing::error!("No usable download directory is available; canceling download");
                 return 0;
             }
-            let _ = self.event_sender.send(BrowserEvent::DownloadStarted(info));
-            if let Some(path) = download_target_path(&directory, &suggested_name) {
-                let path_text = path.to_string_lossy().to_string();
-                let cef_path = CefString::from(path_text.as_str());
-                callback.cont(Some(&cef_path), show_dialog);
+            // Resolve the destination on the main UI thread so no filesystem
+            // existence/symlink checks run inside a CEF callback. The callback
+            // is retained only by the UI event and continued on that thread.
+            let directory_text = if ask {
+                String::new()
             } else {
-                // No usable server-provided name (or dialog-only destination):
-                // let CEF derive one from the URL and Content-Disposition.
-                callback.cont(None, show_dialog);
+                directory.to_string_lossy().to_string()
+            };
+            if self
+                .event_sender
+                .send(BrowserEvent::DownloadBefore {
+                    tab_id: self.tab_id,
+                    info,
+                    suggested_name,
+                    ask_where_to_save: ask,
+                    directory: directory_text,
+                    callback: (*callback).clone(),
+                })
+                .is_err()
+            {
+                tracing::warn!(
+                    "UI receiver dropped before download destination could be chosen for tab {}",
+                    self.tab_id
+                );
+                (*callback).cont(None, show_dialog);
             }
             1
         }
@@ -1383,19 +1574,24 @@ wrap_client! {
 
 pub fn create_tab_client(
     tab_id: u64,
+    generation: u64,
+    find_owner: u64,
     event_sender: BrowserEventSender,
     adblock_engine: std::sync::Arc<adblock::Engine>,
     adblock_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    first_party_url: std::sync::Arc<RwLock<String>>,
+    first_party_url: std::sync::Arc<super::adblocker::FirstPartyUrl>,
     download_preferences: SharedDownloadPreferences,
     print_options_receiver: Receiver<PrintOptions>,
 ) -> Client {
-    let life_span_handler = TabLifeSpanHandler::new(tab_id, event_sender.clone());
-    let load_handler = TabLoadHandler::new(tab_id, event_sender.clone());
+    let life_span_handler = TabLifeSpanHandler::new(tab_id, generation, event_sender.clone());
+    let load_handler = TabLoadHandler::new(tab_id, find_owner, event_sender.clone());
     let display_handler = TabDisplayHandler::new(
         tab_id,
         event_sender.clone(),
         Arc::new(ConsoleRateLimiter::new()),
+        Arc::new(ConsoleRateLimiter::with_limit(PAGE_EVENTS_PER_SECOND)),
+        Arc::new(ConsoleRateLimiter::with_limit(PAGE_EVENTS_PER_SECOND)),
+        Arc::new(ConsoleRateLimiter::with_limit(PAGE_EVENTS_PER_SECOND)),
     );
     let find_handler = TabFindHandler::new(tab_id, event_sender.clone());
     let keyboard_handler = TabKeyboardHandler::new(tab_id, event_sender.clone());

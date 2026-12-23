@@ -1256,3 +1256,65 @@ fn banking_cleanup_exit_failure_sets_nonzero_exit_status() {
     assert_eq!(handler.exit_status(), 1);
     assert!(super::BANK_EXIT_CLEANUP_TIMEOUT > Duration::ZERO);
 }
+
+#[test]
+fn stale_workspace_overrides_are_pruned_against_existing_workspaces() {
+    let mut preferences = BrowserPreferences::default();
+    preferences
+        .workspace_storage_overrides
+        .insert(1, crate::config::WorkspaceStorageMode::Isolated);
+    preferences
+        .workspace_storage_overrides
+        .insert(7, crate::config::WorkspaceStorageMode::Isolated);
+    preferences.workspace_storage_overrides.insert(
+        crate::config::Workspace::PRIVATE_ID,
+        crate::config::WorkspaceStorageMode::Shared,
+    );
+    let workspaces = vec![crate::config::Workspace::default_workspace()];
+    let pruned = super::prune_workspace_storage_overrides(preferences, &workspaces);
+    assert!(pruned.workspace_storage_overrides.contains_key(&1));
+    assert!(!pruned.workspace_storage_overrides.contains_key(&7));
+    assert!(!pruned
+        .workspace_storage_overrides
+        .contains_key(&crate::config::Workspace::PRIVATE_ID));
+}
+
+#[test]
+fn bounded_shutdown_wait_requires_browser_and_bank_cleanup_completion() {
+    assert!(!super::shutdown_wait_ready(1, 0, false, None));
+    assert!(super::shutdown_wait_ready(
+        1,
+        super::SHUTDOWN_MAX_WAIT_TICKS,
+        false,
+        None
+    ));
+    assert!(!super::shutdown_wait_ready(
+        0,
+        super::SHUTDOWN_MAX_WAIT_TICKS,
+        true,
+        None
+    ));
+    assert!(!super::shutdown_wait_ready(
+        0,
+        1,
+        true,
+        Some(super::BANK_EXIT_CLEANUP_TIMEOUT - Duration::from_millis(1))
+    ));
+    assert!(super::shutdown_wait_ready(
+        0,
+        1,
+        true,
+        Some(super::BANK_EXIT_CLEANUP_TIMEOUT)
+    ));
+    assert!(super::shutdown_wait_ready(0, 0, false, None));
+}
+
+#[test]
+fn overlay_activation_guard_blocks_inactive_process_overlays() {
+    assert!(!super::overlay_front_allowed_for(false, true, true, true));
+    assert!(super::overlay_front_allowed_for(true, false, false, true));
+    assert!(super::overlay_front_allowed_for(false, false, true, false));
+    assert!(!super::overlay_front_allowed_for(
+        false, false, false, false
+    ));
+}

@@ -43,7 +43,9 @@ fn installer_script_has_required_safety_guards() {
         "WriteRegStr HKLM \"${UNINSTALLKEY}\" \"UninstallString\" '\"$INSTDIR\\Uninstall.exe\"'"
     ));
     assert!(installer.contains("MessageBox MB_YESNO"));
-    assert!(installer.contains("RMDir /r \"$UserDataDir\""));
+    assert!(installer.contains("Call un.RemoveTreeSafe"));
+    assert!(!installer.contains("RMDir /r \"$UserDataDir\""));
+    assert!(installer.contains("ReparsePoint"));
 
     // Every install phase checks errors and routes through the rollback
     // handler; ordering keeps registration/uninstaller behind file copy.
@@ -78,14 +80,17 @@ fn installer_script_has_required_safety_guards() {
     assert!(installer.contains("StrCpy $PreExistingInstall \"0\""));
     assert!(installer.contains("StrCmp $PreExistingInstall \"1\" install_cleanup_done"));
     assert!(installer.contains("StrCpy $InstallDirCreated \"1\""));
-    assert!(installer.contains("RMDir /r \"$INSTDIR\""));
-    // Uninstall keeps shortcuts/registry when program files cannot be removed.
+    assert!(installer.contains("Call RemoveTreeSafe"));
+    assert!(!installer.contains("RMDir /r \"$INSTDIR\""));
+    // Uninstall keeps shortcuts/registry when program files cannot be safely
+    // removed, and both trees go through the reparse-point-refusing helper.
     let uninstall_start = installer
         .find("Section \"Uninstall\"")
         .expect("uninstall section");
     let uninstall = &installer[uninstall_start..];
-    assert!(uninstall.contains("IfErrors 0 un_files_removed"));
-    assert!(uninstall.contains("Goto un_files_removed") || uninstall.contains("Abort"));
+    assert!(uninstall.contains("Call un.RemoveTreeSafe"));
+    assert!(uninstall.contains("StrCmp $0 \"0\" un_files_removed"));
+    assert!(uninstall.contains("Abort"));
 }
 
 #[test]
@@ -593,8 +598,6 @@ fn linux_staging_script_gates_root_owned_setuid_helper() {
         "chrome_200_percent.pak",
         "resources.pak",
         "locales",
-        "libEGL.so",
-        "libGLESv2.so",
         "libvk_swiftshader.so",
         "libvulkan.so.1",
         "vk_swiftshader_icd.json",
@@ -748,4 +751,48 @@ fn linux_sandbox_docs_cover_staging_xwayland_and_manual_smoke() {
     assert!(latest.contains("chrome-sandbox"));
     assert!(latest.contains("4755"));
     assert!(latest.contains("XWayland") || latest.contains("X11"));
+}
+
+#[test]
+fn filter_asset_copy_only_includes_allowlisted_regular_files() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let root = std::env::temp_dir().join(format!(
+        "kasumi-bundle-filters-{}-{unique}",
+        std::process::id()
+    ));
+    let filters = root.join("assets/filters");
+    let output = root.join("bundle");
+    std::fs::create_dir_all(&filters).expect("create filter fixture");
+    std::fs::write(filters.join("easylist.txt"), b"||ads.example^").expect("allowlisted fixture");
+    std::fs::write(filters.join("other.txt"), b"||other.example^")
+        .expect("non-allowlisted fixture");
+    assert!(copy_optional_filter_assets(&root, &output).expect("copy allowlisted"));
+    assert!(output.join("assets/filters/easylist.txt").is_file());
+    assert!(!output.join("assets/filters/other.txt").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn filter_asset_copy_rejects_symlinks() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let root = std::env::temp_dir().join(format!(
+        "kasumi-bundle-symlink-{}-{unique}",
+        std::process::id()
+    ));
+    let filters = root.join("assets/filters");
+    let output = root.join("bundle");
+    std::fs::create_dir_all(&filters).expect("create filter fixture");
+    let secret = root.join("outside.txt");
+    std::fs::write(&secret, b"outside data").expect("outside fixture");
+    std::os::unix::fs::symlink(&secret, filters.join("easylist.txt")).expect("symlink fixture");
+    assert!(copy_optional_filter_assets(&root, &output).is_err());
+    assert!(!output.join("assets/filters/easylist.txt").exists());
+    let _ = std::fs::remove_dir_all(&root);
 }

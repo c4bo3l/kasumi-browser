@@ -1,0 +1,3 @@
+# ADR: Banking exit cleanup waits a bounded 5 seconds, then reports and exits nonzero
+
+Banking cleanup uses asynchronous CEF callbacks. Shutdown cannot wait forever without risking a hung exit. AGENTS.md section 5.4 and plan `story-banking-workspace-clears-data-on-exit-and-blocks-credential-saving-plan.md` (commit `917b5b03d4666116377c8a0ea917d800e82812a2`) bound the exit wait with `BANK_EXIT_CLEANUP_TIMEOUT` (5 seconds). When cleanup finishes, Kasumi removes the context and `bank` cache directory. When the wait expires, Kasumi persists a next-launch failure report, leaves residue fail-closed, and exits nonzero. The team chose this trade-off to keep shutdown bounded and report every unclean exit. The decision governs E02-REQ-07.

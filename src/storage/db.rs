@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -760,15 +760,22 @@ impl StorageManager {
     pub fn start_worker(&self) -> Result<StorageHandle, String> {
         let (tx, rx) = unbounded_channel::<DbCommand>();
         let db_path = self.db_path.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         std::thread::Builder::new()
             .name("sqlite-worker".to_string())
             .spawn(move || {
-                run_worker_loop(db_path, rx);
+                run_worker_loop(db_path, rx, ready_tx);
             })
             .map_err(|error| format!("Failed to spawn sqlite worker thread: {error}"))?;
 
-        Ok(StorageHandle { sender: tx })
+        match ready_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => Ok(StorageHandle { sender: tx }),
+            Ok(Err(error)) => Err(format!("SQLite worker failed to initialize: {error}")),
+            Err(error) => Err(format!(
+                "SQLite worker did not acknowledge initialization: {error}"
+            )),
+        }
     }
 }
 
@@ -1247,11 +1254,20 @@ fn apply_browser_import(
     let _ = reply.send(report);
 }
 
-fn run_worker_loop(db_path: PathBuf, mut rx: UnboundedReceiver<DbCommand>) {
+fn run_worker_loop(
+    db_path: PathBuf,
+    mut rx: UnboundedReceiver<DbCommand>,
+    ready: std::sync::mpsc::SyncSender<Result<(), String>>,
+) {
     let mut conn = match StorageManager::init_db(&db_path) {
-        Ok(c) => c,
+        Ok(c) => {
+            let _ = ready.send(Ok(()));
+            c
+        }
         Err(e) => {
-            tracing::error!("Failed to open SQLite database at {:?}: {}", db_path, e);
+            let message = format!("Failed to open SQLite database at {:?}: {}", db_path, e);
+            tracing::error!("{message}");
+            let _ = ready.send(Err(message));
             return;
         }
     };

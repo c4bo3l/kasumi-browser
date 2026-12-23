@@ -1,4 +1,6 @@
-use super::{clear_script, focus_script, next_script, parse_result, run_script, RENDERER_SHIM};
+use super::{
+    clear_script, focus_script, next_script, parse_result, run_script, shim_script, RENDERER_SHIM,
+};
 
 #[test]
 fn parses_bounded_rich_find_payloads() {
@@ -24,18 +26,21 @@ fn rejects_oversized_payloads() {
 
 #[test]
 fn renderer_scripts_target_the_installed_shim() {
-    let run = run_script(3, "error|timeout", true, false, false, true);
-    assert!(run.contains("__kasumiFind.run("));
+    let run = run_script(11, 3, 99, "error|timeout", true, false, false, true);
+    assert!(run.contains("f.run("));
     assert!(run.contains("requestId"));
-    assert!(clear_script().contains("__kasumiFind.clear()"));
+    assert!(run.contains("f.__kasumiOwner!==11"));
+    assert!(clear_script(11).contains("f.clear()"));
     assert!(
         run.contains("clear(false)"),
         "internal reset must stay silent"
     );
-    assert!(focus_script(4).contains("focus(3)"));
-    assert!(next_script(true).contains("next(true)"));
+    assert!(focus_script(11, 4).contains("f.focus(3)"));
+    assert!(next_script(11, true).contains("f.next(true)"));
     assert!(RENDERER_SHIM.contains("CSS.highlights"));
     assert!(RENDERER_SHIM.contains("createTreeWalker"));
+    assert!(shim_script(42).contains("const OWNER = 42;"));
+    assert!(shim_script(42).contains("__kasumiFind"));
 }
 
 #[test]
@@ -70,7 +75,7 @@ fn parse_result_preserves_cleared_error_and_snippets() {
 #[test]
 fn run_script_escapes_untrusted_queries_into_json_literals() {
     let query = "line1\nline2 \"quote\" \\slash \\u{2028} 日本語";
-    let script = run_script(4, query, false, true, true, false);
+    let script = run_script(11, 4, 98, query, false, true, true, false);
     let escaped = serde_json::to_string(query).expect("serialize query");
     assert!(
         script.contains(&format!("\"query\":{escaped}")),
@@ -85,11 +90,11 @@ fn run_script_escapes_untrusted_queries_into_json_literals() {
 
 #[test]
 fn find_script_ordinals_saturate_at_zero() {
-    assert!(focus_script(0).contains("focus(0)"));
-    assert!(focus_script(-7).contains("focus(0)"));
-    assert!(focus_script(i32::MIN).contains("focus(0)"));
-    assert!(next_script(false).contains("next(false)"));
-    assert!(next_script(true).contains("next(true)"));
+    assert!(focus_script(11, 0).contains("f.focus(0)"));
+    assert!(focus_script(11, -7).contains("f.focus(0)"));
+    assert!(focus_script(11, i32::MIN).contains("f.focus(0)"));
+    assert!(next_script(11, false).contains("f.next(false)"));
+    assert!(next_script(11, true).contains("f.next(true)"));
 }
 
 #[test]

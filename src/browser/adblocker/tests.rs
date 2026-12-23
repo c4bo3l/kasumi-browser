@@ -138,22 +138,22 @@ fn filter_list_reads_are_bounded_and_single_file() {
 
 #[test]
 fn internal_views_route_through_the_tab_manager_too() {
+    for dangerous in [
+        "view-source:https://example.com/",
+        "devtools://devtools/bundled/inspector.html",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "data:text/html,hi",
+    ] {
+        assert_eq!(
+            route_open_url(dangerous, WindowOpenDisposition::NEW_FOREGROUND_TAB),
+            None,
+            "popup route must reject {dangerous}"
+        );
+    }
     assert_eq!(
-        route_open_url(
-            "view-source:https://example.com/",
-            WindowOpenDisposition::NEW_FOREGROUND_TAB
-        ),
-        Some(("view-source:https://example.com/".to_string(), false))
-    );
-    assert_eq!(
-        route_open_url(
-            "devtools://devtools/bundled/inspector.html",
-            WindowOpenDisposition::NEW_BACKGROUND_TAB
-        ),
-        Some((
-            "devtools://devtools/bundled/inspector.html".to_string(),
-            true
-        ))
+        route_open_url("about:blank", WindowOpenDisposition::NEW_FOREGROUND_TAB),
+        Some(("about:blank".to_string(), false))
     );
     assert_eq!(
         route_open_url("https://example.com/", WindowOpenDisposition::CURRENT_TAB),

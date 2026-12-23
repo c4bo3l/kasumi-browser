@@ -9,7 +9,7 @@ ${StrStr}
 ${UnStrStr}
 
 !ifndef APPVERSION
-  !define APPVERSION "0.24.0"
+  !define APPVERSION "0.24.1"
 !endif
 !ifndef STAGING_DIR
   !define STAGING_DIR "target/windows-staging"
@@ -79,6 +79,45 @@ Function un.CheckKasumiNotRunning
     MessageBox MB_OK|MB_ICONSTOP "${APPNAME} is running. Please close all ${APPNAME} windows and try again." /SD IDOK
     Abort
   un_check_done:
+FunctionEnd
+
+; Remove a directory tree only after PowerShell verifies the root and every
+; descendant are real filesystem objects, never NTFS reparse points/junctions.
+; Push the path; the function leaves the PowerShell exit code on the stack.
+Function RemoveTreeSafe
+  Exch $R0
+  Push $R1
+  Push $R2
+  Push $R3
+  Push $R4
+  System::Call 'kernel32::SetEnvironmentVariableW(w "KASUMI_REMOVE_PATH", w "$R0") i'
+  nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $$p = $$env:KASUMI_REMOVE_PATH; if (-not $$p -or $$p -match "^[A-Za-z]:\\?$$") { exit 2 }; if (Test-Path -LiteralPath $$p) { $$item = Get-Item -LiteralPath $$p -Force; if ($$item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 3 }; $$entries = Get-ChildItem -LiteralPath $$p -Force -Recurse -ErrorAction Stop; foreach ($$entry in $$entries) { if ($$entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 4 } }; Remove-Item -LiteralPath $$p -Recurse -Force -ErrorAction Stop }; exit 0 } catch { exit 5 }"'
+  Pop $R3
+  Pop $R4
+  StrCpy $R0 $R3
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Exch $R0
+FunctionEnd
+
+Function un.RemoveTreeSafe
+  Exch $R0
+  Push $R1
+  Push $R2
+  Push $R3
+  Push $R4
+  System::Call 'kernel32::SetEnvironmentVariableW(w "KASUMI_REMOVE_PATH", w "$R0") i'
+  nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $$p = $$env:KASUMI_REMOVE_PATH; if (-not $$p -or $$p -match "^[A-Za-z]:\\?$$") { exit 2 }; if (Test-Path -LiteralPath $$p) { $$item = Get-Item -LiteralPath $$p -Force; if ($$item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 3 }; $$entries = Get-ChildItem -LiteralPath $$p -Force -Recurse -ErrorAction Stop; foreach ($$entry in $$entries) { if ($$entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 4 } }; Remove-Item -LiteralPath $$p -Recurse -Force -ErrorAction Stop }; exit 0 } catch { exit 5 }"'
+  Pop $R3
+  Pop $R4
+  StrCpy $R0 $R3
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Exch $R0
 FunctionEnd
 
 Section "Kasumi Browser" SecApp
@@ -160,7 +199,9 @@ Section "Kasumi Browser" SecApp
   DeleteRegKey HKLM "${UNINSTALLKEY}"
   Delete "$INSTDIR\Uninstall.exe"
   StrCmp $InstallDirCreated "1" 0 install_cleanup_done
-  RMDir /r "$INSTDIR"
+  Push "$INSTDIR"
+  Call RemoveTreeSafe
+  Pop $0
   install_cleanup_done:
   Abort
   install_finished:
@@ -176,17 +217,21 @@ Section "Uninstall"
   ; intact so the user can retry instead of leaving an orphaned entry.
   ClearErrors
   Delete "$INSTDIR\Uninstall.exe"
-  RMDir /r "$INSTDIR"
-  IfErrors 0 un_files_removed
-    MessageBox MB_OK|MB_ICONSTOP "Could not remove $INSTDIR. No shortcuts or registry entries were removed. Close any running Kasumi Browser processes and try again." /SD IDOK
+  Push "$INSTDIR"
+  Call un.RemoveTreeSafe
+  Pop $0
+  StrCmp $0 "0" un_files_removed
+    MessageBox MB_OK|MB_ICONSTOP "Could not safely remove $INSTDIR (reparse points are refused). No shortcuts or registry entries were removed." /SD IDOK
     Abort
   un_files_removed:
 
   MessageBox MB_YESNO|MB_ICONQUESTION "Also remove Kasumi Browser user data and cache for the current user?$\r$\n$UserDataDir" /SD IDNO IDNO un_skip_data
   ClearErrors
-  RMDir /r "$UserDataDir"
-  IfErrors 0 un_skip_data
-    MessageBox MB_OK|MB_ICONEXCLAMATION "Kasumi Browser was uninstalled, but some user data in $UserDataDir could not be removed." /SD IDOK
+  Push "$UserDataDir"
+  Call un.RemoveTreeSafe
+  Pop $0
+  StrCmp $0 "0" un_skip_data
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Kasumi Browser was uninstalled, but some user data in $UserDataDir could not be safely removed (reparse points are refused)." /SD IDOK
   un_skip_data:
 
   Delete "$SMPROGRAMS\Kasumi Browser\*.*"

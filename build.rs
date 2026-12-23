@@ -4,6 +4,17 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+include!("src/sha256.rs");
+
+fn hash_filter(manifest_dir: &str, name: &str) -> std::io::Result<String> {
+    let path = Path::new(manifest_dir).join("assets/filters").join(name);
+    match fs::read(&path) {
+        Ok(bytes) => Ok(sha256_hex(&bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error),
+    }
+}
+
 /// MSVC-style resource compilers treat a leading `/` as an option, so POSIX
 /// absolute paths cannot be passed as arguments. The command runs from the
 /// output directory and receives just the file name, which works regardless of
@@ -43,8 +54,19 @@ fn try_compile(program: &str, args: &[&str], current_dir: &Path) -> CompileAttem
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icons/windows/kasumi-browser.ico");
+    println!("cargo:rerun-if-changed=assets/filters/easylist.txt");
+    println!("cargo:rerun-if-changed=assets/filters/easyprivacy.txt");
+    println!("cargo:rerun-if-changed=assets/filters/provenance.json");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
     println!("cargo:rerun-if-env-changed=TARGET");
+
+    let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    if let Ok(hash) = hash_filter(&manifest_dir, "easylist.txt") {
+        println!("cargo:rustc-env=KASUMI_EASYLIST_SHA256={hash}");
+    }
+    if let Ok(hash) = hash_filter(&manifest_dir, "easyprivacy.txt") {
+        println!("cargo:rustc-env=KASUMI_EASYPRIVACY_SHA256={hash}");
+    }
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "linux" {

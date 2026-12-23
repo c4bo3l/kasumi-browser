@@ -8,6 +8,7 @@ mod config;
 mod events;
 #[cfg(any(target_os = "linux", test))]
 mod linux_sandbox;
+mod sha256;
 mod storage;
 mod ui;
 #[cfg(target_os = "windows")]
@@ -1237,6 +1238,21 @@ impl KasumiBrowserHandler {
             return;
         }
 
+        let main_focused = self.window.as_ref().is_some_and(|w| w.has_focus());
+        let notification_focused = self
+            .notification_window
+            .as_ref()
+            .is_some_and(|w| w.has_focus());
+        if !overlay_front_allowed_for(
+            app_is_active(),
+            notification_focused,
+            main_focused,
+            cfg!(any(target_os = "macos", target_os = "windows")),
+        ) {
+            self.hide_web_notification_overlay();
+            return;
+        }
+
         if self.notification_window.is_none() {
             #[allow(unused_mut)]
             let mut attrs = Window::default_attributes()
@@ -1247,6 +1263,7 @@ impl KasumiBrowserHandler {
                 ))
                 .with_decorations(false)
                 .with_resizable(false)
+                .with_active(false)
                 .with_visible(false)
                 .with_window_level(WindowLevel::AlwaysOnTop);
             #[cfg(not(windows))]
@@ -1420,6 +1437,18 @@ impl KasumiBrowserHandler {
             self.hide_tooltip_overlay();
             return;
         };
+
+        let main_focused = self.window.as_ref().is_some_and(|w| w.has_focus());
+        let tooltip_focused = self.tooltip_window.as_ref().is_some_and(|w| w.has_focus());
+        if !overlay_front_allowed_for(
+            app_is_active(),
+            tooltip_focused,
+            main_focused,
+            cfg!(any(target_os = "macos", target_os = "windows")),
+        ) {
+            self.hide_tooltip_overlay();
+            return;
+        }
 
         if self.tooltip_window.is_none() {
             #[allow(unused_mut)]
@@ -1649,7 +1678,10 @@ impl KasumiBrowserHandler {
 
     /// Persist and apply a preference document emitted by the Settings UI.
     fn apply_preferences(&mut self, preferences: BrowserPreferences) {
-        let preferences = preferences.normalized();
+        let mut preferences = preferences.normalized();
+        if let Some(tm) = self.tab_manager.as_ref() {
+            preferences = prune_workspace_storage_overrides(preferences, &tm.workspaces);
+        }
         let rail_default_changed =
             self.chrome_state.preferences.rail_expanded != preferences.rail_expanded;
         self.chrome_state.set_preferences(preferences.clone());
@@ -1923,6 +1955,36 @@ fn app_is_active() -> bool {
 #[cfg(target_os = "linux")]
 fn app_is_active() -> bool {
     false
+}
+
+/// Drop durable storage overrides whose workspace id no longer exists so a
+/// stale preference entry cannot silently configure a future workspace.
+fn prune_workspace_storage_overrides(
+    mut preferences: BrowserPreferences,
+    workspaces: &[crate::config::Workspace],
+) -> BrowserPreferences {
+    let valid: std::collections::HashSet<u64> = workspaces
+        .iter()
+        .filter(|workspace| !crate::config::Workspace::is_reserved_ephemeral_id(workspace.id))
+        .map(|workspace| workspace.id)
+        .collect();
+    preferences
+        .workspace_storage_overrides
+        .retain(|workspace_id, _| valid.contains(workspace_id));
+    preferences
+}
+
+/// Decide whether the bounded shutdown wait may proceed to CEF teardown.
+fn shutdown_wait_ready(
+    pending_browser_closes: u32,
+    ticks: u32,
+    bank_cleanup_pending: bool,
+    bank_cleanup_elapsed: Option<std::time::Duration>,
+) -> bool {
+    let browser_done = pending_browser_closes == 0 || ticks >= SHUTDOWN_MAX_WAIT_TICKS;
+    let bank_done = !bank_cleanup_pending
+        || bank_cleanup_elapsed.is_some_and(|elapsed| elapsed >= BANK_EXIT_CLEANUP_TIMEOUT);
+    browser_done && bank_done
 }
 
 /// Decide whether the shared overlay may show and take focus. macOS and
@@ -2495,6 +2557,25 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         self.chrome = Some(chrome);
         self.tab_manager = Some(tab_manager);
         self.storage_handle = Some(storage_handle);
+        // Prune durable overrides for workspace ids that no longer exist so a
+        // stale database row cannot silently configure a future workspace id.
+        if let Some(tm) = self.tab_manager.as_ref() {
+            let before = self
+                .chrome_state
+                .preferences
+                .workspace_storage_overrides
+                .len();
+            let prefs = prune_workspace_storage_overrides(
+                self.chrome_state.preferences.clone(),
+                &tm.workspaces,
+            );
+            if prefs.workspace_storage_overrides.len() != before {
+                self.chrome_state.set_preferences(prefs.clone());
+                if let Some(storage) = self.storage_handle.as_ref() {
+                    storage.save_preferences(prefs);
+                }
+            }
+        }
         self.needs_redraw = true;
         self.apply_layout();
         window.request_redraw();
@@ -2646,11 +2727,16 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                         Vec::new()
                     };
                     if !actions.is_empty() {
+                        let activates_source = actions.iter().any(|action| {
+                            matches!(action, UiAction::ActivateWebNotification { .. })
+                        });
                         let _ = self.chrome_state.take_web_notification();
                         self.hide_web_notification_overlay();
                         self.handle_ui_actions(actions);
-                        if let Some(main) = self.window.as_ref() {
-                            main.focus_window();
+                        if activates_source && app_is_active() {
+                            if let Some(main) = self.window.as_ref() {
+                                main.focus_window();
+                            }
                         }
                     }
                     self.sync_web_notification_overlay(event_loop);
@@ -3012,13 +3098,8 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                 .tab_manager
                 .as_ref()
                 .is_some_and(|tm| tm.bank_cleanup_pending());
-            let browser_wait_done = pending == 0 || self.shutdown_ticks >= SHUTDOWN_MAX_WAIT_TICKS;
-            let bank_wait_done = !bank_pending
-                || self
-                    .shutdown_started_at
-                    .is_some_and(|started| started.elapsed() >= BANK_EXIT_CLEANUP_TIMEOUT);
-
-            if browser_wait_done && bank_wait_done {
+            let bank_elapsed = self.shutdown_started_at.map(|started| started.elapsed());
+            if shutdown_wait_ready(pending, self.shutdown_ticks, bank_pending, bank_elapsed) {
                 if pending > 0 {
                     tracing::info!(
                         "Proceeding to CEF shutdown with {} close callback(s) pending",
@@ -3373,16 +3454,15 @@ fn runtime_data_dir() -> Result<PathBuf, String> {
 
 const FATAL_STARTUP_LOG_FILE: &str = "startup-fatal.log";
 
-/// Append a fatal startup message to `data_dir/startup-fatal.log`.
+/// Append a fatal startup message to `data_dir/startup-fatal.log` with private,
+/// no-follow file handling and a bounded message size.
 fn append_fatal_startup_log(data_dir: &Path, message: &str) -> std::io::Result<()> {
     use std::io::Write;
 
     let path = data_dir.join(FATAL_STARTUP_LOG_FILE);
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    writeln!(file, "{message}")?;
+    let mut file = crate::config::open_private_append_file(&path)?;
+    let bounded: String = message.chars().take(2048).collect();
+    writeln!(file, "{bounded}")?;
     Ok(())
 }
 
@@ -4169,10 +4249,13 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
     };
     let cache_dir = data_dir.join("cache");
     if let Err(error) = create_private_dir_all(&cache_dir) {
-        tracing::warn!(
-            "Could not create private CEF cache dir {}: {error}",
+        let message = format!(
+            "FATAL: could not create private CEF cache dir {}: {error}",
             cache_dir.display()
         );
+        tracing::error!("{message}");
+        persist_fatal_startup_error(&message);
+        std::process::exit(1);
     }
     if let Some(s) = cache_dir.to_str() {
         settings.root_cache_path = CefString::from(s);

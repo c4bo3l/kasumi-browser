@@ -42,6 +42,10 @@ for required in \
 done
 [ -d "$RELEASE_DIR/locales" ] || fail "missing CEF locales directory: $RELEASE_DIR/locales"
 
+python3 "$REPO_ROOT/scripts/verify-cef-runtime.py" \
+    --platform linux-x86_64 --root "$RELEASE_DIR" \
+    || fail "CEF runtime integrity verification failed for $RELEASE_DIR"
+
 rm -rf "$STAGING_DIR"
 mkdir -p "$STAGING_DIR"
 
@@ -58,11 +62,10 @@ for runtime in \
 done
 cp -R "$RELEASE_DIR/locales" "$STAGING_DIR/locales"
 
-# Optional SwiftShader/Vulkan graphics runtime files when present in the CEF
-# distribution. These are not required for the sandbox layout.
+# Optional pinned SwiftShader/Vulkan graphics runtime files when present in
+# the CEF distribution. These are not required for the sandbox layout and are
+# covered by the pinned runtime manifest.
 for optional in \
-    libEGL.so \
-    libGLESv2.so \
     libvk_swiftshader.so \
     libvulkan.so.1 \
     vk_swiftshader_icd.json; do
@@ -71,14 +74,19 @@ for optional in \
     fi
 done
 
-if [ -d "$REPO_ROOT/assets/filters" ]; then
+if [ -e "$REPO_ROOT/assets/filters" ] || [ -L "$REPO_ROOT/assets/filters" ]; then
+    [ -d "$REPO_ROOT/assets/filters" ] && [ ! -L "$REPO_ROOT/assets/filters" ] \
+        || fail "refusing symlinked or non-directory filter asset root $REPO_ROOT/assets/filters"
+    while IFS= read -r -d '' entry; do
+        fail "refusing symlink or non-regular filter asset: $entry"
+    done < <(find "$REPO_ROOT/assets/filters" -mindepth 1 \( -type l -o ! -type f \) -print0)
     mkdir -p "$STAGING_DIR/assets/filters"
-    shopt -s nullglob
-    filters=("$REPO_ROOT/assets/filters"/*.txt)
-    shopt -u nullglob
-    if [ "${#filters[@]}" -gt 0 ]; then
-        cp "${filters[@]}" "$STAGING_DIR/assets/filters/"
-    fi
+    for name in easylist.txt easyprivacy.txt; do
+        source_filter="$REPO_ROOT/assets/filters/$name"
+        if [ -f "$source_filter" ] && [ ! -L "$source_filter" ]; then
+            cp "$source_filter" "$STAGING_DIR/assets/filters/$name"
+        fi
+    done
 fi
 
 # Enforce Chromium's SUID helper ownership/mode. chown runs before chmod

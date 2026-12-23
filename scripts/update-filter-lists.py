@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import http.client
+import json
 import os
 import re
 import sys
@@ -32,6 +34,7 @@ FILTER_LISTS = (
     ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
     ("easyprivacy.txt", "https://easylist.to/easylist/easyprivacy.txt"),
 )
+FILTER_PROVENANCE_FILENAME = "provenance.json"
 
 MAX_FILTER_LIST_BYTES = 16 * 1024 * 1024
 FRESHNESS_DAYS = 30
@@ -271,8 +274,27 @@ def plan_updates(
     updates: dict[Path, bytes] = {readme_path: readme_updated.encode("utf-8")}
 
     filters_dir = root / "assets" / "filters"
+    provenance_lists = []
+    url_by_name = dict(FILTER_LISTS)
     for filename, content in lists:
-        updates[filters_dir / filename] = content.encode("utf-8")
+        encoded = content.encode("utf-8")
+        updates[filters_dir / filename] = encoded
+        provenance_lists.append(
+            {
+                "file": filename,
+                "url": url_by_name.get(filename, ""),
+                "sha256": hashlib.sha256(encoded).hexdigest(),
+                "bytes": len(encoded),
+            }
+        )
+    provenance = {
+        "schema": 1,
+        "fetched_at": today.isoformat(),
+        "lists": provenance_lists,
+    }
+    updates[filters_dir / FILTER_PROVENANCE_FILENAME] = (
+        json.dumps(provenance, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
 
     if skip_version_bump:
         return updates

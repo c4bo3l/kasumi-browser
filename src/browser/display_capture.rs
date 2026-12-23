@@ -8,6 +8,42 @@
 //! `getUserMedia` constraints, which do carry the selected `DesktopMediaID`.
 
 use crate::ui::chrome::DisplayMediaSource;
+use serde::Deserialize;
+
+/// Renderer acknowledgement emitted after the shim consumed a picker token.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayMediaAckPayload {
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub audio_requested: bool,
+}
+
+pub fn parse_ack_message(message: &str) -> Option<DisplayMediaAckPayload> {
+    let payload = message
+        .strip_prefix(crate::events::DISPLAY_MEDIA_ACK_CONSOLE_PREFIX)?
+        .trim();
+    if payload.is_empty() || payload.len() > 2048 {
+        return None;
+    }
+    let parsed: DisplayMediaAckPayload = serde_json::from_str(payload).ok()?;
+    let token = parsed.token.trim();
+    if token.is_empty() || token.len() > 128 {
+        return None;
+    }
+    let device_id = parsed.device_id.trim();
+    if device_id.len() > 128 {
+        return None;
+    }
+    Some(DisplayMediaAckPayload {
+        token: token.to_string(),
+        device_id: device_id.to_string(),
+        audio_requested: parsed.audio_requested,
+    })
+}
 
 /// Page shim installed by the browser process after each main-frame load.
 ///
@@ -82,7 +118,7 @@ pub const RENDERER_SHIM: &str = r#"
     if (proto) proto.getUserMedia = serializedGetUserMedia;
   }
   if (typeof originalGetDisplayMedia === 'function') {
-    window.__kasumiResolveDisplayMedia = (token, deviceId) => {
+    const resolveDisplayMedia = (token, deviceId) => {
       const key = String(token);
       const entry = pendingDisplays.get(key);
       if (!entry) return;
@@ -97,6 +133,15 @@ pub const RENDERER_SHIM: &str = r#"
         return;
       }
       const constraints = entry.constraints || {};
+      const audioRequested = constraints.audio === true ||
+        (constraints.audio && typeof constraints.audio === 'object');
+      try {
+        console.log('__KASUMI_DISPLAY_MEDIA_ACK__:' + JSON.stringify({
+          token: key,
+          deviceId: String(deviceId),
+          audioRequested: !!audioRequested
+        }));
+      } catch (_) {}
       const video = constraints.video && typeof constraints.video === 'object'
         ? constraints.video
         : {};
@@ -123,8 +168,6 @@ pub const RENDERER_SHIM: &str = r#"
       if (typeof maxHeight === 'number') mandatory.maxHeight = maxHeight;
       if (typeof maxFrameRate === 'number') mandatory.maxFrameRate = maxFrameRate;
 
-      const audioRequested = constraints.audio === true ||
-        (constraints.audio && typeof constraints.audio === 'object');
       const capture = (withAudio) => callOriginalGetUserMedia({
         audio: withAudio
           ? { mandatory: { chromeMediaSource: 'desktop' } }
@@ -140,6 +183,14 @@ pub const RENDERER_SHIM: &str = r#"
           : capture(false)
       );
     };
+    try {
+      Object.defineProperty(window, '__kasumiResolveDisplayMedia', {
+        value: resolveDisplayMedia,
+        configurable: false,
+        enumerable: false,
+        writable: false
+      });
+    } catch (_) {}
     const requestDisplaySource = (constraints) => {
       const token = 'kdm-' + Date.now() + '-' + Math.random().toString(36).slice(2);
       return new Promise((resolve, reject) => {

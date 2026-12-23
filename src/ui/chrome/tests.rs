@@ -3013,3 +3013,12 @@ fn banking_permission_prompt_uses_memory_only_copy_and_badge() {
         Some("Incognito")
     );
 }
+
+#[test]
+fn toast_geometry_stays_inside_narrow_windows() {
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(180.0, 320.0));
+    let (pos, width) = ChromeRenderer::toast_geometry(screen, true);
+    assert!(width >= 1.0);
+    assert!(pos.x >= screen.left());
+    assert!(pos.x + width <= screen.right() + 0.01);
+}

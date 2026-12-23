@@ -1,3 +1,56 @@
+include!("../sha256.rs");
+
+/// Verify every pinned macOS CEF framework runtime file before code signing.
+fn verify_bundled_cef_framework(
+    framework_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const MANIFEST: &str = include_str!("../../assets/cef-runtime.sha256");
+    let mut verified = 0usize;
+    for line in MANIFEST.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split('|');
+        let (Some(platform), Some(expected), Some(relative), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err("malformed CEF runtime manifest entry".into());
+        };
+        if platform != "macos-x86_64" {
+            continue;
+        }
+        let path = framework_dir.join(relative);
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            format!(
+                "missing bundled CEF runtime file {}: {error}",
+                path.display()
+            )
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(format!(
+                "refusing symlink or non-regular bundled CEF runtime file {}",
+                path.display()
+            )
+            .into());
+        }
+        let bytes = std::fs::read(&path)?;
+        let actual = sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "bundled CEF runtime file {} SHA-256 {actual} does not match pinned {expected}",
+                path.display()
+            )
+            .into());
+        }
+        verified += 1;
+    }
+    if verified == 0 {
+        return Err("no pinned macOS CEF runtime entries were verified".into());
+    }
+    Ok(())
+}
+
 /// Parse the package version at compile time so the bundle can never drift
 /// from `Cargo.toml`.
 #[allow(dead_code)]
@@ -12,9 +65,21 @@ fn copy_optional_filter_assets(
     manifest_dir: &std::path::Path,
     executable_dir: &std::path::Path,
 ) -> std::io::Result<bool> {
+    const ALLOWED_FILTER_FILES: [&str; 2] = ["easylist.txt", "easyprivacy.txt"];
     let filters = manifest_dir.join("assets/filters");
-    if !filters.is_dir() {
-        return Ok(false);
+    let filter_metadata = match std::fs::symlink_metadata(&filters) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if filter_metadata.file_type().is_symlink() || !filter_metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing non-directory filter asset path {}",
+                filters.display()
+            ),
+        ));
     }
     let destination = executable_dir.join("assets/filters");
     std::fs::create_dir_all(&destination)?;
@@ -22,13 +87,32 @@ fn copy_optional_filter_assets(
     for entry in std::fs::read_dir(&filters)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("txt") {
-            continue;
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or non-regular filter asset {}",
+                    path.display()
+                ),
+            ));
         }
-        let Some(name) = path.file_name() else {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        std::fs::copy(&path, destination.join(name))?;
+        if !ALLOWED_FILTER_FILES.contains(&name) {
+            continue;
+        }
+        let destination_path = destination.join(name);
+        if let Ok(metadata) = std::fs::symlink_metadata(&destination_path) {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing filter destination {}", destination_path.display()),
+                ));
+            }
+        }
+        std::fs::copy(&path, &destination_path)?;
         copied = true;
     }
     Ok(copied)
@@ -129,6 +213,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        verify_bundled_cef_framework(
+            &bundle_path.join("Contents/Frameworks/Chromium Embedded Framework.framework"),
+        )?;
         sign_bundle(&bundle_path)?;
 
         println!(
