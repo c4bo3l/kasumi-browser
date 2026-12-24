@@ -19,6 +19,28 @@ pub const MEDIA_PERMISSION_VIDEO: u32 = 2;
 pub const MEDIA_PERMISSION_DESKTOP_AUDIO: u32 = 4;
 pub const MEDIA_PERMISSION_DESKTOP_VIDEO: u32 = 8;
 
+/// TLS protocol version reported by CEF for the active page connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsVersion {
+    #[default]
+    Unknown,
+    Tls13,
+    Tls12,
+    Other,
+}
+
+/// Connection security snapshot shown by native chrome for the active page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionSecurity {
+    #[default]
+    Unknown,
+    Http,
+    Https {
+        tls_version: TlsVersion,
+        certificate_valid: bool,
+    },
+}
+
 /// Console marker used by the renderer shim to request Kasumi's native
 /// screen/window picker before CEF builds a `getDisplayMedia` stream.
 pub const DISPLAY_MEDIA_CONSOLE_PREFIX: &str = "__KASUMI_DISPLAY_MEDIA_REQUEST__:";
@@ -586,6 +608,25 @@ pub enum BrowserEvent {
         tab_id: u64,
         progress: f64,
     },
+    /// Updated HTTPS/TLS status for the active page, derived from CEF's
+    /// visible navigation entry SSL status.
+    ConnectionStatusChange {
+        tab_id: u64,
+        status: ConnectionSecurity,
+    },
+    /// A Banking plain-HTTP main-frame navigation was cancelled so the main
+    /// UI thread can upgrade it to HTTPS before credentials can load.
+    BankingHttpsUpgrade {
+        tab_id: u64,
+        url: String,
+    },
+    /// Banking cancelled an insecure connection (certificate error or an
+    /// unupgradable plain-HTTP navigation).
+    BankingConnectionBlocked {
+        tab_id: u64,
+        url: String,
+        reason: String,
+    },
     RequestBlocked {
         tab_id: u64,
     },
@@ -943,6 +984,26 @@ impl std::fmt::Debug for BrowserEvent {
                 .debug_struct("LoadingProgressChange")
                 .field("tab_id", tab_id)
                 .field("progress", progress)
+                .finish(),
+            Self::ConnectionStatusChange { tab_id, status } => f
+                .debug_struct("ConnectionStatusChange")
+                .field("tab_id", tab_id)
+                .field("status", status)
+                .finish(),
+            Self::BankingHttpsUpgrade { tab_id, url } => f
+                .debug_struct("BankingHttpsUpgrade")
+                .field("tab_id", tab_id)
+                .field("url", url)
+                .finish(),
+            Self::BankingConnectionBlocked {
+                tab_id,
+                url,
+                reason,
+            } => f
+                .debug_struct("BankingConnectionBlocked")
+                .field("tab_id", tab_id)
+                .field("url", url)
+                .field("reason", reason)
                 .finish(),
             Self::RequestBlocked { tab_id } => f
                 .debug_struct("RequestBlocked")

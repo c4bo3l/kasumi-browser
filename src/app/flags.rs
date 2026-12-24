@@ -33,6 +33,49 @@ pub const BROWSER_VALUE_SWITCHES: &[(&str, &str)] = &[
     ("blink-settings", "decodedImageCacheLimitMB=32"),
 ];
 
+/// Tokens and switches that would disable Chromium's hybrid post-quantum TLS
+/// key exchange (X25519MLKEM768). Kasumi must never ship any of them.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const PQC_DISABLING_TOKENS: &[&str] = &["postquantum", "post-quantum", "mlkem", "kyber"];
+#[cfg_attr(not(test), allow(dead_code))]
+pub const PQC_DISABLING_SWITCHES: &[&str] = &[
+    "disable-post-quantum-key-exchange",
+    "disable-post-quantum",
+    "ssl-version-max",
+];
+
+/// Return every configured switch, value, or disabled feature that would
+/// disable hybrid post-quantum key exchange. Empty means PQC defaults are
+/// preserved on every target.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn pqc_disabling_entries(plain: &[&str], valued: &[(&str, &str)]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut inspect = |candidate: &str| {
+        let lower = candidate.to_ascii_lowercase();
+        if PQC_DISABLING_TOKENS
+            .iter()
+            .any(|token| lower.contains(token))
+            || PQC_DISABLING_SWITCHES.iter().any(|switch| lower == *switch)
+        {
+            found.push(candidate.to_string());
+        }
+    };
+    for switch in plain {
+        inspect(switch);
+    }
+    for (switch, value) in valued {
+        inspect(switch);
+        if *switch == "disable-features" || *switch == "enable-features" {
+            for feature in value.split(',') {
+                inspect(feature.trim());
+            }
+        } else {
+            inspect(value);
+        }
+    }
+    found
+}
+
 /// CEF passes `None` or an empty string for the main browser process. Renderer,
 /// GPU, and utility subprocesses re-exec the binary with a non-empty type and
 /// must never receive the browser-only switches.

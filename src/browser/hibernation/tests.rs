@@ -115,6 +115,7 @@ fn add_permission_test_tab(manager: &mut TabManager, id: u64) {
         can_go_back: false,
         can_go_forward: false,
         blocked_requests: 0,
+        connection_security: crate::events::ConnectionSecurity::Unknown,
         pinned: false,
         state: TabState::Active,
         browser: None,
@@ -155,6 +156,104 @@ fn pump_events_reports_whether_any_event_was_handled() {
         .expect("send event");
     assert!(manager.pump_events());
     assert!(!manager.pump_events());
+}
+
+#[test]
+fn connection_status_change_event_updates_tab_and_chrome_state() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 9);
+    let status = crate::events::ConnectionSecurity::Https {
+        tls_version: crate::events::TlsVersion::Tls13,
+        certificate_valid: true,
+    };
+    manager
+        .event_sender
+        .send(BrowserEvent::ConnectionStatusChange { tab_id: 9, status })
+        .expect("send status");
+    assert!(manager.pump_events());
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 9)
+            .map(|tab| tab.connection_security),
+        Some(status)
+    );
+    let mut state = ChromeState::default();
+    manager.update_chrome_state(&mut state);
+    assert_eq!(
+        state
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 9)
+            .map(|tab| tab.connection_security),
+        Some(status)
+    );
+}
+
+#[test]
+fn banking_https_upgrade_event_updates_banking_tab_url_only() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 9);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 9) {
+        tab.workspace_id = Workspace::BANK_ID;
+        tab.url = "http://bank.example/".to_string();
+    }
+    manager
+        .event_sender
+        .send(BrowserEvent::BankingHttpsUpgrade {
+            tab_id: 9,
+            url: "https://bank.example/".to_string(),
+        })
+        .expect("send upgrade");
+    assert!(manager.pump_events());
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 9)
+            .map(|tab| tab.url.as_str()),
+        Some("https://bank.example/")
+    );
+
+    add_permission_test_tab(&mut manager, 10);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 10) {
+        tab.url = "http://normal.example/".to_string();
+    }
+    manager
+        .event_sender
+        .send(BrowserEvent::BankingHttpsUpgrade {
+            tab_id: 10,
+            url: "https://normal.example/".to_string(),
+        })
+        .expect("send upgrade");
+    assert!(manager.pump_events());
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 10)
+            .map(|tab| tab.url.as_str()),
+        Some("http://normal.example/")
+    );
+}
+
+#[test]
+fn banking_connection_blocked_event_queues_native_error_toast() {
+    let mut manager = permission_test_manager();
+    manager
+        .event_sender
+        .send(BrowserEvent::BankingConnectionBlocked {
+            tab_id: 9,
+            url: "https://bank.example/".to_string(),
+            reason: "certificate error".to_string(),
+        })
+        .expect("send blocked");
+    assert!(manager.pump_events());
+    let toasts = manager.consume_bank_toasts();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].1, "Banking");
+    assert_eq!(toasts[0].2, "certificate error");
 }
 
 #[test]
@@ -919,6 +1018,7 @@ fn closed_tab_captures_url_title_and_original_position() {
         can_go_back: true,
         can_go_forward: false,
         blocked_requests: 12,
+        connection_security: crate::events::ConnectionSecurity::Unknown,
         pinned: true,
         state: TabState::Background {
             since: Instant::now(),
@@ -947,6 +1047,7 @@ fn pinned_insertion_indexes_preserve_section_order() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: true,
             state: TabState::Active,
             browser: None,
@@ -962,6 +1063,7 @@ fn pinned_insertion_indexes_preserve_section_order() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: true,
             state: TabState::Hibernated,
             browser: None,
@@ -977,6 +1079,7 @@ fn pinned_insertion_indexes_preserve_section_order() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: false,
             state: TabState::Hibernated,
             browser: None,
@@ -1028,6 +1131,7 @@ fn insertion_indexes_respect_workspace_groups() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: true,
             state: TabState::Hibernated,
             browser: None,
@@ -1043,6 +1147,7 @@ fn insertion_indexes_respect_workspace_groups() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: false,
             state: TabState::Hibernated,
             browser: None,
@@ -1058,6 +1163,7 @@ fn insertion_indexes_respect_workspace_groups() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: true,
             state: TabState::Hibernated,
             browser: None,
@@ -1073,6 +1179,7 @@ fn insertion_indexes_respect_workspace_groups() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: false,
             state: TabState::Hibernated,
             browser: None,
@@ -4420,6 +4527,7 @@ fn add_bank_test_tab(manager: &mut TabManager) -> u64 {
         can_go_back: false,
         can_go_forward: false,
         blocked_requests: 0,
+        connection_security: crate::events::ConnectionSecurity::Unknown,
         pinned: false,
         state: TabState::Active,
         browser: None,
@@ -7065,6 +7173,7 @@ fn bookkeep_browser_created_installs_captured_bucket_and_handles_bank_tracking()
         can_go_back: false,
         can_go_forward: false,
         blocked_requests: 0,
+        connection_security: crate::events::ConnectionSecurity::Unknown,
         pinned: false,
         state: TabState::Active,
         browser: None,

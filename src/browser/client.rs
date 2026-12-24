@@ -8,9 +8,10 @@ use crate::browser::notifications::{
     NOTIFICATION_SHOW_CONSOLE_PREFIX,
 };
 use crate::events::{
-    normalize_permission_origin, BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine,
-    DownloadInfo, DownloadState, MediaAccessPermissions, MediaPermissionCallback, PrintOptions,
-    WebNotification, DISPLAY_MEDIA_ACK_CONSOLE_PREFIX, DISPLAY_MEDIA_CONSOLE_PREFIX,
+    normalize_permission_origin, BrowserEvent, BrowserEventSender, BrowserShortcut,
+    ConnectionSecurity, DownloadEngine, DownloadInfo, DownloadState, MediaAccessPermissions,
+    MediaPermissionCallback, PrintOptions, TlsVersion, WebNotification,
+    DISPLAY_MEDIA_ACK_CONSOLE_PREFIX, DISPLAY_MEDIA_CONSOLE_PREFIX,
 };
 use crate::workspace::ContextBucket;
 use cef::*;
@@ -28,6 +29,55 @@ const CONSOLE_EVENTS_PER_SECOND: u64 = 64;
 const PAGE_EVENTS_PER_SECOND: u64 = 24;
 /// Rich find payloads legitimately exceed ordinary console message caps.
 const MAX_FIND_MESSAGE_BYTES: usize = MAX_PAYLOAD_BYTES + 64;
+
+/// Read the active page's HTTPS/TLS connection status from CEF's visible
+/// navigation entry. Called only from UI-thread CEF callbacks with a borrowed
+/// browser handle; returns `Unknown` when the entry or SSL status is absent.
+fn connection_security_from_browser(browser: Option<&mut Browser>) -> ConnectionSecurity {
+    let Some(browser) = browser else {
+        return ConnectionSecurity::Unknown;
+    };
+    let Some(host) = browser.host() else {
+        return ConnectionSecurity::Unknown;
+    };
+    let Some(entry) = host.visible_navigation_entry() else {
+        return ConnectionSecurity::Unknown;
+    };
+    let url = CefString::from(&entry.url()).to_string();
+    let Ok(parsed) = url::Url::parse(&url) else {
+        return ConnectionSecurity::Unknown;
+    };
+    match parsed.scheme() {
+        "http" => ConnectionSecurity::Http,
+        "https" => {
+            let Some(ssl) = entry.sslstatus() else {
+                return ConnectionSecurity::Unknown;
+            };
+            let tls_version = match ssl.sslversion() {
+                SslVersion::TLS1_3 => TlsVersion::Tls13,
+                SslVersion::TLS1_2 => TlsVersion::Tls12,
+                SslVersion::UNKNOWN => TlsVersion::Unknown,
+                _ => TlsVersion::Other,
+            };
+            let certificate_valid =
+                is_cert_status_error(ssl.cert_status()) == 0 && ssl.is_secure_connection() != 0;
+            ConnectionSecurity::Https {
+                tls_version,
+                certificate_valid,
+            }
+        }
+        _ => ConnectionSecurity::Unknown,
+    }
+}
+
+fn send_connection_status(
+    tab_id: u64,
+    event_sender: &BrowserEventSender,
+    browser: Option<&mut Browser>,
+) {
+    let status = connection_security_from_browser(browser);
+    let _ = event_sender.send(BrowserEvent::ConnectionStatusChange { tab_id, status });
+}
 
 /// Per-window token cap stored in one atomic so CEF's UI thread never takes a
 /// mutex or blocks under a page console flood.
@@ -929,7 +979,7 @@ wrap_load_handler! {
 
         fn on_load_end(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             _http_status_code: i32,
         ) {
@@ -939,6 +989,7 @@ wrap_load_handler! {
             if frame.is_main() == 0 {
                 return;
             }
+            send_connection_status(self.tab_id, &self.event_sender, browser);
             let url = CefStringUtf16::from(&frame.url()).to_string();
             tracing::info!(
                 "CEF main-frame load ended for tab {}: {} (status {})",
@@ -1028,7 +1079,7 @@ wrap_display_handler! {
     impl DisplayHandler {
         fn on_address_change(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
@@ -1043,6 +1094,7 @@ wrap_display_handler! {
                         url: url_text,
                         sequence: 0,
                     });
+                    send_connection_status(self.tab_id, &self.event_sender, browser);
                 }
             }
         }
@@ -1720,6 +1772,7 @@ pub fn create_tab_client(
         adblock_engine,
         adblock_enabled,
         first_party_url,
+        matches!(context_bucket, ContextBucket::Bank),
     );
 
     TabClient::new(

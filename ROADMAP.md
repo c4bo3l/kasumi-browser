@@ -2,7 +2,7 @@
 
 This is the live status board for planned and in-flight work. Detailed shipped history lives in [RELEASE_NOTES.md](RELEASE_NOTES.md); active work items are tracked on the [GitHub issues board](https://github.com/c4bo3l/kasumi-browser/issues) under the milestone [Harden Kasumi for banking-grade use and add Chromium settings and external-app handoff](https://github.com/c4bo3l/kasumi-browser/milestone/1).
 
-Last updated: **2026-12-24** · Current release line: **0.24.4**
+Last updated: **2026-12-25** · Current release line: **0.25.0**
 
 **In progress:** None. Epic [#30 Isolated workspaces and banking profile](https://github.com/c4bo3l/kasumi-browser/issues/30) is **done** at v0.24.4: stories [#66](https://github.com/c4bo3l/kasumi-browser/issues/66) and [#67](https://github.com/c4bo3l/kasumi-browser/issues/67) are built, automated suites pass, and the macOS real-CEF probe passes Shared + two Isolated profiles across 6 launches for cookie/localStorage and HTTP disk-cache persistence/isolation. Residual owner-required runtime checks (interactive Banking checklist 1–8, private-space restart row 10, Windows runtime profile checks, live CEF callback wiring) remain explicitly recorded as unrun in the [verification checklist](docs/verification/workspace-banking-runtime-check.md) and epic record. **Next up:** Epic [#31 Connection safety and PQC verification](https://github.com/c4bo3l/kasumi-browser/issues/31), then the remaining P0 trust foundation.
 
@@ -52,6 +52,8 @@ No active epics. **Next up:** Epic [#31 Connection safety and PQC verification](
 | Pending | P1 | Clear-data controls and malware-filtering DNS | Per-workspace clear-data and clear-on-exit controls; optional filtered DNS-over-HTTPS setting where Chromium supports it. | Epic [#37](https://github.com/c4bo3l/kasumi-browser/issues/37) · Stories [#54](https://github.com/c4bo3l/kasumi-browser/issues/54), [#55](https://github.com/c4bo3l/kasumi-browser/issues/55) (after #30) |
 | Pending | P1 | Release CI and signed artifact publishing | Release tags build macOS, Windows, and Linux artifacts in CI; artifacts are signed and verified, and releases publish checksums and signatures. | Epic [#44](https://github.com/c4bo3l/kasumi-browser/issues/44) · Story [#69](https://github.com/c4bo3l/kasumi-browser/issues/69) |
 | Pending | P1 | Signed auto-update | Update metadata and artifacts verified before install. | Epic [#38](https://github.com/c4bo3l/kasumi-browser/issues/38) · Story [#64](https://github.com/c4bo3l/kasumi-browser/issues/64) (waits on #44) |
+| Pending | P1 | Do Not Track enabled by default | Send Do Not Track signals by default, persist an autosaving native Settings toggle, apply changes to subsequent requests across normal, private, and Banking workspaces without restart, and fall back to enabled with a logged error when the saved value is unreadable. | Story [#80](https://github.com/c4bo3l/kasumi-browser/issues/80) |
+| Pending | P1 | Per-tab adblock toggle from the shield icon | Clicking the top HUD shield toggles ad blocking for the active tab only, shows a distinct disabled icon/tooltip, keeps the per-tab choice across reload/navigation/hibernation wake, and respects the global ad-block switch; the choice stays tab-scoped and is not persisted. | Story [#81](https://github.com/c4bo3l/kasumi-browser/issues/81) |
 
 ### P2 — Daily-driver polish
 

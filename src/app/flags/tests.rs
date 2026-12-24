@@ -1,6 +1,6 @@
 use super::{
     apply_sandbox_settings, apply_windows_settings, is_helper_process_args,
-    is_main_browser_process, BROWSER_SWITCHES, BROWSER_VALUE_SWITCHES,
+    is_main_browser_process, pqc_disabling_entries, BROWSER_SWITCHES, BROWSER_VALUE_SWITCHES,
 };
 use std::collections::HashSet;
 
@@ -143,6 +143,44 @@ fn browser_value_switches_match_the_spec() {
             "missing disabled feature: {feature}"
         );
     }
+}
+
+#[test]
+fn pqc_disabling_switches_and_features_are_absent_on_every_target() {
+    assert!(
+        pqc_disabling_entries(BROWSER_SWITCHES, BROWSER_VALUE_SWITCHES).is_empty(),
+        "shipped launch switches must not disable hybrid post-quantum key exchange"
+    );
+}
+
+#[test]
+fn pqc_guard_rejects_disabling_switches_values_and_features() {
+    assert_eq!(
+        pqc_disabling_entries(
+            &["disable-post-quantum-key-exchange"],
+            &[("ssl-version-max", "tls1.2")]
+        ),
+        vec![
+            "disable-post-quantum-key-exchange".to_string(),
+            "ssl-version-max".to_string()
+        ]
+    );
+    assert_eq!(
+        pqc_disabling_entries(
+            &[],
+            &[
+                ("disable-features", "Translate,PostQuantumKyber,MLKEM"),
+                ("enable-features", "UseMLKEM"),
+            ]
+        )
+        .len(),
+        3
+    );
+    assert!(pqc_disabling_entries(
+        &["process-per-site"],
+        &[("disable-features", "Translate,OptimizationHints")]
+    )
+    .is_empty());
 }
 
 #[test]

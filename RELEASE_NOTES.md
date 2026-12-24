@@ -4,6 +4,32 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.25.0 — Unreleased
+
+### Added
+
+- Added native HTTPS/TLS status to the top HUD URL bar: HTTPS pages show a lock icon with a tooltip naming the TLS version and certificate validity, while plain HTTP shows a lock-open icon and `Not secure · HTTP`.
+- Added Banking connection gating: main-frame plain-HTTP navigations are cancelled and upgraded to HTTPS before credentials can load, and Banking certificate errors cancel navigation with a native error toast; normal-workspace certificate handling stays unchanged.
+- Added `scripts/verify-connection-safety.py` and its unit tests for endpoint PQC X25519MLKEM768 verification (failing and recording any other negotiated group), the negative endpoint path, and certificate-error endpoint probing, wired into PR CI.
+- Added `docs/verification/connection-safety-runtime-check.md` with run instructions, the recorded macOS endpoint results, platform disclosure (Windows/Linux unrun), and the manual Banking connection checklist.
+
+### Changed
+
+- Guarded Kasumi's launch switches, values, and features against any PQC-disabling token or switch (post-quantum, MLKEM, Kyber, `ssl-version-max`), keeping Chromium's hybrid post-quantum key exchange enabled by default.
+- Bumped the package, canonical spec, docs, installer default, and lockfile version from `0.24.4` to `0.25.0`.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --all-targets --offline`
+- `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v`
+- `python3 scripts/verify-connection-safety.py --endpoint cloudflare.com:443 --cert-error-endpoint self-signed.badssl.com:443` (macOS: PASS, X25519MLKEM768, self-signed certificate error)
+- `python3 scripts/verify-connection-safety.py --endpoint cloudflare.com:443 --groups X25519` (expected failure, recorded negotiated group X25519)
+- Live Banking HTTP-upgrade/certificate-error UI checks and Windows runtime probes remain unrun/owner-required and are recorded in `docs/verification/connection-safety-runtime-check.md`.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+---
+
 ## v0.24.4 — Unreleased
 
 ### Fixed

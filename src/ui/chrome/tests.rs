@@ -18,7 +18,7 @@ use super::{
     tooltip_size_for_text, top_hud_tooltip_anchor, truncate_title, workspace_form_actions,
     workspace_rail_entries, BookmarkInfo, ChromePalette, ChromeRenderer, ChromeState, ChromeTheme,
     CommandAction, DevToolsHudAction, DownloadBadge, DownloadSummary, PermissionPrompt,
-    PermissionPromptKind, PrintDialogState, RailEntry, RailMenuAction, SettingsTab,
+    PermissionPromptKind, PrintDialogState, RailEntry, RailIcon, RailMenuAction, SettingsTab,
     TabDisplayState, TabInfo, ToastKind, TopHudNav, WorkspaceInfo, RAIL_STATUS_HEIGHT,
     RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED, TOOLTIP_HEIGHT_COLLAPSED,
     TOOLTIP_HEIGHT_EXPANDED, TOOLTIP_MAX_WIDTH,
@@ -29,8 +29,9 @@ use crate::config::{
     HISTORY_VISIBLE_PAGE_SIZE, RAIL_WIDTH_COLLAPSED, RAIL_WIDTH_EXPANDED, TOP_HUD_HEIGHT,
 };
 use crate::events::{
-    DownloadEngine, DownloadInfo, DownloadNotification, DownloadNotificationKind, DownloadState,
-    PrintOptions, PrintPaperSize, UiAction, WebNotification,
+    ConnectionSecurity, DownloadEngine, DownloadInfo, DownloadNotification,
+    DownloadNotificationKind, DownloadState, PrintOptions, PrintPaperSize, TlsVersion, UiAction,
+    WebNotification,
 };
 use crate::storage::db::HistoryItem;
 use crate::storage::import::{BrowserProfile, BrowserSource, ImportReport};
@@ -46,6 +47,7 @@ fn tab(id: u64, title: &str, url: &str) -> TabInfo {
         is_loading: false,
         display_state: TabDisplayState::Background,
         blocked_requests: 0,
+        connection_security: ConnectionSecurity::Unknown,
         can_go_back: false,
         can_go_forward: false,
         is_pinned: false,
@@ -781,6 +783,65 @@ fn top_hud_tooltip_anchor_clamps_to_the_left_window_edge() {
 fn blocked_shield_tooltips_the_count_without_a_numeric_badge() {
     assert_eq!(ChromeRenderer::blocked_tooltip(0), "0 ads blocked");
     assert_eq!(ChromeRenderer::blocked_tooltip(7), "7 ads blocked");
+}
+
+#[test]
+fn connection_security_tooltip_names_https_and_tls_status() {
+    assert_eq!(
+        ChromeRenderer::connection_security_tooltip(ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls13,
+            certificate_valid: true,
+        }),
+        "HTTPS · TLS 1.3 · certificate valid"
+    );
+    assert_eq!(
+        ChromeRenderer::connection_security_tooltip(ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls12,
+            certificate_valid: true,
+        }),
+        "HTTPS · TLS 1.2 · certificate valid"
+    );
+    assert_eq!(
+        ChromeRenderer::connection_security_tooltip(ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls13,
+            certificate_valid: false,
+        }),
+        "HTTPS · TLS 1.3 · certificate error"
+    );
+    assert_eq!(
+        ChromeRenderer::connection_security_tooltip(ConnectionSecurity::Http),
+        "Not secure · HTTP"
+    );
+    assert_eq!(
+        ChromeRenderer::connection_security_tooltip(ConnectionSecurity::Unknown),
+        "Connection security unknown"
+    );
+}
+
+#[test]
+fn connection_security_icons_match_https_http_and_unknown_states() {
+    assert_eq!(
+        ChromeRenderer::connection_security_icon(ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls13,
+            certificate_valid: true,
+        }),
+        RailIcon::Lock
+    );
+    assert_eq!(
+        ChromeRenderer::connection_security_icon(ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls13,
+            certificate_valid: false,
+        }),
+        RailIcon::LockOpen
+    );
+    assert_eq!(
+        ChromeRenderer::connection_security_icon(ConnectionSecurity::Http),
+        RailIcon::LockOpen
+    );
+    assert_eq!(
+        ChromeRenderer::connection_security_icon(ConnectionSecurity::Unknown),
+        RailIcon::Globe
+    );
 }
 
 #[test]

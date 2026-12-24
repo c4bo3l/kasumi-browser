@@ -34,9 +34,9 @@ use crate::config::{
     MIN_IDLE_TIMEOUT_MINUTES, TOP_HUD_HEIGHT,
 };
 use crate::events::{
-    sanitize_chrome_text, DownloadEngine, DownloadInfo, DownloadNotification,
+    sanitize_chrome_text, ConnectionSecurity, DownloadEngine, DownloadInfo, DownloadNotification,
     DownloadNotificationKind, DownloadState, FindOptions, FindSnippet, PrintOptions,
-    PrintPaperSize, UiAction, WebNotification,
+    PrintPaperSize, TlsVersion, UiAction, WebNotification,
 };
 use crate::storage::db::HistoryItem;
 use crate::storage::import::{BrowserProfile, BrowserSource, ImportReport};
@@ -723,6 +723,8 @@ enum RailIcon {
     Private,
     Bank,
     Globe,
+    Lock,
+    LockOpen,
     DisplayScreen,
     DisplayWindow,
     Close,
@@ -865,6 +867,7 @@ pub struct TabInfo {
     pub is_loading: bool,
     pub display_state: TabDisplayState,
     pub blocked_requests: u32,
+    pub connection_security: ConnectionSecurity,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub is_pinned: bool,
@@ -3191,6 +3194,61 @@ impl ChromeRenderer {
         format!("{blocked} ads blocked")
     }
 
+    /// Tooltip describing the active page's HTTPS and TLS connection status.
+    pub fn connection_security_tooltip(status: ConnectionSecurity) -> String {
+        match status {
+            ConnectionSecurity::Https {
+                tls_version,
+                certificate_valid,
+            } => {
+                let tls = match tls_version {
+                    TlsVersion::Tls13 => "TLS 1.3",
+                    TlsVersion::Tls12 => "TLS 1.2",
+                    TlsVersion::Other => "TLS",
+                    TlsVersion::Unknown => "TLS unknown",
+                };
+                let certificate = if certificate_valid {
+                    "certificate valid"
+                } else {
+                    "certificate error"
+                };
+                format!("HTTPS · {tls} · {certificate}")
+            }
+            ConnectionSecurity::Http => "Not secure · HTTP".to_string(),
+            ConnectionSecurity::Unknown => "Connection security unknown".to_string(),
+        }
+    }
+
+    fn connection_security_icon(status: ConnectionSecurity) -> RailIcon {
+        match status {
+            ConnectionSecurity::Https {
+                certificate_valid: true,
+                ..
+            } => RailIcon::Lock,
+            ConnectionSecurity::Https {
+                certificate_valid: false,
+                ..
+            }
+            | ConnectionSecurity::Http => RailIcon::LockOpen,
+            ConnectionSecurity::Unknown => RailIcon::Globe,
+        }
+    }
+
+    fn connection_security_color(status: ConnectionSecurity, palette: &ChromePalette) -> Color32 {
+        match status {
+            ConnectionSecurity::Https {
+                certificate_valid: true,
+                ..
+            } => palette.shield_ok,
+            ConnectionSecurity::Https {
+                certificate_valid: false,
+                ..
+            } => palette.text,
+            ConnectionSecurity::Http => palette.text_dim,
+            ConnectionSecurity::Unknown => palette.rail_accent,
+        }
+    }
+
     /// Map a top HUD navigation click to its tab action. Disabled controls
     /// (no history or no active tab) emit nothing.
     pub fn top_hud_nav_action(
@@ -3593,9 +3651,23 @@ impl ChromeRenderer {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
 
-                            let (icon_rect, _) =
+                            let security_status = active_tab(state)
+                                .map_or(ConnectionSecurity::Unknown, |tab| tab.connection_security);
+                            let (icon_rect, security_response) =
                                 ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                            paint_rail_icon(ui, icon_rect, RailIcon::Globe, palette.rail_accent);
+                            paint_rail_icon(
+                                ui,
+                                icon_rect,
+                                Self::connection_security_icon(security_status),
+                                Self::connection_security_color(security_status, palette),
+                            );
+                            Self::set_hud_tooltip(
+                                ctx,
+                                screen,
+                                state,
+                                &security_response,
+                                Self::connection_security_tooltip(security_status),
+                            );
                             ui.add_space(5.0);
 
                             // Two 20px action slots fill the remaining width so
@@ -8809,11 +8881,11 @@ fn rail_icon_glyph(icon: RailIcon) -> &'static str {
         ICON_ACCOUNT_BALANCE, ICON_ADD, ICON_ARROW_BACK, ICON_ARROW_FORWARD, ICON_BEDTIME,
         ICON_BOOK, ICON_BOOKMARK_ADD, ICON_CHECK, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT,
         ICON_CLOSE, ICON_CODE, ICON_CONTENT_COPY, ICON_DELETE, ICON_DESKTOP_WINDOWS, ICON_DOWNLOAD,
-        ICON_DRAG_HANDLE, ICON_EDIT, ICON_EXPAND_MORE, ICON_FOLDER_OPEN, ICON_MEMORY, ICON_MENU,
-        ICON_MUSIC_NOTE, ICON_NEW_WINDOW, ICON_NOTIFICATIONS, ICON_OPEN_IN_NEW, ICON_PALETTE,
-        ICON_PAUSE, ICON_PIN, ICON_PLAY_ARROW, ICON_PRINT, ICON_PUBLIC, ICON_PUSH_PIN,
-        ICON_REFRESH, ICON_ROCKET, ICON_SCHOOL, ICON_SEARCH, ICON_SETTINGS, ICON_SHIELD, ICON_STAR,
-        ICON_UPLOAD, ICON_VISIBILITY_OFF, ICON_WORK,
+        ICON_DRAG_HANDLE, ICON_EDIT, ICON_EXPAND_MORE, ICON_FOLDER_OPEN, ICON_LOCK, ICON_LOCK_OPEN,
+        ICON_MEMORY, ICON_MENU, ICON_MUSIC_NOTE, ICON_NEW_WINDOW, ICON_NOTIFICATIONS,
+        ICON_OPEN_IN_NEW, ICON_PALETTE, ICON_PAUSE, ICON_PIN, ICON_PLAY_ARROW, ICON_PRINT,
+        ICON_PUBLIC, ICON_PUSH_PIN, ICON_REFRESH, ICON_ROCKET, ICON_SCHOOL, ICON_SEARCH,
+        ICON_SETTINGS, ICON_SHIELD, ICON_STAR, ICON_UPLOAD, ICON_VISIBILITY_OFF, ICON_WORK,
     };
 
     match icon {
@@ -8832,6 +8904,8 @@ fn rail_icon_glyph(icon: RailIcon) -> &'static str {
         RailIcon::Private => ICON_VISIBILITY_OFF.into(),
         RailIcon::Bank => ICON_ACCOUNT_BALANCE.into(),
         RailIcon::Globe => ICON_PUBLIC.into(),
+        RailIcon::Lock => ICON_LOCK.into(),
+        RailIcon::LockOpen => ICON_LOCK_OPEN.into(),
         RailIcon::DisplayScreen => ICON_DESKTOP_WINDOWS.into(),
         RailIcon::DisplayWindow => ICON_NEW_WINDOW.into(),
         RailIcon::Close => ICON_CLOSE.into(),

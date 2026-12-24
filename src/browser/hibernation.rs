@@ -47,9 +47,10 @@ use crate::config::{
 };
 use crate::events::{
     normalize_permission_origin, sanitize_chrome_text, BrowserEvent, BrowserEventSender,
-    BrowserShortcut, DownloadEngine, DownloadInfo, DownloadNotification, DownloadNotificationKind,
-    DownloadState, FindOptions, FindSnippet, MediaAccessPermissions, MediaPermissionCallback,
-    ParallelDownloadEvent, PrintOptions, QueuedBrowserEvent, UiAction, WebNotification,
+    BrowserShortcut, ConnectionSecurity, DownloadEngine, DownloadInfo, DownloadNotification,
+    DownloadNotificationKind, DownloadState, FindOptions, FindSnippet, MediaAccessPermissions,
+    MediaPermissionCallback, ParallelDownloadEvent, PrintOptions, QueuedBrowserEvent, UiAction,
+    WebNotification,
 };
 
 /// Sanitize and bound page-controlled console payload text before it is
@@ -496,6 +497,7 @@ pub struct Tab {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub blocked_requests: u32,
+    pub connection_security: ConnectionSecurity,
     pub pinned: bool,
     pub state: TabState,
     pub browser: Option<cef::Browser>,
@@ -514,6 +516,7 @@ impl std::fmt::Debug for Tab {
             .field("can_go_back", &self.can_go_back)
             .field("can_go_forward", &self.can_go_forward)
             .field("blocked_requests", &self.blocked_requests)
+            .field("connection_security", &self.connection_security)
             .field("pinned", &self.pinned)
             .field("state", &self.state)
             .field("has_browser", &self.browser.is_some())
@@ -3285,6 +3288,7 @@ impl TabManager {
                 can_go_back: false,
                 can_go_forward: false,
                 blocked_requests: 0,
+                connection_security: ConnectionSecurity::Unknown,
                 pinned: snapshot.is_pinned,
                 state: TabState::Hibernated,
                 browser: None,
@@ -3752,6 +3756,7 @@ impl TabManager {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            connection_security: ConnectionSecurity::Unknown,
             pinned,
             state: if make_active {
                 TabState::Active
@@ -4338,6 +4343,35 @@ impl TabManager {
     fn set_top_frame_url(&self, tab_id: u64, url: &str) {
         if let Some(shared) = self.top_frame_urls.get(&tab_id) {
             shared.store(url);
+        }
+    }
+
+    /// Load the HTTPS replacement for a Banking plain-HTTP navigation that
+    /// the request handler cancelled on the UI thread.
+    fn handle_banking_https_upgrade(&mut self, tab_id: u64, url: &str) {
+        if !url.starts_with("https://") {
+            tracing::warn!("Ignoring non-HTTPS Banking upgrade target for tab {tab_id}");
+            return;
+        }
+        self.set_top_frame_url(tab_id, url);
+        // Retarget the initial-navigation watchdog so a slow HTTPS commit
+        // cannot make the retry loop reissue the cancelled HTTP URL.
+        if let Some(check) = self.pending_navigation_checks.get_mut(&tab_id) {
+            check.target_url = url.to_string();
+        }
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if !Self::is_bank_workspace(tab.workspace_id) {
+            return;
+        }
+        tab.url = url.to_string();
+        if let Some(browser) = tab.browser.as_ref() {
+            if let Some(frame) = browser.main_frame() {
+                let cef_url = CefString::from(url);
+                frame.load_url(Some(&cef_url));
+                tracing::info!("Banking upgraded plain-HTTP navigation for tab {tab_id} to {url}");
+            }
         }
     }
 
@@ -6037,6 +6071,27 @@ impl TabManager {
                 tab_id: _,
                 progress: _,
             } => {}
+            BrowserEvent::ConnectionStatusChange { tab_id, status } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.connection_security = status;
+                }
+            }
+            BrowserEvent::BankingHttpsUpgrade { tab_id, url } => {
+                self.handle_banking_https_upgrade(tab_id, &url);
+            }
+            BrowserEvent::BankingConnectionBlocked {
+                tab_id,
+                url,
+                reason,
+            } => {
+                tracing::warn!(
+                    "Banking connection blocked for tab {} ({}): {}",
+                    tab_id,
+                    url,
+                    reason
+                );
+                self.queue_bank_toast(ToastKind::Error, "Banking", reason);
+            }
             BrowserEvent::RequestBlocked { tab_id } => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.blocked_requests += 1;
@@ -7980,6 +8035,7 @@ impl TabManager {
                     TabState::Hibernated => TabDisplayState::Hibernated,
                 },
                 blocked_requests: t.blocked_requests,
+                connection_security: t.connection_security,
                 can_go_back: t.can_go_back,
                 can_go_forward: t.can_go_forward,
                 is_pinned: t.pinned,

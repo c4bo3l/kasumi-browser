@@ -411,6 +411,75 @@ wrap_resource_request_handler! {
     }
 }
 
+/// Decision for a main-frame navigation observed by the Banking connection
+/// gate. Only plain-HTTP main-frame navigations in the Banking workspace are
+/// upgraded or blocked; every other navigation continues unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BankingNavigationAction {
+    Continue,
+    Upgrade(String),
+    Block,
+}
+
+/// Upgrade a plain-HTTP URL to HTTPS. Returns `None` for non-HTTP or
+/// unparseable URLs.
+pub fn upgrade_http_to_https(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let mut parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    parsed.set_scheme("https").ok()?;
+    if parsed.port() == Some(80) {
+        let _ = parsed.set_port(None);
+    }
+    Some(parsed.to_string())
+}
+
+/// Resolve the Banking navigation action for a main-frame URL.
+pub fn banking_navigation_action(
+    is_bank: bool,
+    is_main_frame: bool,
+    raw_url: &str,
+) -> BankingNavigationAction {
+    if !is_bank || !is_main_frame {
+        return BankingNavigationAction::Continue;
+    }
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return BankingNavigationAction::Continue;
+    }
+    match url::Url::parse(trimmed) {
+        Ok(parsed) if parsed.scheme() != "http" => BankingNavigationAction::Continue,
+        Ok(_) => match upgrade_http_to_https(trimmed) {
+            Some(url) => BankingNavigationAction::Upgrade(url),
+            None => BankingNavigationAction::Block,
+        },
+        Err(_) => {
+            if trimmed.to_ascii_lowercase().starts_with("http://") {
+                BankingNavigationAction::Block
+            } else {
+                BankingNavigationAction::Continue
+            }
+        }
+    }
+}
+
+/// Return the native event for a Banking certificate error, or `None` outside
+/// Banking so normal-workspace certificate handling stays unchanged.
+pub fn certificate_error_event(
+    is_bank: bool,
+    tab_id: u64,
+    request_url: &str,
+    reason: &str,
+) -> Option<BrowserEvent> {
+    is_bank.then(|| BrowserEvent::BankingConnectionBlocked {
+        tab_id,
+        url: request_url.to_string(),
+        reason: reason.to_string(),
+    })
+}
+
 /// Translate an `on_open_urlfrom_tab` request into a Kasumi tab event.
 /// Chromium internal views (view-source/devtools) are routed through the same
 /// verified tab manager path as ordinary popups so no untracked CEF popup can
@@ -426,9 +495,67 @@ wrap_request_handler! {
         resource_request_handler: ResourceRequestHandler,
         event_sender: BrowserEventSender,
         tab_id: u64,
+        is_bank: bool,
     }
 
     impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut cef::Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut cef::Request>,
+            _user_gesture: i32,
+            _is_redirect: i32,
+        ) -> i32 {
+            if !self.is_bank {
+                return 0;
+            }
+            // Treat a missing frame as a main-frame navigation so a Banking
+            // HTTP request can never bypass the connection gate.
+            let is_main_frame = frame.map_or(true, |frame| frame.is_main() != 0);
+            let url = request
+                .map(|request| CefString::from(&request.url()).to_string())
+                .unwrap_or_default();
+            match banking_navigation_action(self.is_bank, is_main_frame, &url) {
+                BankingNavigationAction::Continue => 0,
+                BankingNavigationAction::Upgrade(upgraded) => {
+                    let _ = self.event_sender.send(BrowserEvent::BankingHttpsUpgrade {
+                        tab_id: self.tab_id,
+                        url: upgraded,
+                    });
+                    1
+                }
+                BankingNavigationAction::Block => {
+                    let _ = self
+                        .event_sender
+                        .send(BrowserEvent::BankingConnectionBlocked {
+                            tab_id: self.tab_id,
+                            url,
+                            reason: "Banking blocked a malformed plain-HTTP navigation".to_string(),
+                        });
+                    1
+                }
+            }
+        }
+
+        fn on_certificate_error(
+            &self,
+            _browser: Option<&mut cef::Browser>,
+            cert_error: Errorcode,
+            request_url: Option<&CefString>,
+            _ssl_info: Option<&mut Sslinfo>,
+            _callback: Option<&mut Callback>,
+        ) -> i32 {
+            let url = request_url.map(|url| url.to_string()).unwrap_or_default();
+            let reason = format!("Banking blocked an insecure connection ({cert_error:?})");
+            if let Some(event) = certificate_error_event(self.is_bank, self.tab_id, &url, &reason) {
+                let _ = self.event_sender.send(event);
+            }
+            // Returning 0 cancels the request immediately, preserving CEF's
+            // default certificate handling outside Banking as well.
+            0
+        }
+
         fn on_open_urlfrom_tab(
             &self,
             _browser: Option<&mut cef::Browser>,
@@ -477,6 +604,7 @@ pub fn create_tab_request_handler(
     engine: Arc<Engine>,
     enabled: Arc<AtomicBool>,
     first_party_url: Arc<FirstPartyUrl>,
+    is_bank: bool,
 ) -> RequestHandler {
     let res_handler = TabResourceRequestHandler::new(
         tab_id,
@@ -485,7 +613,7 @@ pub fn create_tab_request_handler(
         enabled,
         first_party_url,
     );
-    TabRequestHandler::new(res_handler.into(), event_sender, tab_id)
+    TabRequestHandler::new(res_handler.into(), event_sender, tab_id, is_bank)
 }
 
 #[cfg(test)]
