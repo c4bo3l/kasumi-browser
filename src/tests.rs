@@ -1477,12 +1477,20 @@ fn workspace_profile_initialization_migrates_legacy_layout_and_reports_hygiene_f
     // private contexts remain allowed.
     let failing_data = base.join("failing-data");
     let failing_legacy = failing_data.join("cache/workspaces");
-    std::fs::create_dir_all(&failing_legacy).expect("seed failing legacy dir");
     #[cfg(unix)]
-    std::os::unix::fs::symlink(base.join("outside"), failing_legacy.join("linked"))
-        .expect("seed legacy symlink");
+    {
+        std::fs::create_dir_all(&failing_legacy).expect("seed failing legacy dir");
+        std::os::unix::fs::symlink(base.join("outside"), failing_legacy.join("linked"))
+            .expect("seed legacy symlink");
+    }
     #[cfg(not(unix))]
-    std::fs::write(failing_legacy.join("irregular"), b"x").expect("seed legacy file");
+    {
+        // A regular file where the legacy directory belongs is unsafe on every
+        // platform (Windows symlinks may need privileges), so migration must
+        // quarantine it and report a hygiene failure.
+        std::fs::create_dir_all(failing_data.join("cache")).expect("seed failing cache dir");
+        std::fs::write(&failing_legacy, b"not a directory").expect("seed legacy file");
+    }
     let (failing_root, failure) =
         super::prepare_workspace_profile_root(&failing_data).expect("prepare failing root");
     assert_eq!(failing_root, failing_data.join("cache"));
