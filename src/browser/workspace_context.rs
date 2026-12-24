@@ -781,6 +781,21 @@ fn migrate_legacy_floor_and_report(
 pub fn migrate_legacy_workspace_layout(
     profile_root: &Path,
 ) -> Result<LegacyLayoutMigration, WorkspaceContextError> {
+    migrate_legacy_workspace_layout_with_remover(profile_root, safe_remove_tree_without_following)
+}
+
+/// Testable migration seam: production removes the quarantined tree with
+/// `safe_remove_tree_without_following`, while tests can inject a deterministic
+/// removal error to exercise the fail-closed preservation path on any
+/// filesystem/privilege level. On removal failure the quarantine directory is
+/// kept intact and the `LegacyLayout` error names it.
+fn migrate_legacy_workspace_layout_with_remover<F>(
+    profile_root: &Path,
+    remove_quarantined: F,
+) -> Result<LegacyLayoutMigration, WorkspaceContextError>
+where
+    F: FnOnce(&Path) -> io::Result<()>,
+{
     validate_cache_root(profile_root)?;
     let owned_root = owned_root_for_profile_root(profile_root)?;
     create_private_dir_all_owned(owned_root, profile_root).map_err(|error| {
@@ -835,22 +850,19 @@ pub fn migrate_legacy_workspace_layout(
 
     let quarantine = quarantine_legacy_tree(profile_root, &legacy)?;
     outcome.quarantined_path = Some(quarantine.clone());
-    match safe_remove_tree_without_following(&quarantine) {
+    match remove_quarantined(&quarantine) {
         Ok(()) => {
             outcome.removed_legacy_tree = true;
             outcome.quarantined_path = None;
             Ok(outcome)
         }
-        Err(error) => {
-            let _ = outcome;
-            Err(WorkspaceContextError::LegacyLayout {
-                path: quarantine.clone(),
-                reason: format!(
-                    "legacy workspace tree quarantined at {} but could not be removed: {error}",
-                    quarantine.display()
-                ),
-            })
-        }
+        Err(error) => Err(WorkspaceContextError::LegacyLayout {
+            path: quarantine.clone(),
+            reason: format!(
+                "legacy workspace tree quarantined at {} but could not be removed: {error}",
+                quarantine.display()
+            ),
+        }),
     }
 }
 

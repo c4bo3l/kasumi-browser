@@ -6187,9 +6187,14 @@ fn display_picker_enumeration_cooldown_suppresses_rapid_requests() {
         .display_picker_last_enumeration
         .contains_key(&tab_id));
     // Clear any pending picker state so the second request is rejected solely
-    // by the enumeration cooldown.
+    // by the enumeration cooldown. The first request performs real display
+    // enumeration, which can itself take wall-clock time on a loaded host, so
+    // pin the cooldown timestamp immediately before the second request.
     manager.pending_display_media_pickers.clear();
     manager.pending_display_media_queue.clear();
+    manager
+        .display_picker_last_enumeration
+        .insert(tab_id, Instant::now());
     manager.handle_browser_event(BrowserEvent::DisplayMediaPickerRequested {
         tab_id,
         token: "kdm-2".to_string(),
@@ -6884,6 +6889,67 @@ fn coalesced_address_applies_before_newer_channel_permission_event() {
     assert!(
         manager.pending_media_permissions.contains_key(&41),
         "newer page permission state must survive the older address reset"
+    );
+    manager.discard_all_media_permissions();
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn coalesced_address_merges_under_ordered_backlog_before_newer_channel_permission() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 1);
+    let sender = manager.event_sender.clone();
+    // Fill the ordered channel with 4095 events, then queue an older coalesced
+    // address update and a newer channel permission request for the same tab.
+    for _ in 0..4095 {
+        sender
+            .send(BrowserEvent::RequestBlocked { tab_id: 999 })
+            .expect("queue backlog event");
+    }
+    sender
+        .send(BrowserEvent::AddressChange {
+            tab_id: 1,
+            url: "https://backlog-page.example/".to_string(),
+            sequence: 0,
+        })
+        .expect("queue coalesced address");
+    sender
+        .send(BrowserEvent::MediaAccessPermissionRequested {
+            request_id: 42,
+            tab_id: 1,
+            origin: "https://backlog-page.example".to_string(),
+            permissions: 1,
+            callback: crate::events::MediaPermissionCallback::Test(
+                crate::events::TestPermissionCallback::default(),
+            ),
+            prompt_id: None,
+        })
+        .expect("queue permission request");
+    // Move the channel backlog into the pending ordered buffer so the pump
+    // starts at/above its 2048-event cap with the coalesced address still
+    // waiting in the coalescing map.
+    while let Ok(queued) = manager.event_receiver.try_recv() {
+        manager.pending_ordered_events.push_back(queued);
+    }
+    assert!(manager.pending_ordered_events.len() >= 2048);
+    assert_eq!(manager.event_sender.coalesced_len(), 1);
+    let mut pumps = 0;
+    while !manager.pending_ordered_events.is_empty() || manager.event_sender.coalesced_len() > 0 {
+        manager.pump_events();
+        pumps += 1;
+        assert!(pumps <= 10, "bounded pumps must drain the backlog");
+    }
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 1)
+            .map(|tab| tab.url.as_str()),
+        Some("https://backlog-page.example/")
+    );
+    assert!(
+        manager.pending_media_permissions.contains_key(&42),
+        "newer page permission state must survive the older coalesced address reset"
     );
     manager.discard_all_media_permissions();
     let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);

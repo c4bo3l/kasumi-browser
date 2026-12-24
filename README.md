@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Roadmap](ROADMAP.md) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.24.3**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.24.4**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 > **Platform availability:** Kasumi currently supports **macOS and Windows**. **Linux support is not available yet** and is deferred to a future release; Linux builds exit nonzero with a clear support-unavailable error before CEF initializes or any UI loop starts.
 
@@ -304,7 +304,7 @@ signtool verify /pa /v "target\kasumi-browser-$version-setup.exe"
 ```bash
 cargo fmt --all -- --check
 cargo test --all-targets
-python3 scripts/verify-workspace-profiles.py   # seeded macOS dev profile probe with loopback cookie/localStorage isolation (see docs/verification/workspace-banking-runtime-check.md)
+python3 scripts/verify-workspace-profiles.py   # seeded macOS dev probe: Shared + two Isolated profiles, cookie/localStorage + HTTP disk-cache isolation across 6 launches (see docs/verification/workspace-banking-runtime-check.md)
 python3 -m unittest discover -s scripts -p 'test_verify_cef_runtime.py' -v
 cargo build --release
 make bundle
@@ -327,7 +327,7 @@ CI runs the same checks, including a single `cargo test --all-targets` build, on
 
 ## Known issues
 
-Windows native child-view, tooltip, download, bookmark, history-manager, media-permission, website-notification, find-in-page, printing, and browser-import flows still need hands-on verification. **Linux support is not available yet** and is deferred to a future release; existing Linux launch paths and Linux verification flows (including Linux printing with real CUPS destinations via the CEF `PrintHandler`, native print panel, and `lp`/`lpstat` spooling) remain blocked behind the launch gate. Browser import needs confirmation against real Chrome, Edge, Firefox, and Safari profiles; Safari history is intentionally unsupported.
+Windows native child-view, tooltip, download, bookmark, history-manager, media-permission, website-notification, find-in-page, printing, and browser-import flows still need hands-on verification. **Linux support is not available yet** and is deferred to a future release; existing Linux launch paths and Linux verification flows (including Linux printing with real CUPS destinations via the CEF `PrintHandler`, native print panel, and `lp`/`lpstat` spooling) remain blocked behind the launch gate. Browser import needs confirmation against real Chrome, Edge, Firefox, and Safari profiles; Safari history is intentionally unsupported. Workspace/Banking owner-required runtime items (interactive Banking checklist 1–8, private-space restart row 10, Windows runtime profile checks, and live CEF handler-callback wiring) remain explicitly unrun/owner-required in [docs/verification/workspace-banking-runtime-check.md](docs/verification/workspace-banking-runtime-check.md); the v0.24.4 macOS seeded real-CEF probe passes Shared + two Isolated profiles across 6 launches for cookie/localStorage and HTTP disk-cache persistence/isolation.
 
 ## Adblock filter lists
 

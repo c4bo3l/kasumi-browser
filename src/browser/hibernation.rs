@@ -5068,17 +5068,6 @@ impl TabManager {
         let mut handled = false;
         let mut processed = 0usize;
         let mut drained_channel = 0usize;
-        // Merge coalesced page updates only while the ordered buffer has
-        // headroom. The coalescing map is itself bounded, so updates withheld
-        // here are drained on a later pump instead of growing memory unbounded.
-        if self.pending_ordered_events.len() < MAX_EVENTS_PER_PUMP {
-            let mut coalesced = self.event_sender.drain_coalesced_page_events();
-            if self.shutting_down {
-                coalesced.clear();
-            } else if !coalesced.is_empty() {
-                self.pending_ordered_events.extend(coalesced);
-            }
-        }
         loop {
             let mut drained_any = false;
             // Drain at most one bounded channel batch per pump so a page flood
@@ -5092,6 +5081,19 @@ impl TabManager {
                     }
                     Err(_) => break,
                 }
+            }
+            // Always merge coalesced page updates before sorting the ordered
+            // buffer, even when the pending backlog is already at the pump
+            // cap. Otherwise an older coalesced address/title update would be
+            // applied after newer channel events once the backlog drains,
+            // inverting sequence order and wiping newer page-scoped state. The
+            // coalescing map is distinct-tab-bounded, so draining it every
+            // batch preserves bounded growth.
+            let mut coalesced = self.event_sender.drain_coalesced_page_events();
+            if self.shutting_down {
+                coalesced.clear();
+            } else if !coalesced.is_empty() {
+                self.pending_ordered_events.extend(coalesced);
             }
             if self.pending_ordered_events.is_empty() {
                 break;

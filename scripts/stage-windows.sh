@@ -72,6 +72,45 @@ fi
     --platform windows-x86_64 --root "$RELEASE_DIR" \
     || fail "CEF runtime integrity verification failed for $RELEASE_DIR"
 
+# Bind the staged executable to the pre-verified bootstrap and icon: apply the
+# same deterministic icon patch to a temporary copy of the verified release
+# bootstrap, hash the result, and remove the temporary copy. The post-copy
+# --staging verifier requires the staged kasumi-browser.exe to match this
+# expected digest instead of accepting arbitrary non-empty bytes.
+EXPECTED_BOOTSTRAP_DIR="$(mktemp -d)" \
+    || fail "could not create a temporary directory for the expected patched bootstrap"
+cleanup_expected_bootstrap() {
+    if [ -n "${EXPECTED_BOOTSTRAP_DIR:-}" ] && [ -d "$EXPECTED_BOOTSTRAP_DIR" ]; then
+        rm -rf "$EXPECTED_BOOTSTRAP_DIR"
+    fi
+}
+trap cleanup_expected_bootstrap EXIT
+EXPECTED_BOOTSTRAP="$EXPECTED_BOOTSTRAP_DIR/bootstrap.exe"
+cp "$BOOTSTRAP" "$EXPECTED_BOOTSTRAP" \
+    || fail "failed to copy verified bootstrap for expected digest computation: $BOOTSTRAP"
+"$PYTHON_BIN" "$ICON_PATCHER" --target "$EXPECTED_BOOTSTRAP" --icon "$ICON" \
+    || fail "failed to compute expected icon-patched bootstrap digest"
+STAGED_BOOTSTRAP_SHA256="$("$PYTHON_BIN" - "$EXPECTED_BOOTSTRAP" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as handle:
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+print(digest.hexdigest())
+PY
+)" || fail "could not hash the expected icon-patched bootstrap"
+case "$STAGED_BOOTSTRAP_SHA256" in
+    "" | *[!0-9a-f]*)
+        fail "expected icon-patched bootstrap digest is not valid lowercase hex"
+        ;;
+esac
+[ "${#STAGED_BOOTSTRAP_SHA256}" -eq 64 ] \
+    || fail "expected icon-patched bootstrap digest is not 64 hex characters"
+cleanup_expected_bootstrap
+trap - EXIT
+
 rm -rf "$STAGING_DIR"
 mkdir -p "$STAGING_DIR/assets/icons/windows"
 
@@ -140,13 +179,15 @@ for required in kasumi-browser.exe kasumi-browser.dll libcef.dll chrome_elf.dll;
 done
 [ -d "$STAGING_DIR/locales" ] || fail "staging is missing locales in $STAGING_DIR"
 
-# Re-verify the staged CEF runtime and locales after copying: every pinned file
-# must match its manifest digest in the staging directory (the renamed,
-# icon-patched bootstrap and the out-of-manifest client DLL are handled by the
-# staging-aware verifier). This catches tampering or copy drift after the
-# pre-copy release verification.
+# Re-verify the staged CEF runtime and locales after copying: the renamed,
+# icon-patched bootstrap must match the expected digest derived from the
+# pre-verified inputs, and every remaining pinned file must match its manifest
+# digest in the staging directory (the out-of-manifest client DLL is handled
+# by the staging-aware verifier). This catches tampering or copy drift after
+# the pre-copy release verification.
 "$PYTHON_BIN" "$REPO_ROOT/scripts/verify-cef-runtime.py" \
     --platform windows-x86_64 --root "$STAGING_DIR" --staging \
+    --staged-bootstrap-sha256 "$STAGED_BOOTSTRAP_SHA256" \
     || fail "staged CEF runtime integrity verification failed for $STAGING_DIR"
 
 inspect_run_win_main() {

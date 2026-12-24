@@ -379,17 +379,35 @@ def resolve_expected_paths(
     raise AssertionError("unreachable")
 
 
-def verify_platform(root: Path, platform: str, *, staging: bool = False) -> int:
+def verify_platform(
+    root: Path,
+    platform: str,
+    *,
+    staging: bool = False,
+    staged_bootstrap_sha256: str | None = None,
+) -> int:
     entries = load_manifest(platform)
     verified_count = len(entries)
+    if staged_bootstrap_sha256 is not None and not staging:
+        _fail("--staged-bootstrap-sha256 requires --staging")
     if staging:
         if platform != "windows-x86_64":
             _fail("--staging is only supported for windows-x86_64")
+        if staged_bootstrap_sha256 is None:
+            _fail(
+                "--staging requires --staged-bootstrap-sha256 with the expected "
+                "64-hex SHA-256 of the deterministic icon-patched bootstrap"
+            )
+        expected_bootstrap = staged_bootstrap_sha256.strip().lower()
+        if len(expected_bootstrap) != 64 or any(
+            char not in "0123456789abcdef" for char in expected_bootstrap
+        ):
+            _fail("--staged-bootstrap-sha256 must be a 64-character hex SHA-256 digest")
         # Windows staging renames CEF's bootstrap.exe to kasumi-browser.exe and
-        # embeds Kasumi's icon into it, so its digest intentionally differs from
-        # the pinned bootstrap. Verify the renamed artifact is present and a
-        # regular non-symlink file, then re-hash every remaining pinned CEF
-        # runtime/locale file in the staging directory.
+        # embeds Kasumi's icon into it, so its digest differs from the pinned
+        # bootstrap. Require the staged executable to match the deterministic
+        # icon-patched digest derived from the pre-verified release bootstrap,
+        # then re-hash every remaining pinned CEF runtime/locale file.
         staged_bootstrap = root / "kasumi-browser.exe"
         try:
             bootstrap_metadata = os.lstat(staged_bootstrap)
@@ -401,6 +419,13 @@ def verify_platform(root: Path, platform: str, *, staging: bool = False) -> int:
             _fail(f"refusing symlink or non-regular staged bootstrap: {staged_bootstrap}")
         if bootstrap_metadata.st_size == 0:
             _fail(f"empty staged Windows bootstrap executable {staged_bootstrap}")
+        actual_bootstrap = sha256_file(staged_bootstrap).lower()
+        if actual_bootstrap != expected_bootstrap:
+            _fail(
+                f"staged Windows bootstrap {staged_bootstrap} SHA-256 "
+                f"{actual_bootstrap} does not match expected icon-patched digest "
+                f"{expected_bootstrap}"
+            )
         entries = [
             (parts, digest)
             for parts, digest in entries
@@ -459,6 +484,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="verify a staged Windows layout with a renamed/icon-patched bootstrap",
     )
+    parser.add_argument(
+        "--staged-bootstrap-sha256",
+        default=None,
+        help=(
+            "expected 64-hex SHA-256 of the deterministic icon-patched "
+            "kasumi-browser.exe (required with --staging)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -466,7 +499,12 @@ def main(argv: list[str] | None = None) -> int:
             for line in generate_manifest(args.platform, args.root):
                 print(line)
             return 0
-        count = verify_platform(args.root, args.platform, staging=args.staging)
+        count = verify_platform(
+            args.root,
+            args.platform,
+            staging=args.staging,
+            staged_bootstrap_sha256=args.staged_bootstrap_sha256,
+        )
     except VerifyError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

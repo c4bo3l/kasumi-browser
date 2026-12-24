@@ -376,7 +376,7 @@ class VerifierNegativeTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("does not match pinned", result.stderr)
 
-    def test_staging_verifier_allows_renamed_patched_bootstrap_only(self) -> None:
+    def test_staging_verifier_requires_and_enforces_staged_bootstrap_digest(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
             repo = setup_verifier_repo(temp_path)
@@ -385,7 +385,8 @@ class VerifierNegativeTests(unittest.TestCase):
             # Rename bootstrap to the staged application name, change its bytes
             # (icon patch), and add out-of-manifest app artifacts.
             (staging / "bootstrap.exe").rename(staging / "kasumi-browser.exe")
-            (staging / "kasumi-browser.exe").write_bytes(b"patched-bootstrap")
+            patched_bootstrap = b"patched-bootstrap"
+            (staging / "kasumi-browser.exe").write_bytes(patched_bootstrap)
             write_files(
                 staging,
                 {
@@ -393,16 +394,90 @@ class VerifierNegativeTests(unittest.TestCase):
                     "assets/icons/windows/kasumi-browser.ico": b"icon",
                 },
             )
-            result = run_verifier(repo, "windows-x86_64", staging, "--staging")
+            expected_digest = sha256_hex(patched_bootstrap)
+            result = run_verifier(
+                repo,
+                "windows-x86_64",
+                staging,
+                "--staging",
+                "--staged-bootstrap-sha256",
+                expected_digest,
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(
                 f"Verified {len(WINDOWS_FILES) - 1} pinned CEF runtime file(s)",
                 result.stdout,
             )
 
-            # A tampered pinned staging file still fails.
-            (staging / "libcef.dll").write_bytes(b"tampered")
+            # Missing digest, malformed digest, wrong digest, and arbitrary
+            # non-empty bootstrap bytes are all rejected.
             result = run_verifier(repo, "windows-x86_64", staging, "--staging")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--staged-bootstrap-sha256", result.stderr)
+            result = run_verifier(
+                repo,
+                "windows-x86_64",
+                staging,
+                "--staging",
+                "--staged-bootstrap-sha256",
+                "not-a-digest",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("64-character hex", result.stderr)
+            result = run_verifier(
+                repo,
+                "windows-x86_64",
+                staging,
+                "--staging",
+                "--staged-bootstrap-sha256",
+                "0" * 64,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match expected icon-patched digest", result.stderr)
+            result = run_verifier(
+                repo,
+                "windows-x86_64",
+                staging,
+                "--staged-bootstrap-sha256",
+                expected_digest,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("requires --staging", result.stderr)
+            (staging / "kasumi-browser.exe").write_bytes(b"arbitrary-replacement")
+            result = run_verifier(
+                repo,
+                "windows-x86_64",
+                staging,
+                "--staging",
+                "--staged-bootstrap-sha256",
+                expected_digest,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match expected icon-patched digest", result.stderr)
+            (staging / "kasumi-browser.exe").write_bytes(b"")
+            result = run_verifier(
+                repo,
+                "windows-x86_64",
+                staging,
+                "--staging",
+                "--staged-bootstrap-sha256",
+                expected_digest,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("empty staged Windows bootstrap", result.stderr)
+
+            # Restore the good staged bootstrap, then a tampered pinned staging
+            # file still fails.
+            (staging / "kasumi-browser.exe").write_bytes(patched_bootstrap)
+            (staging / "libcef.dll").write_bytes(b"tampered")
+            result = run_verifier(
+                repo,
+                "windows-x86_64",
+                staging,
+                "--staging",
+                "--staged-bootstrap-sha256",
+                expected_digest,
+            )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("does not match pinned", result.stderr)
 
@@ -411,9 +486,16 @@ class VerifierNegativeTests(unittest.TestCase):
             write_files(staging2, WINDOWS_FILES)
             (staging2 / "bootstrap.exe").unlink()
             outside = temp_path / "outside.exe"
-            outside.write_bytes(b"patched")
+            outside.write_bytes(patched_bootstrap)
             self.make_symlink(outside, staging2 / "kasumi-browser.exe")
-            result = run_verifier(repo, "windows-x86_64", staging2, "--staging")
+            result = run_verifier(
+                repo,
+                "windows-x86_64",
+                staging2,
+                "--staging",
+                "--staged-bootstrap-sha256",
+                expected_digest,
+            )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("symlink", result.stderr.lower())
 
@@ -568,6 +650,14 @@ class StagingScriptTests(unittest.TestCase):
         )
         self.assertIn('--platform windows-x86_64 --root "$RELEASE_DIR"', windows)
         self.assertIn('--platform windows-x86_64 --root "$STAGING_DIR" --staging', windows)
+        self.assertIn(
+            '--staged-bootstrap-sha256 "$STAGED_BOOTSTRAP_SHA256"', windows
+        )
+        self.assertGreaterEqual(windows.count('"$ICON_PATCHER"'), 2)
+        self.assertLess(
+            windows.index("cleanup_expected_bootstrap"),
+            windows.index('rm -rf "$STAGING_DIR"'),
+        )
         self.assertIn('find "$RELEASE_DIR/locales" -mindepth 1 -maxdepth 1 -type f -print0 >"$LOCALE_LIST"', windows)
         self.assertIn('while IFS= read -r -d \'\' locale_file; do', windows)
         self.assertIn('done <"$LOCALE_LIST"', windows)
@@ -735,6 +825,33 @@ class StagingScriptTests(unittest.TestCase):
                 (staging / "locales/en-US.pak").read_bytes(),
                 WINDOWS_FILES["locales/en-US.pak"],
             )
+
+    def test_stage_windows_rejects_staged_bootstrap_tampered_relative_to_expected_digest(self) -> None:
+        if os.name == "nt" or shutil.which("bash") is None:
+            self.skipTest("bash is unavailable")
+        manifest = manifest_lines("windows-x86_64", WINDOWS_FILES)
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            repo = temp_path / "repo"
+            self._copy_stage_repo(repo, "stage-windows.sh", manifest)
+            release = self._valid_windows_stage_release(temp_path)
+            # Patch the temporary expected-digest copy deterministically, but
+            # write different bytes into the actual staged executable.
+            (repo / "scripts" / "embed-windows-icon.py").write_text(
+                "import pathlib, sys\n"
+                "target = pathlib.Path(sys.argv[sys.argv.index('--target') + 1])\n"
+                "if target.parent.name == 'staging':\n"
+                "    target.write_bytes(b'tampered-staged-bootstrap')\n"
+                "else:\n"
+                "    target.write_bytes(b'expected-patched-bootstrap')\n",
+                encoding="utf-8",
+            )
+            staging = temp_path / "staging"
+            result = self._run_stage_windows(repo, release, staging)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("error:", result.stderr.lower())
+            self.assertIn("staged CEF runtime integrity verification failed", result.stderr)
+            self.assertIn("does not match expected icon-patched digest", result.stderr)
 
     def test_stage_windows_rejects_runtime_tampered_after_pre_copy_verify(self) -> None:
         if os.name == "nt" or shutil.which("bash") is None:
