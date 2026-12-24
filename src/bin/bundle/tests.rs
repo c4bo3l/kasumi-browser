@@ -980,6 +980,14 @@ fn workspace_profile_probe_guards_and_evidence_docs_couple_to_release() {
     assert!(probe.contains("does not contain the debug-only KASUMI_DATA_DIR override"));
     assert!(probe.contains("assert_absent"));
     assert!(probe.contains("cache/workspace-2"));
+    assert!(probe.contains("cache/workspace-3"));
+    assert!(probe.contains("cache-probe.js"));
+    assert!(probe.contains("cache_loaded"));
+    assert!(probe.contains("public, max-age=31536000, immutable"));
+    assert!(probe.contains("--use-mock-keychain"));
+    assert!(probe.contains("os.name == \"nt\""));
+    assert!(probe.contains("process.terminate()"));
+    assert!(probe.contains("process.kill()"));
     assert!(probe.contains("after_cookie"));
     assert!(probe.contains("before_storage"));
     assert!(probe.contains("KASUMI_PROBE_EXIT_FILE"));
@@ -995,6 +1003,12 @@ fn workspace_profile_probe_guards_and_evidence_docs_couple_to_release() {
         "Cannot create profile at path",
         "cache/shared",
         "cache/workspace-2",
+        "cache/workspace-3",
+        "cache-probe.js",
+        "two Isolated",
+        "| 10 |",
+        "Private",
+        "handler-wiring",
     ] {
         assert!(
             docs.contains(needle),

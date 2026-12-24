@@ -4,6 +4,38 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.24.4 — Unreleased
+
+### Fixed
+
+- Fixed coalesced page-update ordering under backlog: `TabManager::pump_events` now merges coalesced address/title updates before every batch sort even when `pending_ordered_events` is at or above the 2048-event pump cap, so an older coalesced address update can no longer apply after a newer channel permission event and wipe newer page-scoped state. Added a 4095-pending-event regression test.
+- Fixed Windows staged-bootstrap integrity: `scripts/verify-cef-runtime.py --staging` now requires `--staged-bootstrap-sha256` (64-hex SHA-256) and rejects missing/malformed/mismatched digests, symlinks, and empty files; `scripts/stage-windows.sh` derives the expected digest by applying the deterministic icon patcher to a temporary copy of the pre-verified release bootstrap, removes the temp copy, and passes the digest to the post-copy verifier. Arbitrary non-empty `kasumi-browser.exe` bytes and staged-bootstrap tampering now fail closed before signing/packaging.
+- Made probe process cleanup platform-safe: `scripts/verify-workspace-profiles.py` uses `terminate()`/`kill()`/`wait()` on Windows instead of Unix-only `os.killpg` (with a fake-process/mocked-clock test), and only sets `start_new_session` on POSIX hosts.
+- Extended the seeded macOS real-CEF probe to Shared + two Isolated workspaces across six launches, adding loopback cookie/localStorage and HTTP disk-cache persistence/isolation checks (`/cache-probe.js`, per-launch server hit counts 1/1/1/0/0/0, final Shared/Isolated 2/Isolated 3 profile files 159/159/159, no profile errors, legacy tree absent). The probe passes Chromium's `--use-mock-keychain` on macOS so unattended/dark-wake hosts can exercise real profile cookie persistence; OS-keychain integration is not exercised by the probe.
+- Made quarantine-removal failure testing deterministic via a testable migration seam that injects `PermissionDenied`, asserting `LegacyLayout` names the preserved quarantine directory, quarantined contents remain intact, the legacy path is gone, and no unrelated cleanup residue remains.
+- Recorded narrowed handler-wiring coverage honestly (seam tests vs live CEF `BrowserCreated`/DevTools callback wiring still unverified/owner-required) and added the private-space restart checklist row 10 as explicitly Unrun/owner-required (V-L3/V-L4).
+
+### Changed
+
+- Updated `docs/verification/workspace-banking-runtime-check.md` with actual v0.24.4 probe counts/outcomes, two-Isolated/HTTP-cache probe evidence, the private restart checklist row, narrowed handler-wiring coverage, and remaining Windows/Linux/audit limits.
+- Recorded the v0.24.4 source-only whole-codebase `bmad-review`/`security-audit` gate outcome and unresolved owner-required items in the epic reconciliation/retrospective, marked epic #30 done in ROADMAP/epic/tracker notes without overclaiming unrun runtime checks, and pointed next work at epic #31.
+- Bumped the package, canonical spec, docs, installer default, and lockfile version from `0.24.3` to `0.24.4`.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --all-targets --offline`
+- `python3 -m unittest discover -s scripts -p 'test_verify_cef_runtime.py' -v`
+- `python3 -m unittest discover -s scripts -p 'test_verify_workspace_profiles.py' -v`
+- `python3 scripts/test_update_filter_lists.py`
+- `python3 scripts/verify-filter-list-provenance.py`
+- `bash -n scripts/stage-linux.sh scripts/stage-windows.sh`
+- `cargo build --bin kasumi-browser --offline`
+- `python3 scripts/verify-workspace-profiles.py` (macOS debug build; PASS across 6 launches: Shared + two Isolated profiles, cookie/localStorage + HTTP disk-cache persistence/isolation, no profile errors)
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged. Windows runtime/profile verification and interactive Banking/private runtime checklist items remain unrun/owner-required and are not claimed as passed.
+
+---
+
 ## v0.24.3 — Unreleased
 
 ### Fixed

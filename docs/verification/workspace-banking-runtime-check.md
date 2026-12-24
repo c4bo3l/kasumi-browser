@@ -16,25 +16,42 @@ What it does:
   launch logs that marker) and exits nonzero on non-macOS hosts unless
   `--allow-non-macos` is explicitly passed.
 - Creates a fresh temporary data directory and seeds `kasumi_browser.db` with
-  the schema, Shared workspace 1 (`Personal`), Isolated workspace 2 (preference
-  override `isolated`), preferences, and session tabs pointing at a loopback
-  HTTP probe server (`127.0.0.1`, ephemeral port).
+  the schema, Shared workspace 1 (`Personal`), Isolated workspace 2 and
+  Isolated workspace 3 (preference overrides `isolated`), preferences, and one
+  session tab per workspace pointing at the same loopback HTTP probe server
+  (`127.0.0.1`, ephemeral port).
 - Launches the debug binary (`target/debug/kasumi-browser`) with the
   debug-only validated `KASUMI_DATA_DIR` override and a debug-only exit-request
   file hook (`KASUMI_PROBE_EXIT_FILE`; compiled out of release builds) so each
   run performs the normal graceful shutdown and flushes CEF profile storage.
+  On macOS the probe passes Chromium's `--use-mock-keychain` switch so cookie
+  persistence is deterministic on unattended/dark-wake hosts; this exercises
+  real CEF cookie/profile storage while OS-keychain integration is not
+  exercised by the probe, and production launches keep the OS keychain.
 - Launch 1 has Shared workspace 1 active and asserts real persistent profile
-  files are created under `<data_dir>/cache/shared`, that `cache/workspace-2`
-  does not exist (a Shared-only launch must not create the Isolated profile),
-  and that the loopback page sets/reads `cookie` and `localStorage`.
-- Launch 2 relaunches with Isolated workspace 2 active and asserts
+  files are created under `<data_dir>/cache/shared`, that neither
+  `cache/workspace-2` nor `cache/workspace-3` exists (a Shared-only launch must
+  not create an Isolated profile), and that the loopback page sets/reads
+  `cookie` and `localStorage`.
+- Launch 2 activates Isolated workspace 2 and asserts
   `<data_dir>/cache/workspace-2` contains persistent profile files while the
-  Shared profile files and sentinel survive; the loopback page starts with
-  empty cookie/localStorage (no Shared crossover) and sets Isolated values.
-- Launch 3 relaunches with Shared active and verifies the Shared profile reuses
-  its persisted cookie and localStorage value (and does not observe Isolated's
-  values); Launch 4 relaunches with Isolated active and verifies Isolated reuses
-  its own persisted cookie/localStorage without Shared crossover.
+  Shared profile files and sentinel survive and `cache/workspace-3` is not
+  created; the loopback page starts with empty cookie/localStorage (no Shared
+  crossover) and sets Isolated 2 values.
+- Launch 3 activates Isolated workspace 3 and asserts
+  `<data_dir>/cache/workspace-3` contains persistent profile files while Shared
+  and Isolated 2 survive; the loopback page starts with empty cookie/storage
+  (no Shared or Isolated 2 crossover) and sets Isolated 3 values.
+- Each profile page synchronously loads `/cache-probe.js`, which the loopback
+  server serves with `Cache-Control: public, max-age=31536000, immutable` and
+  counts per launch. The first visit in each fresh profile must hit the server
+  once; after relaunch the same profile must serve the script from its own disk
+  cache with zero server hits while the page reports `cache_loaded=1`.
+- Launches 4, 5, and 6 relaunch Shared, Isolated 2, and Isolated 3
+  respectively: each reuses only its own persisted cookie/localStorage token
+  (no other profile's token is present), loads `/cache-probe.js` from its own
+  disk cache with zero server hits, and keeps every profile directory and
+  sentinel intact.
 - Asserts `cache/chrome_debug.log` has no `Cannot create profile at path`
   error, that no launch crashes after writing profile/cookie state (graceful
   exit status 0 is required), and that no legacy `cache/workspaces` directory is
@@ -47,32 +64,52 @@ cargo build --bin kasumi-browser --offline
 python3 scripts/verify-workspace-profiles.py
 ```
 
-### Recorded result (macOS development host)
+### Recorded result (macOS development host, v0.24.4)
 
 - Date: 2026-12-24
 - Host platform: `macOS-26.7.3-x86_64-i386-64bit-Mach-O` (development host,
   `target/debug/kasumi-browser`, debug build with `KASUMI_DATA_DIR` override)
-- Probe result: **executed and passed**
-  - Launch 1 (Shared active): `cache/shared` profile files: **133**; the
-    loopback probe confirmed Shared cookie/localStorage set and no
-    `cache/workspace-2` directory was created.
-  - Launch 2 (Isolated active relaunch): `cache/workspace-2` profile files:
-    **134**; the loopback page observed empty cookie/localStorage before writing
-    Isolated values (no Shared crossover), and Shared files/sentinel survived.
-  - Launch 3 (Shared active relaunch): the loopback page observed the persisted
-    Shared cookie/localStorage value before and after, without Isolated's value;
-    both profile directories remained non-empty and both sentinels survived.
-  - Launch 4 (Isolated active relaunch): the loopback page observed the
-    persisted Isolated cookie/localStorage value without Shared's value; final
-    profile files: Shared **158**, Isolated **158**; no `Cannot create profile`
+- Probe result: **executed and passed** (6 launches, Shared + two Isolated
+  profiles)
+  - Launch 1 (Shared active): `cache/shared` profile files: **134**;
+    `/cache-probe.js` server hits: **1**; loopback probe confirmed Shared
+    cookie/localStorage set and neither `cache/workspace-2` nor
+    `cache/workspace-3` was created.
+  - Launch 2 (Isolated 2 active): `cache/workspace-2` profile files: **134**;
+    `/cache-probe.js` server hits: **1**; the page observed empty
+    cookie/localStorage before writing Isolated 2 values (no Shared crossover);
+    Shared files/sentinel survived and `cache/workspace-3` was not created.
+  - Launch 3 (Isolated 3 active): `cache/workspace-3` profile files: **119** in
+    the v0.24.4 verification rerun (**134** in the earlier recorded run; profile
+    file counts vary slightly between runs); `/cache-probe.js` server hits:
+    **1**; the page observed empty cookie/localStorage before writing Isolated
+    3 values (no Shared or Isolated 2 crossover); Shared and Isolated 2
+    files/sentinels survived.
+  - Launch 4 (Shared relaunch): `/cache-probe.js` server hits: **0**
+    (own disk cache); loopback page observed the persisted Shared
+    cookie/localStorage value without Isolated tokens.
+  - Launch 5 (Isolated 2 relaunch): `/cache-probe.js` server hits: **0**;
+    loopback page observed the persisted Isolated 2 cookie/localStorage value
+    without Shared or Isolated 3 tokens.
+  - Launch 6 (Isolated 3 relaunch): `/cache-probe.js` server hits: **0**;
+    loopback page observed the persisted Isolated 3 cookie/localStorage value
+    without Shared or Isolated 2 tokens; final profile files: Shared **159**,
+    Isolated 2 **159**, Isolated 3 **159**; no `Cannot create profile`
     errors; legacy `cache/workspaces` absent.
   - Profile file samples printed by the probe: `cache/shared/Account Web Data`,
     `cache/shared/Affiliation Database`, `cache/shared/BookmarkMergedSurfaceOrdering`,
     `cache/workspace-2/Account Web Data`, `cache/workspace-2/Affiliation Database`,
-    `cache/workspace-2/BookmarkMergedSurfaceOrdering`.
+    `cache/workspace-2/BookmarkMergedSurfaceOrdering`,
+    `cache/workspace-3/Account Web Data`, `cache/workspace-3/Affiliation Database`,
+    `cache/workspace-3/BookmarkMergedSurfaceOrdering`.
 - Legacy layout (`cache/workspaces`): absent after all launches.
 - CEF profile-path errors in `cache/chrome_debug.log` / launch logs: none
   observed.
+- Evidence note: this run used the probe's macOS `--use-mock-keychain` switch
+  because the host was in dark wake and could not access the login keychain;
+  real CEF profile directories, cookie/localStorage persistence, two-Isolated
+  isolation, and HTTP disk-cache isolation/persistence were verified. OS
+  keychain cookie-encryption behavior was not exercised by the probe.
 
 ### Platform disclosure
 
@@ -101,16 +138,43 @@ unexecuted item as passed.
 | 6 | Simulate exit with Banking cleanup pending (for example quit during cleanup or force a cleanup failure). | Bounded exit wait, one deduped native error toast, residue stays fail-closed, `<data_dir>/cache/.bank-cleanup-failure.txt` is written, and exit is nonzero. | Unrun (unit-tested with fake backend; live CEF callbacks unrun) |
 | 7 | Relaunch after an exit cleanup failure, then try opening Banking. | Prior failure report surfaces once; stale `bank` residue is purged; a purge/symlink failure refuses Banking for that launch while normal/private spaces still work. | Unrun (owner-required / interactive required; unit-tested only) |
 | 8 | Start with a legacy `<data_dir>/cache/workspaces` tree containing a floor and old report. | Floor and report move to `<data_dir>/cache/.workspace-id-high-water` and `.bank-cleanup-failure.txt`; legacy tree is removed; symlinks are quarantined and persistent/Banking spawns fail closed while private stays allowed. | Unrun live (covered by unit tests) |
-| 9 | Open Shared and Isolated workspaces, set a cookie/localStorage value, quit and relaunch. | Shared and Isolated profiles persist separately with no cross-workspace cookie/storage leak; no CEF profile-path error is logged. | Automated real-CEF loopback probe passed on macOS (4 launches, cookie/localStorage persistence and isolation); interactive UI click-through still unrun |
+| 9 | Open Shared and two Isolated workspaces, set a cookie/localStorage value, load a cacheable script, quit and relaunch each profile. | Shared and both Isolated profiles persist separately with no cross-workspace cookie/storage/cache leak; each profile reuses its own HTTP disk cache; no CEF profile-path error is logged. | Automated real-CEF loopback probe passed on macOS (6 launches, Shared + two Isolated workspaces, cookie/localStorage and `/cache-probe.js` HTTP-cache persistence/isolation); interactive UI click-through still unrun |
+| 10 | Open a private-space tab, set cookies/localStorage, grant a permission decision, quit, and restart. | Private-space cookies, storage, cache, and permission decisions are discarded and nothing persists after restart; no private profile directory remains under `<data_dir>/cache`. | Unrun (owner-required / interactive required; private ephemeral isolation is covered by automated unit tests only) |
+
+## Narrowed handler-wiring coverage (V-L4)
+
+The previous record described several production-path tests more broadly than
+the seams they exercise. The accurate handler-wiring coverage is:
+
+- **Seam tests, not live CEF callback wiring:** `BrowserCreated` captured-bucket
+  install/reject/requeue bookkeeping calls `bookkeep_browser_created` /
+  `reject_created_browser` directly rather than delivering a live CEF
+  `BrowserCreated` callback; DevTools create/display retention tests call the
+  tracked seam helpers without a live CEF DevTools callback, and
+  `close_all_browsers` tests have no live browser/DevTools handles to attach
+  buckets in the real close loop.
+- **Fake-backed segment and bridge seams:** partial segment-start cancellation
+  exercises extracted schedule helpers with injected start failures rather than
+  driving production `start_segment_requests`/`resume_segment_requests` failure
+  paths; internal console bridge-token handling/rotation tests call the
+  extracted handlers rather than `on_console_message`/`on_load_end` wiring; the
+  find/notification token shims run under Node with per-load bridge tokens.
+- **Live CEF `BrowserCreated`/DevTools callback wiring remains unverified /
+  owner-required.** Those production call sites are reviewed in source only and
+  are not claimed as runtime-validated by this checklist.
 
 ## Notes on scope
 
 - The automated probe verifies real CEF profile creation, persistence across
-  relaunch, absence of CEF profile-path rejection, and loopback cookie +
-  localStorage persistence/isolation across Shared and Isolated profiles. It
-  does not exercise the Banking UI, credential preference readback, or CEF
-  cleanup callbacks end to end; those remain manual/unverified items above.
+  relaunch, absence of CEF profile-path rejection, two-Isolated workspace
+  isolation, and loopback cookie + localStorage + HTTP disk-cache
+  persistence/isolation across Shared and two Isolated profiles. It does not
+  exercise the Banking UI, credential preference readback, OS keychain
+  integration, or CEF cleanup callbacks end to end; those remain
+  manual/unverified items above.
 - Windows runtime remains unexecuted and Linux remains blocked behind the
   support-unavailable launch gate.
-- See `AGENTS.md` §2.4: whole-codebase `bmad-review` and `security-audit`
-  reruns remain a maintainer/PO gate after user testing.
+- `bmad-review` and `security-audit` whole-codebase outcomes for v0.24.4 are
+  recorded as source-only in the epic reconciliation, with unrun
+  runtime/owner/audit checks kept explicit in this checklist and the epic
+  record.

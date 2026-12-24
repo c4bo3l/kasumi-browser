@@ -3,11 +3,14 @@
 
 Runs a debug binary with a clean temporary data directory (via the debug-only
 validated KASUMI_DATA_DIR override), serves a loopback HTTP probe page, seeds
-Shared and Isolated workspaces plus preferences/session rows, and verifies that
-CEF creates real persistent profile files under `<data_dir>/cache/shared` and
-`<data_dir>/cache/workspace-2`, that cookies/localStorage round-trip through
-each profile and persist across relaunches without crossing between Isolated
-workspaces, and that no CEF "Cannot create profile" error is logged.
+Shared and two Isolated workspaces plus preferences/session rows, and verifies
+that CEF creates real persistent profile files under `<data_dir>/cache/shared`,
+`<data_dir>/cache/workspace-2`, and `<data_dir>/cache/workspace-3`, that
+cookies/localStorage round-trip through each profile and persist across
+relaunches without crossing between Isolated profiles or Shared, that a
+cacheable `/cache-probe.js` script is fetched once per fresh profile and served
+from that profile's own disk cache after relaunch, and that no CEF
+"Cannot create profile" error is logged.
 
 The probe is only meaningful on a desktop host with a display (macOS dev
 build today). Non-macOS hosts fail nonzero unless explicitly opted in; Linux
@@ -40,7 +43,10 @@ DEBUG_OVERRIDE_MARKER = "Using debug-only KASUMI_DATA_DIR override"
 READY_MARKER = "TabManager initialized successfully"
 PROBE_COOKIE = "kasumi_probe"
 SHARED_TOKEN = "shared-token"
-ISOLATED_TOKEN = "isolated-token"
+ISOLATED_2_TOKEN = "isolated-2-token"
+ISOLATED_3_TOKEN = "isolated-3-token"
+CACHE_SCRIPT_PATH = "/cache-probe.js"
+CACHE_PROBE_VALUE = "cache-probe-v1"
 
 
 def print_platform_disclosure() -> None:
@@ -76,6 +82,7 @@ def seed_database(
         workspaces = [
             (1, "Personal", "work", "blue", 1, 1 if active_workspace == 1 else 0, 0),
             (2, "Isolated", "code", "green", 0, 1 if active_workspace == 2 else 0, 1),
+            (3, "Isolated 3", "work", "blue", 0, 1 if active_workspace == 3 else 0, 2),
         ]
         conn.executemany(
             "INSERT INTO workspaces (id, name, icon, color, is_default, is_active, sort_index) "
@@ -89,7 +96,7 @@ def seed_database(
             "search_engine": "google",
             "workspace_startup": "last_active",
             "workspace_storage_default": "shared",
-            "workspace_storage_overrides": {"2": "isolated"},
+            "workspace_storage_overrides": {"2": "isolated", "3": "isolated"},
             "download_directory": "",
             "ask_where_to_save": False,
         }
@@ -98,7 +105,7 @@ def seed_database(
             ("browser_preferences", json.dumps(preferences)),
         )
         tab_index = 0
-        for workspace_id in (1, 2):
+        for workspace_id in (1, 2, 3):
             active = workspace_id == active_workspace
             conn.execute(
                 "INSERT INTO session_tabs "
@@ -122,11 +129,13 @@ def seed_database(
 PROBE_HTML = """<!doctype html>
 <meta charset="utf-8">
 <title>Kasumi profile probe</title>
+<script src="/cache-probe.js"></script>
 <script>
 (function () {
   var params = new URLSearchParams(location.search);
   var ws = params.get("ws") || "unknown";
   var token = params.get("token") || "";
+  var cacheLoaded = window.__kasumiCacheProbe === "cache-probe-v1" ? "1" : "0";
   var before = {
     cookie: document.cookie || "",
     storage: localStorage.getItem("kasumi_probe") || ""
@@ -142,6 +151,7 @@ PROBE_HTML = """<!doctype html>
     storage: localStorage.getItem("kasumi_probe") || ""
   };
   var url = "/record?ws=" + encodeURIComponent(ws) +
+    "&cache_loaded=" + encodeURIComponent(cacheLoaded) +
     "&before_cookie=" + encodeURIComponent(before.cookie) +
     "&before_storage=" + encodeURIComponent(before.storage) +
     "&after_cookie=" + encodeURIComponent(after.cookie) +
@@ -152,11 +162,16 @@ PROBE_HTML = """<!doctype html>
 <p>Kasumi profile probe</p>
 """
 
+CACHE_PROBE_JS = (
+    'window.__kasumiCacheProbe = "cache-probe-v1";\n'
+)
+
 
 class ProbeServer:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.records: list[dict[str, str]] = []
+        self.cache_hits = 0
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -170,6 +185,20 @@ class ProbeServer:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if parsed.path == CACHE_SCRIPT_PATH:
+                    with outer._lock:
+                        outer.cache_hits += 1
+                    body = CACHE_PROBE_JS.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                    # A year-fresh immutable response forces Chromium to store
+                    # the script in the requesting profile's disk cache so a
+                    # relaunch in that same profile must not hit the server.
+                    self.send_header("Cache-Control", "public, max-age=31536000, immutable")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -201,9 +230,14 @@ class ProbeServer:
     def probe_url(self, ws: str, token: str) -> str:
         return f"http://127.0.0.1:{self.port}/probe?ws={ws}&token={token}"
 
+    def cache_hit_count(self) -> int:
+        with self._lock:
+            return self.cache_hits
+
     def clear_records(self) -> None:
         with self._lock:
             self.records.clear()
+            self.cache_hits = 0
 
     def wait_for_record(
         self, ws: str, timeout: float, process: subprocess.Popen[bytes] | None = None
@@ -256,7 +290,77 @@ def profile_error_lines(log_path: Path) -> list[str]:
     return matches
 
 
+def _taskkill_process_tree(pid: int) -> bool:
+    """Terminate a Windows process tree, including CEF renderer helpers."""
+    try:
+        result = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(
+            f"probe: warning: taskkill could not terminate process tree {pid}: {error}",
+            file=sys.stderr,
+        )
+        return False
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout or "").strip()
+        lowered = message.lower()
+        if "not found" not in lowered and "no running instance" not in lowered:
+            print(
+                f"probe: warning: taskkill failed for process tree {pid}: "
+                f"{message or result.returncode}",
+                file=sys.stderr,
+            )
+        return False
+    return True
+
+
 def terminate_process_group(process: subprocess.Popen[bytes]) -> None:
+    if os.name == "nt":
+        # Windows has no process groups exposed through os.killpg. Always ask
+        # taskkill for the whole tree (/T) so CEF child processes cannot
+        # outlive the direct browser process, even when that parent already
+        # exited, then fall back to terminate/kill and reap the direct handle.
+        taskkilled = _taskkill_process_tree(process.pid)
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError as error:
+                print(
+                    f"probe: warning: could not terminate process {process.pid}: {error}",
+                    file=sys.stderr,
+                )
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    break
+                time.sleep(0.1)
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError as error:
+                    print(
+                        f"probe: warning: could not kill process {process.pid}: {error}",
+                        file=sys.stderr,
+                    )
+        try:
+            process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            if process.poll() is None:
+                print(
+                    f"probe: warning: could not reap process {process.pid}: {error}",
+                    file=sys.stderr,
+                )
+        if process.poll() is None:
+            raise SystemExit(
+                f"probe: failed to terminate process {process.pid} during cleanup "
+                f"(taskkill succeeded={taskkilled})"
+            )
+        return
     if process.poll() is not None:
         return
     try:
@@ -296,7 +400,7 @@ def launch_app(
     timeout: float,
     server: ProbeServer,
     expected_ws: str,
-) -> tuple[list[Path], dict[str, str]]:
+) -> tuple[list[Path], dict[str, str], int]:
     stdout_log = data_dir / f"probe-{label}-stdout.log"
     stderr_log = data_dir / f"probe-{label}-stderr.log"
     exit_request = data_dir / "probe-exit-request"
@@ -306,14 +410,25 @@ def launch_app(
     env["KASUMI_DATA_DIR"] = str(data_dir)
     env["KASUMI_PROBE_EXIT_FILE"] = str(exit_request)
     env["RUST_LOG"] = "info"
+    popen_kwargs: dict[str, object] = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    launch_args = [str(binary)]
+    if platform.system() == "Darwin":
+        # The probe verifies real CEF profile/cookie persistence, not OS
+        # keychain integration. On unattended macOS hosts (CI or dark wake) the
+        # keychain is unavailable and Chromium refuses to persist encrypted
+        # cookies, so use Chromium's mock keychain backend in the probe only;
+        # production launches keep the OS keychain.
+        launch_args.append("--use-mock-keychain")
     with stdout_log.open("wb") as out, stderr_log.open("wb") as err:
         process = subprocess.Popen(
-            [str(binary)],
+            launch_args,
             cwd=str(REPO_ROOT),
             env=env,
             stdout=out,
             stderr=err,
-            start_new_session=True,
+            **popen_kwargs,
         )
         try:
             deadline = time.monotonic() + timeout
@@ -395,7 +510,7 @@ def launch_app(
         raise SystemExit(
             f"probe {label}: CEF logged profile-path rejection: {errors[:3]}"
         )
-    return found, record
+    return found, record, server.cache_hit_count()
 
 
 def write_sentinel(profile_dir: Path, label: str) -> Path:
@@ -438,6 +553,17 @@ def assert_cookie_absent(record: dict[str, str], field: str, cookie_name: str) -
         )
 
 
+def assert_cache_outcome(
+    label: str, record: dict[str, str], hits: int, expected_hits: int
+) -> None:
+    assert_record_equals(record, "cache_loaded", "1")
+    if hits != expected_hits:
+        raise SystemExit(
+            f"probe {label}: expected {CACHE_SCRIPT_PATH} server hits={expected_hits} "
+            f"for this profile launch, got {hits}"
+        )
+
+
 def run_probe(binary: Path, timeout: float, keep_data_dir: bool) -> int:
     print(f"Kasumi workspace profile runtime probe ({platform.platform()})")
     print(f"Binary: {binary}")
@@ -465,119 +591,238 @@ def run_probe(binary: Path, timeout: float, keep_data_dir: bool) -> int:
     server = ProbeServer()
     probe_urls = {
         1: server.probe_url("shared", SHARED_TOKEN),
-        2: server.probe_url("isolated", ISOLATED_TOKEN),
+        2: server.probe_url("isolated-2", ISOLATED_2_TOKEN),
+        3: server.probe_url("isolated-3", ISOLATED_3_TOKEN),
     }
+    shared_dir = cache_root / "shared"
+    isolated2_dir = cache_root / "workspace-2"
+    isolated3_dir = cache_root / "workspace-3"
     try:
         # Launch 1: active workspace 1 (Shared) creates cache/shared profile and
-        # must not create the Isolated workspace's profile directory.
+        # must not create either Isolated workspace's profile directory.
         seed_database(db_path, active_workspace=1, probe_urls=probe_urls)
         server.clear_records()
         print("Launch 1: active Shared workspace (workspace 1)")
-        shared_files, shared_record = launch_app(
+        shared_files, shared_record, shared_hits = launch_app(
             binary,
             data_dir,
             cache_root,
-            cache_root / "shared",
+            shared_dir,
             "shared",
             timeout,
             server,
             "shared",
         )
-        print(f"  cache/shared profile files: {len(shared_files)}")
+        print(
+            f"  cache/shared profile files: {len(shared_files)}, "
+            f"{CACHE_SCRIPT_PATH} server hits: {shared_hits}"
+        )
         assert_cookie_absent(shared_record, "before_cookie", PROBE_COOKIE)
         assert_record_equals(shared_record, "before_storage", "")
         assert_record_contains(shared_record, "after_cookie", f"{PROBE_COOKIE}={SHARED_TOKEN}")
         assert_record_equals(shared_record, "after_storage", SHARED_TOKEN)
+        assert_cache_outcome("shared", shared_record, shared_hits, 1)
         assert_absent(
-            cache_root / "workspace-2",
+            isolated2_dir,
             "Shared-only launch must not create the Isolated profile directory",
         )
-        shared_sentinel = write_sentinel(cache_root / "shared", "shared")
+        assert_absent(
+            isolated3_dir,
+            "Shared-only launch must not create the second Isolated profile directory",
+        )
+        shared_sentinel = write_sentinel(shared_dir, "shared")
         assert_no_legacy_layout(cache_root)
 
         # Launch 2: active Isolated workspace 2 creates cache/workspace-2 while
-        # the Shared profile files/sentinel survive and Shared cookie/storage
-        # does not leak into the fresh Isolated profile.
+        # the Shared profile files/sentinel survive, workspace 3 is not created,
+        # and no Shared cookie/storage/cache leaks into the fresh Isolated 2
+        # profile.
         seed_database(db_path, active_workspace=2, probe_urls=probe_urls)
         server.clear_records()
-        print("Launch 2: relaunch with active Isolated workspace (workspace 2)")
-        isolated_files, isolated_record = launch_app(
+        print("Launch 2: active Isolated workspace (workspace 2)")
+        isolated2_files, isolated2_record, isolated2_hits = launch_app(
             binary,
             data_dir,
             cache_root,
-            cache_root / "workspace-2",
-            "isolated",
+            isolated2_dir,
+            "isolated-2",
             timeout,
             server,
-            "isolated",
+            "isolated-2",
         )
-        print(f"  cache/workspace-2 profile files: {len(isolated_files)}")
-        assert_cookie_absent(isolated_record, "before_cookie", PROBE_COOKIE)
-        assert_record_equals(isolated_record, "before_storage", "")
+        print(
+            f"  cache/workspace-2 profile files: {len(isolated2_files)}, "
+            f"{CACHE_SCRIPT_PATH} server hits: {isolated2_hits}"
+        )
+        assert_cookie_absent(isolated2_record, "before_cookie", PROBE_COOKIE)
+        assert_record_equals(isolated2_record, "before_storage", "")
         assert_record_contains(
-            isolated_record, "after_cookie", f"{PROBE_COOKIE}={ISOLATED_TOKEN}"
+            isolated2_record, "after_cookie", f"{PROBE_COOKIE}={ISOLATED_2_TOKEN}"
         )
-        assert_record_equals(isolated_record, "after_storage", ISOLATED_TOKEN)
+        assert_record_equals(isolated2_record, "after_storage", ISOLATED_2_TOKEN)
+        assert_cache_outcome("isolated-2", isolated2_record, isolated2_hits, 1)
+        assert_absent(
+            isolated3_dir,
+            "Isolated workspace 2 launch must not create the other Isolated profile",
+        )
         if not shared_sentinel.is_file():
             raise SystemExit("probe: Shared profile sentinel did not survive relaunch")
-        if not profile_files(cache_root / "shared"):
+        if not profile_files(shared_dir):
             raise SystemExit("probe: Shared profile files disappeared after relaunch")
-        isolated_sentinel = write_sentinel(cache_root / "workspace-2", "isolated")
+        isolated2_sentinel = write_sentinel(isolated2_dir, "isolated-2")
         assert_no_legacy_layout(cache_root)
 
-        # Launch 3: Shared active again must reuse the persisted Shared profile
-        # (cookie + localStorage) and not observe Isolated's values.
-        seed_database(db_path, active_workspace=1, probe_urls=probe_urls)
+        # Launch 3: active Isolated workspace 3 creates cache/workspace-3 and
+        # sees none of the Shared or Isolated 2 cookies/localStorage; both other
+        # profiles survive.
+        seed_database(db_path, active_workspace=3, probe_urls=probe_urls)
         server.clear_records()
-        print("Launch 3: relaunch (Shared active) verifying cookie/localStorage persistence")
-        _, shared_reuse = launch_app(
+        print("Launch 3: active Isolated workspace (workspace 3)")
+        isolated3_files, isolated3_record, isolated3_hits = launch_app(
             binary,
             data_dir,
             cache_root,
-            cache_root / "shared",
+            isolated3_dir,
+            "isolated-3",
+            timeout,
+            server,
+            "isolated-3",
+        )
+        print(
+            f"  cache/workspace-3 profile files: {len(isolated3_files)}, "
+            f"{CACHE_SCRIPT_PATH} server hits: {isolated3_hits}"
+        )
+        assert_cookie_absent(isolated3_record, "before_cookie", PROBE_COOKIE)
+        assert_record_equals(isolated3_record, "before_storage", "")
+        assert_record_contains(
+            isolated3_record, "after_cookie", f"{PROBE_COOKIE}={ISOLATED_3_TOKEN}"
+        )
+        assert_record_equals(isolated3_record, "after_storage", ISOLATED_3_TOKEN)
+        assert_cache_outcome("isolated-3", isolated3_record, isolated3_hits, 1)
+        if (
+            not shared_sentinel.is_file()
+            or not isolated2_sentinel.is_file()
+            or not profile_files(shared_dir)
+            or not profile_files(isolated2_dir)
+        ):
+            raise SystemExit("probe: existing profiles did not survive the Isolated 3 launch")
+        isolated3_sentinel = write_sentinel(isolated3_dir, "isolated-3")
+        assert_no_legacy_layout(cache_root)
+
+        # Launch 4: Shared active again must reuse its own persisted cookie,
+        # localStorage, and HTTP disk cache and not observe either Isolated
+        # profile's values.
+        seed_database(db_path, active_workspace=1, probe_urls=probe_urls)
+        server.clear_records()
+        print("Launch 4: relaunch (Shared active) verifying persistence and disk cache")
+        _, shared_reuse, shared_reuse_hits = launch_app(
+            binary,
+            data_dir,
+            cache_root,
+            shared_dir,
             "shared-relaunch",
             timeout,
             server,
             "shared",
         )
+        print(f"  {CACHE_SCRIPT_PATH} server hits on Shared relaunch: {shared_reuse_hits}")
         assert_record_contains(shared_reuse, "before_cookie", f"{PROBE_COOKIE}={SHARED_TOKEN}")
         assert_record_equals(shared_reuse, "before_storage", SHARED_TOKEN)
         assert_record_contains(shared_reuse, "after_cookie", f"{PROBE_COOKIE}={SHARED_TOKEN}")
         assert_record_equals(shared_reuse, "after_storage", SHARED_TOKEN)
-        assert_cookie_absent(shared_reuse, "before_cookie", ISOLATED_TOKEN)
-        if not shared_sentinel.is_file() or not isolated_sentinel.is_file():
-            raise SystemExit("probe: profile sentinels did not survive relaunch")
-        shared_after = profile_files(cache_root / "shared")
-        isolated_after = profile_files(cache_root / "workspace-2")
-        if not shared_after or not isolated_after:
+        assert_cookie_absent(shared_reuse, "before_cookie", ISOLATED_2_TOKEN)
+        assert_cookie_absent(shared_reuse, "before_cookie", ISOLATED_3_TOKEN)
+        assert_cache_outcome("shared-relaunch", shared_reuse, shared_reuse_hits, 0)
+        if (
+            not shared_sentinel.is_file()
+            or not isolated2_sentinel.is_file()
+            or not isolated3_sentinel.is_file()
+        ):
+            raise SystemExit("probe: profile sentinels did not survive Shared relaunch")
+        if not all(
+            profile_files(path) for path in (shared_dir, isolated2_dir, isolated3_dir)
+        ):
             raise SystemExit("probe: a persistent profile directory became empty")
         assert_no_legacy_layout(cache_root)
 
-        # Launch 4: Isolated active again must reuse its own persisted token
-        # without picking up Shared's cookie/localStorage.
+        # Launch 5: Isolated 2 active again must reuse its own cookie,
+        # localStorage, and HTTP disk cache without picking up Shared or
+        # Isolated 3 values.
         seed_database(db_path, active_workspace=2, probe_urls=probe_urls)
         server.clear_records()
-        print("Launch 4: relaunch (Isolated active) verifying isolated persistence")
-        _, isolated_reuse = launch_app(
+        print("Launch 5: relaunch (Isolated 2 active) verifying isolated persistence")
+        _, isolated2_reuse, isolated2_reuse_hits = launch_app(
             binary,
             data_dir,
             cache_root,
-            cache_root / "workspace-2",
-            "isolated-relaunch",
+            isolated2_dir,
+            "isolated-2-relaunch",
             timeout,
             server,
-            "isolated",
+            "isolated-2",
         )
+        print(f"  {CACHE_SCRIPT_PATH} server hits on Isolated 2 relaunch: {isolated2_reuse_hits}")
         assert_record_contains(
-            isolated_reuse, "before_cookie", f"{PROBE_COOKIE}={ISOLATED_TOKEN}"
+            isolated2_reuse, "before_cookie", f"{PROBE_COOKIE}={ISOLATED_2_TOKEN}"
         )
-        assert_record_equals(isolated_reuse, "before_storage", ISOLATED_TOKEN)
-        assert_cookie_absent(isolated_reuse, "before_cookie", SHARED_TOKEN)
-        if not shared_sentinel.is_file() or not isolated_sentinel.is_file():
-            raise SystemExit("probe: profile sentinels did not survive second relaunch")
-        shared_final = profile_files(cache_root / "shared")
-        isolated_final = profile_files(cache_root / "workspace-2")
-        if not shared_final or not isolated_final:
+        assert_record_equals(isolated2_reuse, "before_storage", ISOLATED_2_TOKEN)
+        assert_record_contains(
+            isolated2_reuse, "after_cookie", f"{PROBE_COOKIE}={ISOLATED_2_TOKEN}"
+        )
+        assert_record_equals(isolated2_reuse, "after_storage", ISOLATED_2_TOKEN)
+        assert_cookie_absent(isolated2_reuse, "before_cookie", SHARED_TOKEN)
+        assert_cookie_absent(isolated2_reuse, "before_cookie", ISOLATED_3_TOKEN)
+        assert_cache_outcome("isolated-2-relaunch", isolated2_reuse, isolated2_reuse_hits, 0)
+        if (
+            not shared_sentinel.is_file()
+            or not isolated2_sentinel.is_file()
+            or not isolated3_sentinel.is_file()
+        ):
+            raise SystemExit("probe: profile sentinels did not survive Isolated 2 relaunch")
+        if not all(
+            profile_files(path) for path in (shared_dir, isolated2_dir, isolated3_dir)
+        ):
+            raise SystemExit("probe: a persistent profile directory became empty")
+        assert_no_legacy_layout(cache_root)
+
+        # Launch 6: Isolated 3 active again must reuse its own persisted cookie,
+        # localStorage, and HTTP disk cache without picking up Shared or
+        # Isolated 2 values.
+        seed_database(db_path, active_workspace=3, probe_urls=probe_urls)
+        server.clear_records()
+        print("Launch 6: relaunch (Isolated 3 active) verifying isolated persistence")
+        _, isolated3_reuse, isolated3_reuse_hits = launch_app(
+            binary,
+            data_dir,
+            cache_root,
+            isolated3_dir,
+            "isolated-3-relaunch",
+            timeout,
+            server,
+            "isolated-3",
+        )
+        print(f"  {CACHE_SCRIPT_PATH} server hits on Isolated 3 relaunch: {isolated3_reuse_hits}")
+        assert_record_contains(
+            isolated3_reuse, "before_cookie", f"{PROBE_COOKIE}={ISOLATED_3_TOKEN}"
+        )
+        assert_record_equals(isolated3_reuse, "before_storage", ISOLATED_3_TOKEN)
+        assert_record_contains(
+            isolated3_reuse, "after_cookie", f"{PROBE_COOKIE}={ISOLATED_3_TOKEN}"
+        )
+        assert_record_equals(isolated3_reuse, "after_storage", ISOLATED_3_TOKEN)
+        assert_cookie_absent(isolated3_reuse, "before_cookie", SHARED_TOKEN)
+        assert_cookie_absent(isolated3_reuse, "before_cookie", ISOLATED_2_TOKEN)
+        assert_cache_outcome("isolated-3-relaunch", isolated3_reuse, isolated3_reuse_hits, 0)
+        if (
+            not shared_sentinel.is_file()
+            or not isolated2_sentinel.is_file()
+            or not isolated3_sentinel.is_file()
+        ):
+            raise SystemExit("probe: profile sentinels did not survive Isolated 3 relaunch")
+        shared_final = profile_files(shared_dir)
+        isolated2_final = profile_files(isolated2_dir)
+        isolated3_final = profile_files(isolated3_dir)
+        if not shared_final or not isolated2_final or not isolated3_final:
             raise SystemExit("probe: a persistent profile directory became empty")
         log_path = cache_root / "chrome_debug.log"
         errors = profile_error_lines(log_path)
@@ -586,12 +831,14 @@ def run_probe(binary: Path, timeout: float, keep_data_dir: bool) -> int:
         assert_no_legacy_layout(cache_root)
         print(
             f"PASS: Shared profile files={len(shared_final)}, "
-            f"Isolated profile files={len(isolated_final)}, "
-            f"cookie/localStorage round-trip and isolation verified across 4 launches, "
-            "no 'Cannot create profile' errors, legacy layout absent"
+            f"Isolated 2 profile files={len(isolated2_final)}, "
+            f"Isolated 3 profile files={len(isolated3_final)}, "
+            "cookie/localStorage/HTTP-cache persistence and two-Isolated isolation "
+            "verified across 6 launches, no 'Cannot create profile' errors, "
+            "legacy layout absent"
         )
         print("Profile file samples:")
-        for sample in (shared_final[:5] + isolated_final[:5]):
+        for sample in (shared_final[:5] + isolated2_final[:5] + isolated3_final[:5]):
             print(f"  {sample.relative_to(data_dir)}")
         return 0
     finally:

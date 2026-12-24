@@ -1288,40 +1288,68 @@ fn legacy_layout_symlinked_or_corrupt_report_fails_migration_closed() {
     let _ = std::fs::remove_dir_all(&root2);
 }
 
-#[cfg(unix)]
 #[test]
-fn legacy_layout_quarantine_removal_failure_reports_and_quarantines_tree() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn legacy_layout_quarantine_removal_failure_reports_and_preserves_quarantine() {
     let root = temp_cache_root("kasumi-ws-legacy-remove-fail");
     let legacy = root.join(LEGACY_WORKSPACES_DIR_NAME);
-    let locked = legacy.join("locked");
-    std::fs::create_dir_all(&locked).expect("legacy locked dir");
-    std::fs::write(locked.join("keep.txt"), b"keep").expect("legacy locked file");
-    // Removing the file requires write permission on its parent directory,
-    // which should fail for an unprivileged owner.
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500))
-        .expect("restrict legacy dir");
-    let result = migrate_legacy_workspace_layout(&root);
-    // Restore permissions so cleanup can remove any quarantine residue.
-    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
-    for entry in std::fs::read_dir(&root).expect("root readable").flatten() {
-        let path = entry.path();
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if meta.is_dir() {
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-            }
+    std::fs::create_dir_all(legacy.join("shared")).expect("legacy shared dir");
+    std::fs::write(legacy.join("shared/profile-file"), b"legacy-profile")
+        .expect("legacy profile file");
+    let attempted = std::cell::RefCell::new(Vec::new());
+    let result = migrate_legacy_workspace_layout_with_remover(&root, |path| {
+        attempted.borrow_mut().push(path.to_path_buf());
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected quarantine removal failure",
+        ))
+    });
+    let error = result.expect_err("injected removal failure must fail migration closed");
+    let quarantined: Vec<PathBuf> = std::fs::read_dir(&root)
+        .expect("root readable")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".legacy-workspaces-quarantine-"))
+        })
+        .collect();
+    assert_eq!(
+        quarantined.len(),
+        1,
+        "quarantine directory must be preserved"
+    );
+    let quarantine = &quarantined[0];
+    assert_eq!(*attempted.borrow(), vec![quarantine.clone()]);
+    match &error {
+        WorkspaceContextError::LegacyLayout { path, reason } => {
+            assert_eq!(path, quarantine);
+            assert!(reason.contains("quarantined at"), "{reason}");
+            assert!(reason.contains("could not be removed"), "{reason}");
+            assert!(
+                reason.contains(&quarantine.display().to_string()),
+                "error must name the preserved quarantine directory: {reason}"
+            );
         }
-        let _ = std::fs::remove_dir_all(&path);
+        other => panic!("expected LegacyLayout error, got {other:?}"),
     }
-    if result.is_ok() {
-        // Root or a filesystem ignoring mode bits can remove the tree; the
-        // failure branch cannot be observed there.
-        return;
-    }
-    assert!(matches!(
-        result,
-        Err(WorkspaceContextError::LegacyLayout { .. })
-    ));
+    assert!(
+        !legacy.exists() && !legacy.is_symlink(),
+        "legacy path must be gone after quarantine"
+    );
+    assert_eq!(
+        std::fs::read(quarantine.join("shared/profile-file")).expect("quarantined content"),
+        b"legacy-profile"
+    );
+    let root_entries: Vec<PathBuf> = std::fs::read_dir(&root)
+        .expect("root readable")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(
+        root_entries,
+        vec![quarantine.clone()],
+        "no unrelated cleanup residue may remain after a failed quarantine removal"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

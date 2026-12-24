@@ -12,6 +12,7 @@ import contextlib
 import importlib.util
 import io
 import platform
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -68,10 +69,20 @@ class ProbeGuardTests(unittest.TestCase):
         text = SCRIPT_PATH.read_text(encoding="utf-8")
         for needle in [
             "cache/workspace-2",
+            "cache/workspace-3",
             "Shared-only launch must not create the Isolated profile directory",
+            "isolated-2",
+            "isolated-3",
             "cookie/localStorage",
             "before_storage",
             "after_storage",
+            "cache-probe.js",
+            "cache_loaded",
+            "public, max-age=31536000, immutable",
+            'os.name == "nt"',
+            "process.terminate()",
+            "process.kill()",
+            "process.wait(timeout=5)",
             "process.returncode != 0",
             "KASUMI_PROBE_EXIT_FILE",
             "debug build is required",
@@ -80,6 +91,137 @@ class ProbeGuardTests(unittest.TestCase):
 
     def test_probe_documents_macos_only_platform_disclosure(self) -> None:
         self.assertIn("PLATFORM DISCLOSURE", SCRIPT_PATH.read_text(encoding="utf-8"))
+
+    def test_runtime_check_docs_record_private_row_and_narrowed_coverage(self) -> None:
+        docs = (
+            SCRIPT_PATH.parent.parent
+            / "docs"
+            / "verification"
+            / "workspace-banking-runtime-check.md"
+        ).read_text(encoding="utf-8")
+        for needle in [
+            "| 10 |",
+            "Private",
+            "Unrun",
+            "owner-required",
+            "cache-probe.js",
+            "two Isolated",
+            "handler-wiring",
+        ]:
+            self.assertIn(needle, docs)
+
+
+class ProbeWindowsCleanupTests(unittest.TestCase):
+    class FakeProcess:
+        def __init__(self, *, exit_on_terminate: bool) -> None:
+            self.pid = 4242
+            self.returncode: int | None = None
+            self.exit_on_terminate = exit_on_terminate
+            self.terminated = 0
+            self.killed = 0
+            self.waited = 0
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.terminated += 1
+            if self.exit_on_terminate:
+                self.returncode = 0
+
+        def kill(self) -> None:
+            self.killed += 1
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waited += 1
+            return 0 if self.returncode is None else self.returncode
+
+    def setUp(self) -> None:
+        self.probe = load_probe_module()
+
+    def test_windows_cleanup_uses_taskkill_tree_and_waits_without_killpg(self) -> None:
+        process = self.FakeProcess(exit_on_terminate=True)
+        with mock.patch.object(self.probe.os, "name", "nt"), mock.patch.object(
+            self.probe.os,
+            "killpg",
+            side_effect=AssertionError("os.killpg must not be called on Windows"),
+            create=True,
+        ) as killpg, mock.patch.object(
+            self.probe.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ) as run, mock.patch.object(
+            self.probe.time, "monotonic", return_value=0.0
+        ), mock.patch.object(self.probe.time, "sleep"):
+            self.probe.terminate_process_group(process)
+        killpg.assert_not_called()
+        self.assertEqual(
+            run.call_args.args[0],
+            ["taskkill", "/PID", "4242", "/T", "/F"],
+        )
+        self.assertEqual(process.terminated, 1)
+        self.assertEqual(process.killed, 0)
+        self.assertEqual(process.waited, 1)
+
+    def test_windows_cleanup_taskkills_tree_even_after_parent_exit(self) -> None:
+        process = self.FakeProcess(exit_on_terminate=True)
+        process.returncode = 0
+        with mock.patch.object(self.probe.os, "name", "nt"), mock.patch.object(
+            self.probe.os,
+            "killpg",
+            side_effect=AssertionError("os.killpg must not be called on Windows"),
+            create=True,
+        ) as killpg, mock.patch.object(
+            self.probe.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ) as run, mock.patch.object(self.probe.time, "monotonic", return_value=0.0):
+            self.probe.terminate_process_group(process)
+        killpg.assert_not_called()
+        self.assertEqual(
+            run.call_args.args[0],
+            ["taskkill", "/PID", "4242", "/T", "/F"],
+        )
+        self.assertEqual(process.terminated, 0)
+        self.assertEqual(process.waited, 1)
+
+    def test_windows_cleanup_kills_and_waits_for_stuck_process_without_killpg(self) -> None:
+        process = self.FakeProcess(exit_on_terminate=False)
+        clock = iter([0.0, 0.0, 100.0])
+        with mock.patch.object(self.probe.os, "name", "nt"), mock.patch.object(
+            self.probe.os,
+            "killpg",
+            side_effect=AssertionError("os.killpg must not be called on Windows"),
+            create=True,
+        ) as killpg, mock.patch.object(
+            self.probe.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ), mock.patch.object(
+            self.probe.time, "monotonic", side_effect=lambda: next(clock)
+        ), mock.patch.object(self.probe.time, "sleep") as sleep:
+            self.probe.terminate_process_group(process)
+        killpg.assert_not_called()
+        self.assertEqual(process.terminated, 1)
+        self.assertEqual(process.killed, 1)
+        self.assertEqual(process.waited, 1)
+        sleep.assert_called_once()
+
+    def test_windows_cleanup_fails_when_process_cannot_be_reaped(self) -> None:
+        process = self.FakeProcess(exit_on_terminate=False)
+        with mock.patch.object(self.probe.os, "name", "nt"), mock.patch.object(
+            self.probe.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 1, "", "not found"),
+        ), mock.patch.object(
+            self.probe.time, "monotonic", side_effect=[0.0, 7.0]
+        ), mock.patch.object(self.probe.time, "sleep"), mock.patch.object(
+            process, "kill", side_effect=OSError("denied")
+        ):
+            with self.assertRaises(SystemExit) as raised:
+                self.probe.terminate_process_group(process)
+        self.assertIn("failed to terminate process 4242", str(raised.exception))
 
 
 if __name__ == "__main__":
