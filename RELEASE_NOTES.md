@@ -4,6 +4,35 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.24.3 — Unreleased
+
+### Fixed
+
+- Fixed coalesced page-event ordering: address/title updates and channel events now merge into one sender-sequence-ordered UI stream (per-kind applied watermarks), coalesced inserts never overwrite a newer sequence with an older concurrent one, and the coalescing cap bounds the distinct-tab union across address and title slots.
+- Fixed legacy Banking failure-report migration when both legacy report names exist: the first is moved to `.bank-cleanup-failure.txt`, the duplicate is removed without overwrite or Windows failure, and a corrupt/symlink report or floor still fails migration closed.
+- Fixed Windows staging integrity: staged CEF runtime and locale files are re-verified after copying with a staging-aware verifier (renamed/icon-patched bootstrap plus out-of-manifest client DLL allowed), and locale enumeration `find` failures propagate and fail staging closed.
+- Fixed mid-session workspace cache hygiene failures: once the fail-closed hygiene state is set, even an already-`Ready` Banking context refuses new Banking browser spawns while private contexts remain allowed.
+- Fixed probe truthfulness: `scripts/verify-workspace-profiles.py` now fails nonzero on unsupported platforms unless explicitly opted in, rejects non-debug binaries, asserts a Shared-only launch creates no Isolated profile, fails on post-file process crashes, and drives a loopback HTTP cookie/localStorage round-trip proving persistence and Shared/Isolated isolation across relaunches.
+
+### Changed
+
+- Wired `scripts/test_verify_cef_runtime.py` into PR CI and strengthened it to compare the checked-in macOS manifest digests and regeneration against the pinned framework tree and to reject mutated digests.
+- Added production-path tests/seams for `close_all_browsers` bucket tracking, `BrowserCreated` captured-bucket install/reject/requeue bookkeeping, partial segment-start failure cancellation, Bank create expiry/display authorization retention, internal console bridge-token handling/rotation, and Node-executed find/notification bridge-token shims.
+- Extracted neutral `ContextBucket`/`BankClearStep` types into `src/workspace.rs` (removing the `events -> browser` dependency) and extracted Banking lifecycle/state methods into `src/browser/hibernation/banking.rs` and workspace-context/workspace lifecycle methods into `src/browser/hibernation/workspace_state.rs`.
+- Added AGENTS.md §2.6 process guardrails (semantics write-back, scoped HITL fixes, explicit evidence levels, post-remediation whole-codebase gate rerun) and reconciled epic/story/ticket wording for Shared-default opt-in isolation, Banking last-tab close semantics, app-database memory-only Banking wording, and direct-child profile paths.
+- Bumped the package, canonical spec, docs, and installer default version from `0.24.2` to `0.24.3`.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --all-targets --offline`
+- `python3 -m unittest discover -s scripts -p 'test_verify_cef_runtime.py' -v`
+- `python3 scripts/test_update_filter_lists.py`
+- `python3 scripts/verify-workspace-profiles.py` (macOS debug build; cookie/localStorage isolation across Shared/Isolated relaunches)
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged. Windows runtime/profile verification remains unexecuted/disclosed.
+
+---
+
 ## v0.24.2 — Unreleased
 
 ### Fixed

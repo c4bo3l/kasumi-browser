@@ -1190,3 +1190,138 @@ fn bank_failure_report_uses_dot_prefixed_name() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn legacy_layout_with_both_report_names_moves_one_and_removes_duplicate() {
+    let root = temp_cache_root("kasumi-ws-legacy-both-reports");
+    let legacy = root.join(LEGACY_WORKSPACES_DIR_NAME);
+    std::fs::create_dir_all(&legacy).expect("legacy dir");
+    std::fs::write(
+        legacy.join(LEGACY_BANK_FAILURE_REPORT_FILE),
+        b"first legacy report",
+    )
+    .expect("legacy report");
+    std::fs::write(
+        legacy.join(BANK_FAILURE_REPORT_FILE),
+        b"duplicate legacy report",
+    )
+    .expect("second legacy report");
+    let destination = bank_failure_report_path(&root);
+    assert!(!destination.exists());
+
+    let outcome = migrate_legacy_workspace_layout(&root).expect("migration succeeds");
+    assert!(outcome.migrated_report);
+    assert!(outcome.removed_legacy_tree);
+    assert!(!legacy.exists());
+    assert_eq!(
+        std::fs::read_to_string(&destination).expect("destination report exists"),
+        "first legacy report"
+    );
+    assert_eq!(
+        take_bank_failure_report(&root).expect("report readable"),
+        Some("first legacy report".to_string())
+    );
+    assert!(!destination.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn legacy_layout_report_only_migration_and_duplicate_with_existing_destination() {
+    let root = temp_cache_root("kasumi-ws-legacy-report-only");
+    let legacy = root.join(LEGACY_WORKSPACES_DIR_NAME);
+    std::fs::create_dir_all(&legacy).expect("legacy dir");
+    std::fs::write(
+        legacy.join(LEGACY_BANK_FAILURE_REPORT_FILE),
+        b"older legacy report",
+    )
+    .expect("legacy report");
+    std::fs::write(bank_failure_report_path(&root), b"current report")
+        .expect("existing destination report");
+
+    let outcome = migrate_legacy_workspace_layout(&root).expect("migration succeeds");
+    assert!(!outcome.migrated_report);
+    assert!(outcome.removed_legacy_tree);
+    assert!(!legacy.exists());
+    assert_eq!(
+        take_bank_failure_report(&root).expect("current report intact"),
+        Some("current report".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_layout_symlinked_or_corrupt_report_fails_migration_closed() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_cache_root("kasumi-ws-legacy-bad-report");
+    let legacy = root.join(LEGACY_WORKSPACES_DIR_NAME);
+    std::fs::create_dir_all(&legacy).expect("legacy dir");
+    let outside = temp_cache_root("kasumi-ws-legacy-report-outside");
+    std::fs::write(outside.join("target.txt"), b"target").expect("outside target");
+    symlink(
+        outside.join("target.txt"),
+        legacy.join(LEGACY_BANK_FAILURE_REPORT_FILE),
+    )
+    .expect("legacy report symlink");
+    let error = migrate_legacy_workspace_layout(&root).expect_err("symlink report refused");
+    assert!(matches!(error, WorkspaceContextError::LegacyLayout { .. }));
+    assert!(!legacy.exists(), "unsafe legacy tree must be quarantined");
+    assert_eq!(
+        std::fs::read(outside.join("target.txt")).expect("target intact"),
+        b"target"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+
+    // A corrupt legacy floor fails migration and quarantines the tree.
+    let root2 = temp_cache_root("kasumi-ws-legacy-corrupt-floor");
+    let legacy2 = root2.join(LEGACY_WORKSPACES_DIR_NAME);
+    std::fs::create_dir_all(&legacy2).expect("legacy dir 2");
+    std::fs::write(legacy2.join(WORKSPACE_ID_HIGH_WATER_FILE), b"not-a-number")
+        .expect("corrupt legacy floor");
+    assert!(
+        migrate_legacy_workspace_layout(&root2).is_err(),
+        "corrupt floor refused"
+    );
+    assert!(!legacy2.exists());
+    let _ = std::fs::remove_dir_all(&root2);
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_layout_quarantine_removal_failure_reports_and_quarantines_tree() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_cache_root("kasumi-ws-legacy-remove-fail");
+    let legacy = root.join(LEGACY_WORKSPACES_DIR_NAME);
+    let locked = legacy.join("locked");
+    std::fs::create_dir_all(&locked).expect("legacy locked dir");
+    std::fs::write(locked.join("keep.txt"), b"keep").expect("legacy locked file");
+    // Removing the file requires write permission on its parent directory,
+    // which should fail for an unprivileged owner.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500))
+        .expect("restrict legacy dir");
+    let result = migrate_legacy_workspace_layout(&root);
+    // Restore permissions so cleanup can remove any quarantine residue.
+    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
+    for entry in std::fs::read_dir(&root).expect("root readable").flatten() {
+        let path = entry.path();
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.is_dir() {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+    if result.is_ok() {
+        // Root or a filesystem ignoring mode bits can remove the tree; the
+        // failure branch cannot be observed there.
+        return;
+    }
+    assert!(matches!(
+        result,
+        Err(WorkspaceContextError::LegacyLayout { .. })
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+}

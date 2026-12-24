@@ -13,6 +13,7 @@ mod storage;
 mod ui;
 #[cfg(target_os = "windows")]
 pub mod windows_entry;
+mod workspace;
 
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
@@ -2376,6 +2377,30 @@ fn open_download_path(path: &str, reveal: bool) {
     }
 }
 
+/// Debug-only probe hook: when `KASUMI_PROBE_EXIT_FILE` names an absolute path
+/// and that file exists, request the normal graceful shutdown path so the
+/// profile probe can flush CEF storage/cookies before relaunching. Compiled out
+/// of release builds.
+#[cfg(debug_assertions)]
+fn debug_probe_exit_requested() -> bool {
+    static PROBE_EXIT_FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let Some(path) = PROBE_EXIT_FILE.get_or_init(|| {
+        let value = std::env::var("KASUMI_PROBE_EXIT_FILE").ok()?;
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 4096
+            || trimmed.contains('\0')
+            || !Path::new(trimmed).is_absolute()
+        {
+            return None;
+        }
+        Some(PathBuf::from(trimmed))
+    }) else {
+        return false;
+    };
+    path.is_file()
+}
+
 impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: KasumiEvent) {
         match event {
@@ -2987,6 +3012,11 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             }
             return;
         }
+        #[cfg(debug_assertions)]
+        if !self.shutdown_requested && debug_probe_exit_requested() {
+            tracing::info!("Debug probe exit file present — requesting graceful shutdown");
+            self.request_shutdown();
+        }
 
         // One-time shutdown setup. This is deliberately done here instead of
         // in `CloseRequested` so no CEF call is made from a window event.
@@ -3436,6 +3466,10 @@ fn cached_runtime_data_dir(
 fn compute_runtime_data_dir() -> Result<PathBuf, String> {
     #[cfg(debug_assertions)]
     if let Some(directory) = debug_data_dir_override(|name| std::env::var(name).ok()) {
+        tracing::info!(
+            "Using debug-only KASUMI_DATA_DIR override: {}",
+            directory.display()
+        );
         return prepare_runtime_data_dir(Some(directory), || {
             create_private_temp_dir("KasumiBrowser").map_err(|error| {
                 format!("cannot create private temporary application data directory: {error}")
@@ -3461,6 +3495,44 @@ fn compute_runtime_data_dir() -> Result<PathBuf, String> {
 /// persistent profile is a direct child of the same `<data_dir>/cache` tree.
 pub fn workspace_profile_root(data_dir: &Path) -> PathBuf {
     data_dir.join("cache")
+}
+
+/// Prepare `<data_dir>/cache` and migrate any pre-fix legacy workspace layout
+/// before CEF initializes. Returns the profile root plus an optional fail-closed
+/// hygiene error: migration/quarantine failures are reported but do not abort
+/// the launch so private contexts remain available while persistent and
+/// Banking spawns are refused. Cache-root creation failures are fatal errors.
+fn prepare_workspace_profile_root(data_dir: &Path) -> Result<(PathBuf, Option<String>), String> {
+    let cache_dir = workspace_profile_root(&data_dir);
+    if let Err(error) = create_private_dir_all_owned(data_dir, &cache_dir) {
+        return Err(format!(
+            "could not create private CEF cache dir {}: {error}",
+            cache_dir.display()
+        ));
+    }
+    let hygiene_failure = match browser::workspace_context::migrate_legacy_workspace_layout(
+        &cache_dir,
+    ) {
+        Ok(outcome) => {
+            if outcome.migrated_floor || outcome.migrated_report || outcome.removed_legacy_tree {
+                tracing::info!(
+                    "Migrated legacy workspace profile layout (floor={}, report={}, tree_removed={})",
+                    outcome.migrated_floor,
+                    outcome.migrated_report,
+                    outcome.removed_legacy_tree
+                );
+            }
+            None
+        }
+        Err(error) => {
+            let message = format!(
+                "Legacy workspace profile migration failed; persistent and Banking workspaces are disabled for this launch: {error}"
+            );
+            tracing::error!("{message}");
+            Some(message)
+        }
+    };
+    Ok((cache_dir, hygiene_failure))
 }
 
 /// Debug-only `KASUMI_DATA_DIR` override used by the runtime profile probe.
@@ -4292,43 +4364,19 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
             std::process::exit(1);
         }
     };
-    let cache_dir = workspace_profile_root(&data_dir);
-    if let Err(error) = create_private_dir_all_owned(&data_dir, &cache_dir) {
-        let message = format!(
-            "FATAL: could not create private CEF cache dir {}: {error}",
-            cache_dir.display()
-        );
-        tracing::error!("{message}");
-        persist_fatal_startup_error(&message);
-        std::process::exit(1);
-    }
-    // Migrate pre-fix `<cache>/workspaces` residue before CEF initializes or
-    // any request context can be created. A migration/quarantine failure is
-    // reported and kept fail-closed: persistent and Banking spawns are refused
-    // for this launch while private contexts remain available.
-    let workspace_cache_hygiene_failure =
-        match browser::workspace_context::migrate_legacy_workspace_layout(&cache_dir) {
-            Ok(outcome) => {
-                if outcome.migrated_floor || outcome.migrated_report || outcome.removed_legacy_tree
-                {
-                    tracing::info!(
-                        "Migrated legacy workspace profile layout (floor={}, report={}, tree_removed={})",
-                        outcome.migrated_floor,
-                        outcome.migrated_report,
-                        outcome.removed_legacy_tree
-                    );
-                }
-                None
-            }
+    let (cache_dir, workspace_cache_hygiene_failure) =
+        match prepare_workspace_profile_root(&data_dir) {
+            Ok(result) => result,
             Err(error) => {
-                let message = format!(
-                    "Legacy workspace profile migration failed; persistent and Banking workspaces are disabled for this launch: {error}"
-                );
+                let message = format!("FATAL: {error}");
                 tracing::error!("{message}");
                 persist_fatal_startup_error(&message);
-                Some(message)
+                std::process::exit(1);
             }
         };
+    if let Some(message) = workspace_cache_hygiene_failure.as_ref() {
+        persist_fatal_startup_error(message);
+    }
     if let Some(s) = cache_dir.to_str() {
         settings.root_cache_path = CefString::from(s);
         settings.cache_path = CefString::from(s);

@@ -106,10 +106,14 @@ mkdir -p "$STAGING_DIR/locales"
 bad_locale="$(find "$RELEASE_DIR/locales" -mindepth 1 \( -type l -o ! -type f \) -print -quit)" \
     || fail "could not inspect CEF locales directory: $RELEASE_DIR/locales"
 [ -z "$bad_locale" ] || fail "refusing symlink or non-regular CEF locale entry: $bad_locale"
+LOCALE_LIST="$(mktemp)"
+find "$RELEASE_DIR/locales" -mindepth 1 -maxdepth 1 -type f -print0 >"$LOCALE_LIST" \
+    || { rm -f "$LOCALE_LIST"; fail "could not enumerate CEF locales directory: $RELEASE_DIR/locales"; }
 while IFS= read -r -d '' locale_file; do
     cp "$locale_file" "$STAGING_DIR/locales/${locale_file##*/}" \
-        || fail "failed to stage CEF locale file: $locale_file"
-done < <(find "$RELEASE_DIR/locales" -mindepth 1 -maxdepth 1 -type f -print0)
+        || { rm -f "$LOCALE_LIST"; fail "failed to stage CEF locale file: $locale_file"; }
+done <"$LOCALE_LIST"
+rm -f "$LOCALE_LIST"
 
 cp "$ICON" "$STAGING_DIR/assets/icons/windows/kasumi-browser.ico" \
     || fail "failed to stage Windows application icon: $ICON"
@@ -135,6 +139,15 @@ for required in kasumi-browser.exe kasumi-browser.dll libcef.dll chrome_elf.dll;
     [ -s "$STAGING_DIR/$required" ] || fail "staging is missing $required in $STAGING_DIR"
 done
 [ -d "$STAGING_DIR/locales" ] || fail "staging is missing locales in $STAGING_DIR"
+
+# Re-verify the staged CEF runtime and locales after copying: every pinned file
+# must match its manifest digest in the staging directory (the renamed,
+# icon-patched bootstrap and the out-of-manifest client DLL are handled by the
+# staging-aware verifier). This catches tampering or copy drift after the
+# pre-copy release verification.
+"$PYTHON_BIN" "$REPO_ROOT/scripts/verify-cef-runtime.py" \
+    --platform windows-x86_64 --root "$STAGING_DIR" --staging \
+    || fail "staged CEF runtime integrity verification failed for $STAGING_DIR"
 
 inspect_run_win_main() {
     local dll="$1"

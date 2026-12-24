@@ -7,12 +7,12 @@ use crate::browser::notifications::{
     NOTIFICATION_CLOSE_CONSOLE_PREFIX, NOTIFICATION_PERMISSION_CONSOLE_PREFIX,
     NOTIFICATION_SHOW_CONSOLE_PREFIX,
 };
-use crate::browser::workspace_context::ContextBucket;
 use crate::events::{
     normalize_permission_origin, BrowserEvent, BrowserEventSender, BrowserShortcut, DownloadEngine,
     DownloadInfo, DownloadState, MediaAccessPermissions, MediaPermissionCallback, PrintOptions,
     WebNotification, DISPLAY_MEDIA_ACK_CONSOLE_PREFIX, DISPLAY_MEDIA_CONSOLE_PREFIX,
 };
+use crate::workspace::ContextBucket;
 use cef::*;
 use crossbeam_channel::Receiver;
 use std::path::{Path, PathBuf};
@@ -125,6 +125,191 @@ pub(crate) fn validate_popup_url(url: &str) -> Option<String> {
         Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Some(trimmed.to_string()),
         _ => None,
     }
+}
+
+/// Whether a bridge payload echoed the currently installed per-load token.
+/// Token 0 means no shim has been installed for this load yet, so every
+/// bridge payload is rejected.
+pub(crate) fn bridge_token_matches(load_token: u64, provided: u64) -> bool {
+    load_token != 0 && provided == load_token
+}
+
+/// Allocate a fresh JS-safe bridge token for a main-frame load and publish it
+/// to the CEF handler's shared atomic so console payloads from older documents
+/// are rejected after rotation.
+pub(crate) fn rotate_load_bridge_token(bridge_token: &AtomicU64) -> u64 {
+    let load_token = crate::browser::find::fresh_bridge_token();
+    bridge_token.store(load_token, Ordering::Release);
+    load_token
+}
+
+/// Production seam for internal console bridge payloads (rich find,
+/// notifications, display capture). Returns `Some(return_code)` when the
+/// message starts with an internal prefix, or `None` for ordinary page
+/// console logging. Tests drive this exact handler logic without constructing
+/// a live CEF browser/frame.
+pub(crate) fn handle_internal_console_message(
+    message: &str,
+    main_frame_url: &str,
+    source_url: &str,
+    tab_id: u64,
+    load_token: u64,
+    event_sender: &BrowserEventSender,
+) -> Option<i32> {
+    let trusted_origin = trusted_notification_origin(main_frame_url, "");
+    let internal_source_allowed = console_source_matches_main(main_frame_url, source_url);
+    let is_internal = message.starts_with(DISPLAY_MEDIA_CONSOLE_PREFIX)
+        || message.starts_with(DISPLAY_MEDIA_ACK_CONSOLE_PREFIX)
+        || message.starts_with(FIND_RESULT_CONSOLE_PREFIX)
+        || message.starts_with(NOTIFICATION_PERMISSION_CONSOLE_PREFIX)
+        || message.starts_with(NOTIFICATION_SHOW_CONSOLE_PREFIX)
+        || message.starts_with(NOTIFICATION_CLOSE_CONSOLE_PREFIX);
+    if !is_internal {
+        return None;
+    }
+    if !internal_source_allowed {
+        tracing::warn!(
+            "Ignoring internal console bridge message for tab {tab_id} from non-main-frame source"
+        );
+        return Some(1);
+    }
+    if load_token == 0 {
+        // No shim has been installed for the current load yet; reject bridge
+        // payloads rather than trusting a page-forged token.
+        tracing::warn!(
+            "Ignoring internal console bridge message for tab {tab_id} before a load token was installed"
+        );
+        return Some(1);
+    }
+
+    if message.starts_with(DISPLAY_MEDIA_ACK_CONSOLE_PREFIX) {
+        let Some(payload) = crate::browser::display_capture::parse_ack_message(message) else {
+            return Some(0);
+        };
+        if !bridge_token_matches(load_token, payload.bridge_token) {
+            tracing::warn!(
+                "Ignoring display-capture ack with mismatched bridge token for tab {tab_id}"
+            );
+            return Some(1);
+        }
+        let device_id = if payload.device_id.is_empty() {
+            None
+        } else {
+            Some(payload.device_id)
+        };
+        let _ = event_sender.send(BrowserEvent::DisplayMediaPickerAcknowledged {
+            tab_id,
+            token: payload.token,
+            device_id,
+            audio_requested: payload.audio_requested,
+        });
+        return Some(1);
+    }
+
+    if message.starts_with(DISPLAY_MEDIA_CONSOLE_PREFIX) {
+        let Some(payload) = crate::browser::display_capture::parse_request_message(message) else {
+            return Some(0);
+        };
+        if !bridge_token_matches(load_token, payload.bridge_token) {
+            tracing::warn!(
+                "Ignoring display-capture request with mismatched bridge token for tab {tab_id}"
+            );
+            return Some(1);
+        }
+        let _ = event_sender.send(BrowserEvent::DisplayMediaPickerRequested {
+            tab_id,
+            token: payload.token,
+            origin: trusted_origin,
+        });
+        // This is an internal control message, not useful page logging.
+        return Some(1);
+    }
+
+    if message.starts_with(FIND_RESULT_CONSOLE_PREFIX) {
+        let Some(payload) = parse_find_result(message) else {
+            return Some(0);
+        };
+        if !bridge_token_matches(load_token, payload.bridge_token) {
+            tracing::warn!(
+                "Ignoring rich find result with mismatched bridge token for tab {tab_id}"
+            );
+            return Some(1);
+        }
+        let _ = event_sender.send(BrowserEvent::FindResultRich {
+            tab_id,
+            request_id: payload.request_id,
+            auth: payload.auth,
+            count: payload.count,
+            active_ordinal: payload.active_ordinal,
+            snippets: payload.snippets,
+            error: payload.error,
+            cleared: payload.cleared,
+        });
+        return Some(1);
+    }
+
+    if message.starts_with(NOTIFICATION_PERMISSION_CONSOLE_PREFIX) {
+        let Some(payload) = parse_permission_message(message) else {
+            return Some(0);
+        };
+        if !bridge_token_matches(load_token, payload.bridge_token) {
+            tracing::warn!(
+                "Ignoring notification permission request with mismatched bridge token for tab {tab_id}"
+            );
+            return Some(1);
+        }
+        if payload.token.len() > 256 {
+            return Some(0);
+        }
+        let _ = event_sender.send(BrowserEvent::NotificationPermissionRequested {
+            request_id: next_notification_permission_request_id(),
+            tab_id,
+            origin: trusted_origin,
+            token: payload.token,
+        });
+        return Some(1);
+    }
+
+    if message.starts_with(NOTIFICATION_SHOW_CONSOLE_PREFIX) {
+        let Some(payload) = parse_show_message(message) else {
+            return Some(0);
+        };
+        if !bridge_token_matches(load_token, payload.bridge_token) {
+            tracing::warn!(
+                "Ignoring web notification with mismatched bridge token for tab {tab_id}"
+            );
+            return Some(1);
+        }
+        let _ = event_sender.send(BrowserEvent::WebNotificationShown(WebNotification {
+            id: payload.id,
+            tab_id,
+            origin: trusted_origin,
+            title: payload.title,
+            body: payload.body,
+            tag: payload.tag,
+            require_interaction: payload.require_interaction,
+        }));
+        return Some(1);
+    }
+
+    if message.starts_with(NOTIFICATION_CLOSE_CONSOLE_PREFIX) {
+        let Some(payload) = parse_close_message(message) else {
+            return Some(0);
+        };
+        if !bridge_token_matches(load_token, payload.bridge_token) {
+            tracing::warn!(
+                "Ignoring notification close with mismatched bridge token for tab {tab_id}"
+            );
+            return Some(1);
+        }
+        let _ = event_sender.send(BrowserEvent::WebNotificationClosed {
+            tab_id,
+            id: payload.id,
+        });
+        return Some(1);
+    }
+
+    Some(1)
 }
 
 /// Apply saved media content-setting masks to a request context. Called from
@@ -771,8 +956,7 @@ wrap_load_handler! {
             // renderer shim. Console payloads must echo this token, so a stale
             // page or subframe cannot forge bridge messages from an earlier
             // document load.
-            let load_token = crate::browser::find::fresh_bridge_token();
-            self.bridge_token.store(load_token, Ordering::Release);
+            let load_token = rotate_load_bridge_token(&self.bridge_token);
             // Install the display-source shim on the browser's UI thread after
             // the document is ready. Doing this from a renderer context hook
             // made CEF's initial navigation fail and could re-enter V8 when
@@ -950,177 +1134,19 @@ wrap_display_handler! {
                 .and_then(|browser| browser.main_frame())
                 .map(|frame| CefString::from(&frame.url()).to_string())
                 .unwrap_or_default();
-            let trusted_origin = trusted_notification_origin(&main_frame_url, "");
             let source_url = source
                 .map(|value| value.to_string())
                 .unwrap_or_default();
-            let internal_source_allowed =
-                console_source_matches_main(&main_frame_url, &source_url);
-            let is_internal = message.starts_with(DISPLAY_MEDIA_CONSOLE_PREFIX)
-                || message.starts_with(DISPLAY_MEDIA_ACK_CONSOLE_PREFIX)
-                || message.starts_with(FIND_RESULT_CONSOLE_PREFIX)
-                || message.starts_with(NOTIFICATION_PERMISSION_CONSOLE_PREFIX)
-                || message.starts_with(NOTIFICATION_SHOW_CONSOLE_PREFIX)
-                || message.starts_with(NOTIFICATION_CLOSE_CONSOLE_PREFIX);
-            if is_internal && !internal_source_allowed {
-                tracing::warn!(
-                    "Ignoring internal console bridge message for tab {} from non-main-frame source",
-                    self.tab_id
-                );
-                return 1;
-            }
             let load_token = self.bridge_token.load(Ordering::Acquire);
-            let token_matches = |provided: u64| load_token != 0 && provided == load_token;
-            if is_internal && !token_matches(load_token) {
-                // No shim has been installed for the current load yet; reject
-                // bridge payloads rather than trusting a page-forged token.
-                tracing::warn!(
-                    "Ignoring internal console bridge message for tab {} before a load token was installed",
-                    self.tab_id
-                );
-                return 1;
-            }
-
-            if message.starts_with(DISPLAY_MEDIA_ACK_CONSOLE_PREFIX) {
-                let Some(payload) = crate::browser::display_capture::parse_ack_message(&message)
-                else {
-                    return 0;
-                };
-                if !token_matches(payload.bridge_token) {
-                    tracing::warn!(
-                        "Ignoring display-capture ack with mismatched bridge token for tab {}",
-                        self.tab_id
-                    );
-                    return 1;
-                }
-                let device_id = if payload.device_id.is_empty() {
-                    None
-                } else {
-                    Some(payload.device_id)
-                };
-                let _ = self
-                    .event_sender
-                    .send(BrowserEvent::DisplayMediaPickerAcknowledged {
-                        tab_id: self.tab_id,
-                        token: payload.token,
-                        device_id,
-                        audio_requested: payload.audio_requested,
-                    });
-                return 1;
-            }
-
-            if message.starts_with(DISPLAY_MEDIA_CONSOLE_PREFIX) {
-                let Some(payload) =
-                    crate::browser::display_capture::parse_request_message(&message)
-                else {
-                    return 0;
-                };
-                if !token_matches(payload.bridge_token) {
-                    tracing::warn!(
-                        "Ignoring display-capture request with mismatched bridge token for tab {}",
-                        self.tab_id
-                    );
-                    return 1;
-                }
-                let _ = self.event_sender.send(BrowserEvent::DisplayMediaPickerRequested {
-                    tab_id: self.tab_id,
-                    token: payload.token,
-                    origin: trusted_origin.clone(),
-                });
-                // This is an internal control message, not useful page logging.
-                return 1;
-            }
-
-            if message.starts_with(FIND_RESULT_CONSOLE_PREFIX) {
-                let Some(payload) = parse_find_result(&message) else {
-                    return 0;
-                };
-                if !token_matches(payload.bridge_token) {
-                    tracing::warn!(
-                        "Ignoring rich find result with mismatched bridge token for tab {}",
-                        self.tab_id
-                    );
-                    return 1;
-                }
-                let _ = self.event_sender.send(BrowserEvent::FindResultRich {
-                    tab_id: self.tab_id,
-                    request_id: payload.request_id,
-                    auth: payload.auth,
-                    count: payload.count,
-                    active_ordinal: payload.active_ordinal,
-                    snippets: payload.snippets,
-                    error: payload.error,
-                    cleared: payload.cleared,
-                });
-                return 1;
-            }
-
-            if message.starts_with(NOTIFICATION_PERMISSION_CONSOLE_PREFIX) {
-                let Some(payload) = parse_permission_message(&message) else {
-                    return 0;
-                };
-                if !token_matches(payload.bridge_token) {
-                    tracing::warn!(
-                        "Ignoring notification permission request with mismatched bridge token for tab {}",
-                        self.tab_id
-                    );
-                    return 1;
-                }
-                if payload.token.len() > 256 {
-                    return 0;
-                }
-                let _ =
-                    self.event_sender
-                        .send(BrowserEvent::NotificationPermissionRequested {
-                            request_id: next_notification_permission_request_id(),
-                            tab_id: self.tab_id,
-                            origin: trusted_origin.clone(),
-                            token: payload.token,
-                        });
-                return 1;
-            }
-
-            if message.starts_with(NOTIFICATION_SHOW_CONSOLE_PREFIX) {
-                let Some(payload) = parse_show_message(&message) else {
-                    return 0;
-                };
-                if !token_matches(payload.bridge_token) {
-                    tracing::warn!(
-                        "Ignoring web notification with mismatched bridge token for tab {}",
-                        self.tab_id
-                    );
-                    return 1;
-                }
-                let _ = self.event_sender.send(BrowserEvent::WebNotificationShown(
-                    WebNotification {
-                        id: payload.id,
-                        tab_id: self.tab_id,
-                        origin: trusted_origin.clone(),
-                        title: payload.title,
-                        body: payload.body,
-                        tag: payload.tag,
-                        require_interaction: payload.require_interaction,
-                    },
-                ));
-                return 1;
-            }
-
-            if message.starts_with(NOTIFICATION_CLOSE_CONSOLE_PREFIX) {
-                let Some(payload) = parse_close_message(&message) else {
-                    return 0;
-                };
-                if !token_matches(payload.bridge_token) {
-                    tracing::warn!(
-                        "Ignoring notification close with mismatched bridge token for tab {}",
-                        self.tab_id
-                    );
-                    return 1;
-                }
-                let _ = self.event_sender.send(BrowserEvent::WebNotificationClosed {
-                    tab_id: self.tab_id,
-                    id: payload.id,
-                });
-                return 1;
+            if let Some(return_code) = handle_internal_console_message(
+                &message,
+                &main_frame_url,
+                &source_url,
+                self.tab_id,
+                load_token,
+                &self.event_sender,
+            ) {
+                return return_code;
             }
 
             0

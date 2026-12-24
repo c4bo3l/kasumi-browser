@@ -8,6 +8,9 @@
 
 #![allow(dead_code)]
 
+mod banking;
+mod workspace_state;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,7 +49,7 @@ use crate::events::{
     normalize_permission_origin, sanitize_chrome_text, BrowserEvent, BrowserEventSender,
     BrowserShortcut, DownloadEngine, DownloadInfo, DownloadNotification, DownloadNotificationKind,
     DownloadState, FindOptions, FindSnippet, MediaAccessPermissions, MediaPermissionCallback,
-    ParallelDownloadEvent, PrintOptions, UiAction, WebNotification,
+    ParallelDownloadEvent, PrintOptions, QueuedBrowserEvent, UiAction, WebNotification,
 };
 
 /// Sanitize and bound page-controlled console payload text before it is
@@ -61,6 +64,32 @@ fn sanitize_bounded_text(value: &str, max_chars: usize) -> String {
 /// Cancel any already-started requests in a partially scheduled batch. Keeps
 /// the cleanup order identical for fresh and resumed segmented downloads and
 /// lets tests verify cancellation without constructing CEF handles.
+/// Start a batch of parallel segment requests. Every item is attempted in
+/// order; if any request could not be scheduled, every already-started request
+/// is cancelled before returning `None` so a partial batch never leaks. Shared
+/// by fresh and resumed segmented downloads and exercised directly by tests.
+fn schedule_segment_batch<T>(
+    items: &[(u8, SegmentRange)],
+    mut start: impl FnMut(u8, SegmentRange) -> Option<T>,
+    mut cancel: impl FnMut(T),
+) -> Option<Vec<Option<T>>> {
+    let mut requests = Vec::with_capacity(items.len());
+    let mut start_failed = false;
+    for (index, range) in items {
+        let request = start(*index, *range);
+        if request.is_none() {
+            start_failed = true;
+        }
+        requests.push(request);
+    }
+    if start_failed {
+        cancel_scheduled_requests(requests.into_iter(), |request| cancel(request));
+        None
+    } else {
+        Some(requests)
+    }
+}
+
 fn cancel_scheduled_requests<T, I>(requests: I, mut cancel: impl FnMut(T))
 where
     I: IntoIterator<Item = Option<T>>,
@@ -246,6 +275,21 @@ fn browser_created_installs_captured_bucket(
             captured_bucket,
         )
         && tracked_bucket == Some(captured_bucket)
+}
+
+/// Result of the production `BrowserCreated` bookkeeping pass. The handler
+/// keeps CEF handle installation/close physically separate so unit tests can
+/// drive the exact generation/bucket/requeue logic without a live CEF browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserCreatedDisposition {
+    Install {
+        bucket: ContextBucket,
+        browser_id: i32,
+    },
+    Reject {
+        bucket: ContextBucket,
+        browser_id: i32,
+    },
 }
 
 /// Metadata preserved when a tab is closed so `Cmd/Ctrl+Z` can undo the close.
@@ -675,175 +719,10 @@ struct ExportToast {
     message: String,
 }
 
-/// Lifecycle state of the dedicated Banking request context. Creation and
-/// credential lock-down happen asynchronously on CEF's UI thread through
-/// `BankRequestContextHandler`; browsers may spawn only in `Ready`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum BankContextState {
-    Uninitialized,
-    Pending {
-        token: u64,
-        since: Instant,
-    },
-    Ready,
-    Failed {
-        error: String,
-        retry_at: Instant,
-        attempts: u32,
-    },
-}
-
-/// One active Banking cleanup job. The coordinator owns step/retry state; the
-/// token isolates late CEF callbacks from older jobs.
-struct BankCleanupJob {
-    token: u64,
-    coordinator: BankCleanupCoordinator,
-    current_callback_token: Option<u64>,
-}
-
-const BANK_TRACKING_STALE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Bound on how long pending browser close/create tracking entries may wait
-/// for a CEF acknowledgement before being expired so cleanup cannot wedge.
-const BROWSER_LIFECYCLE_STALE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long a Banking context may wait for `on_request_context_initialized`
-/// before the attempt is failed and made retryable.
-const BANK_CONTEXT_INIT_TIMEOUT: Duration = Duration::from_secs(15);
-
-// Completion callback shared by the CEF Banking cleanup operations that use
-// `CefCompletionCallback`.
-wrap_completion_callback! {
-    struct BankCleanupCompletionCallback {
-        token: u64,
-        step: BankClearStep,
-        event_sender: BrowserEventSender,
-    }
-
-    impl CompletionCallback {
-        fn on_complete(&self) {
-            let _ = self.event_sender.send(BrowserEvent::BankCleanupProgress {
-                token: self.token,
-                step: self.step,
-                success: true,
-                error: String::new(),
-            });
-        }
-    }
-}
-
-// Completion callback for `CookieManager::delete_cookies`. CEF reports a
-// negative deleted count on failure.
-wrap_delete_cookies_callback! {
-    struct BankDeleteCookiesCompletion {
-        token: u64,
-        step: BankClearStep,
-        event_sender: BrowserEventSender,
-    }
-
-    impl DeleteCookiesCallback {
-        fn on_complete(&self, num_deleted: i32) {
-            let (success, error) = if num_deleted < 0 {
-                (
-                    false,
-                    format!("delete_cookies reported failure ({num_deleted})"),
-                )
-            } else {
-                (true, String::new())
-            };
-            let _ = self.event_sender.send(BrowserEvent::BankCleanupProgress {
-                token: self.token,
-                step: self.step,
-                success,
-                error,
-            });
-        }
-    }
-}
-
-/// Production Banking cleanup backend. It owns the dedicated on-disk CEF
-/// request context until cleanup callbacks complete, then drops it before the
-/// cache directory is removed.
-struct CefBankClearBackend {
-    context: Option<cef::RequestContext>,
-    event_sender: BrowserEventSender,
-}
-
-impl CefBankClearBackend {
-    fn new(context: cef::RequestContext, event_sender: BrowserEventSender) -> Self {
-        Self {
-            context: Some(context),
-            event_sender,
-        }
-    }
-
-    fn cookie_manager(context: &cef::RequestContext) -> Result<CookieManager, String> {
-        context
-            .cookie_manager(None)
-            .ok_or_else(|| "missing cookie manager".to_string())
-    }
-}
-
-impl BankClearBackend for CefBankClearBackend {
-    fn start_step(&mut self, step: BankClearStep, token: u64) -> Result<(), String> {
-        let Some(context) = self.context.as_ref() else {
-            return Err("Banking request context unavailable".to_string());
-        };
-        match step {
-            BankClearStep::CloseAllConnections => {
-                let mut callback =
-                    BankCleanupCompletionCallback::new(token, step, self.event_sender.clone());
-                context.close_all_connections(Some(&mut callback));
-                Ok(())
-            }
-            BankClearStep::ClearHttpCache => {
-                let mut callback =
-                    BankCleanupCompletionCallback::new(token, step, self.event_sender.clone());
-                context.clear_http_cache(Some(&mut callback));
-                Ok(())
-            }
-            BankClearStep::ClearHttpAuthCredentials => {
-                let mut callback =
-                    BankCleanupCompletionCallback::new(token, step, self.event_sender.clone());
-                context.clear_http_auth_credentials(Some(&mut callback));
-                Ok(())
-            }
-            BankClearStep::ClearCertificateExceptions => {
-                let mut callback =
-                    BankCleanupCompletionCallback::new(token, step, self.event_sender.clone());
-                context.clear_certificate_exceptions(Some(&mut callback));
-                Ok(())
-            }
-            BankClearStep::DeleteCookies => {
-                let manager = Self::cookie_manager(context)?;
-                let mut callback =
-                    BankDeleteCookiesCompletion::new(token, step, self.event_sender.clone());
-                if manager.delete_cookies(None, None, Some(&mut callback)) == 0 {
-                    Err("delete_cookies could not be scheduled".to_string())
-                } else {
-                    Ok(())
-                }
-            }
-            BankClearStep::FlushStore => {
-                let manager = Self::cookie_manager(context)?;
-                let mut callback =
-                    BankCleanupCompletionCallback::new(token, step, self.event_sender.clone());
-                if manager.flush_store(Some(&mut callback)) == 0 {
-                    Err("flush_store could not be scheduled".to_string())
-                } else {
-                    Ok(())
-                }
-            }
-            BankClearStep::RemoveCacheDir => {
-                Err("RemoveCacheDir is a local step, not a CEF callback".to_string())
-            }
-        }
-    }
-
-    fn release(&mut self) {
-        self.context = None;
-    }
-}
-
+#[allow(unused_imports)]
+use self::banking::{
+    BankCleanupJob, BankContextState, BANK_CONTEXT_INIT_TIMEOUT, BANK_TRACKING_STALE_TIMEOUT,
+};
 /// Resolve a one-shot CEF callback on the UI thread. MediaAccess callbacks need
 /// the exact requested bitmask; Chrome-runtime prompt callbacks are dismissed
 /// because CEF's Accept/Deny paths unconditionally consume request callbacks.
@@ -1039,7 +918,10 @@ pub struct TabManager {
 
     // Lock-free event channels for CEF callbacks -> UI
     event_sender: BrowserEventSender,
-    event_receiver: Receiver<BrowserEvent>,
+    event_receiver: Receiver<QueuedBrowserEvent>,
+    // Sequence-ordered channel/coalesced events waiting for the next pump once
+    // a pump batch reaches its per-iteration cap.
+    pending_ordered_events: VecDeque<QueuedBrowserEvent>,
 
     // Native window embedding coordinates
     parent_window_view: *mut std::ffi::c_void,
@@ -1086,10 +968,12 @@ pub struct TabManager {
     // shims; rotated on each main-frame load end. Starts at 0 until a shim
     // token is installed.
     tab_bridge_tokens: HashMap<u64, Arc<AtomicU64>>,
-    // Last applied sender sequence per tab for coalesced/fallback address and
-    // title events so older channel-fallback events cannot overwrite newer
-    // coalesced values.
-    page_event_sequences: HashMap<u64, u64>,
+    // Last applied sender sequence per tab and per event kind for
+    // coalesced/fallback address and title events so older channel-fallback
+    // events cannot overwrite newer coalesced values and a newer address never
+    // drops an older title.
+    address_event_sequences: HashMap<u64, u64>,
+    title_event_sequences: HashMap<u64, u64>,
     // Lazy CEF request contexts keyed by storage bucket. Created only on the
     // UI thread; live browsers keep their actual context across preference
     // changes and are recreated only when a tab changes buckets.
@@ -1315,7 +1199,7 @@ fn merge_print_defaults(previous: &PrintOptions, defaults: &PrintOptions) -> Pri
 impl TabManager {
     pub fn new(
         event_sender: BrowserEventSender,
-        event_receiver: Receiver<BrowserEvent>,
+        event_receiver: Receiver<QueuedBrowserEvent>,
         parent_window_view: *mut std::ffi::c_void,
         content_rect: ContentRect,
         storage: Option<StorageHandle>,
@@ -1341,7 +1225,7 @@ impl TabManager {
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_initial_hygiene_failure(
         event_sender: BrowserEventSender,
-        event_receiver: Receiver<BrowserEvent>,
+        event_receiver: Receiver<QueuedBrowserEvent>,
         parent_window_view: *mut std::ffi::c_void,
         content_rect: ContentRect,
         storage: Option<StorageHandle>,
@@ -1532,6 +1416,7 @@ impl TabManager {
             next_tab_id: 1,
             event_sender,
             event_receiver,
+            pending_ordered_events: VecDeque::new(),
             parent_window_view,
             content_rect,
             devtools_rect,
@@ -1552,7 +1437,8 @@ impl TabManager {
             workspace_cache_root,
             workspace_cache_hygiene_failure,
             tab_bridge_tokens: HashMap::new(),
-            page_event_sequences: HashMap::new(),
+            address_event_sequences: HashMap::new(),
+            title_event_sequences: HashMap::new(),
             workspace_contexts: ContextCache::new(),
             tab_context_buckets: HashMap::new(),
             pending_workspace_context_cleanups: Vec::new(),
@@ -1648,339 +1534,6 @@ impl TabManager {
         manager
     }
 
-    /// Record a pre-CEF/startup workspace cache hygiene failure from the shell.
-    /// Persistent and Banking spawns fail closed while private stays allowed.
-    pub fn record_workspace_cache_hygiene_failure(&mut self, error: String) {
-        tracing::error!(
-            "Workspace cache hygiene failure blocks persistent and Banking spawns: {error}"
-        );
-        match self.workspace_cache_hygiene_failure.as_mut() {
-            Some(existing) => {
-                if !existing.contains(&error) {
-                    existing.push_str("; ");
-                    existing.push_str(&error);
-                }
-            }
-            None => self.workspace_cache_hygiene_failure = Some(error),
-        }
-    }
-
-    /// Apply live preference changes. Shared CEF state uses atomics so no CEF
-    /// handler ever waits on a UI lock. Workspace storage policy changes affect
-    /// only browsers spawned or woken from now on; live tabs keep their current
-    /// CEF request context.
-    pub fn apply_preferences(&mut self, preferences: &BrowserPreferences) {
-        let preferences = preferences.clone().normalized();
-        let old_buckets: HashMap<u64, ContextBucket> = self
-            .workspaces
-            .iter()
-            .filter(|workspace| !Self::is_ephemeral_workspace(workspace.id))
-            .map(|workspace| {
-                (
-                    workspace.id,
-                    self.context_bucket_for_workspace(workspace.id),
-                )
-            })
-            .collect();
-        self.adblock_enabled
-            .store(preferences.adblock_enabled, Ordering::Release);
-        self.download_preferences.apply(&preferences);
-        self.idle_timeout = preferences.idle_timeout();
-        self.home_url = preferences.home_url().to_string();
-        self.workspace_storage_default = preferences.workspace_storage_default;
-        let valid_ids: HashSet<u64> = self
-            .workspaces
-            .iter()
-            .filter(|workspace| !Self::is_ephemeral_workspace(workspace.id))
-            .map(|workspace| workspace.id)
-            .collect();
-        self.workspace_storage_overrides = preferences
-            .workspace_storage_overrides
-            .iter()
-            .filter(|(workspace_id, _)| valid_ids.contains(workspace_id))
-            .map(|(workspace_id, mode)| (*workspace_id, *mode))
-            .collect();
-        self.sync_workspace_storage_modes();
-        for workspace in &self.workspaces {
-            if Self::is_ephemeral_workspace(workspace.id) {
-                continue;
-            }
-            let old = old_buckets.get(&workspace.id).copied();
-            let new = self.context_bucket_for_workspace(workspace.id);
-            if let (Some(ContextBucket::Isolated(id)), current) = (old, new) {
-                if current != ContextBucket::Isolated(id)
-                    && !self.pending_workspace_context_cleanups.contains(&id)
-                {
-                    tracing::info!(
-                        "Workspace {id} storage left Isolated; scheduling old cache cleanup"
-                    );
-                    self.pending_workspace_context_cleanups.push(id);
-                }
-            }
-        }
-        self.cleanup_pending_workspace_contexts();
-    }
-
-    fn sync_workspace_storage_modes(&mut self) {
-        for workspace in &mut self.workspaces {
-            if Self::is_ephemeral_workspace(workspace.id) {
-                workspace.storage_mode = None;
-            } else {
-                workspace.storage_mode =
-                    self.workspace_storage_overrides.get(&workspace.id).copied();
-            }
-        }
-    }
-
-    fn context_bucket_for_workspace(&self, workspace_id: u64) -> ContextBucket {
-        if Self::is_bank_workspace(workspace_id) {
-            return ContextBucket::Bank;
-        }
-        let is_private = Self::is_private_workspace(workspace_id);
-        let override_mode = self
-            .workspace_storage_overrides
-            .get(&workspace_id)
-            .copied()
-            .or_else(|| {
-                self.workspaces
-                    .iter()
-                    .find(|workspace| workspace.id == workspace_id)
-                    .and_then(|workspace| workspace.storage_mode)
-            });
-        workspace_context::resolve_storage_bucket(
-            workspace_id,
-            is_private,
-            override_mode,
-            self.workspace_storage_default,
-        )
-    }
-
-    fn saved_content_setting_masks(&self) -> Vec<(String, u32, u32)> {
-        let mut masks: BTreeMap<String, (u32, u32)> = BTreeMap::new();
-        for ((origin, permission), allowed) in &self.saved_site_permissions {
-            let bit = MediaAccessPermissions::bits_for_kind(permission);
-            if bit == 0 {
-                continue;
-            }
-            let entry = masks.entry(origin.clone()).or_insert((0, 0));
-            if *allowed {
-                entry.0 |= bit;
-            } else {
-                entry.1 |= bit;
-            }
-        }
-        masks
-            .into_iter()
-            .map(|(origin, (allowed, blocked))| (origin, allowed, blocked))
-            .collect()
-    }
-
-    fn apply_content_setting_masks(context: &cef::RequestContext, masks: &[(String, u32, u32)]) {
-        for (origin, allowed, blocked) in masks {
-            if *allowed != 0 {
-                sync_media_content_settings(Some(context), origin, *allowed, true);
-            }
-            if *blocked != 0 {
-                sync_media_content_settings(Some(context), origin, *blocked, false);
-            }
-        }
-    }
-
-    /// Resolve or lazily create the request context for one bucket. Persistent
-    /// buckets get a private 0700 directory under the runtime workspace cache
-    /// root; the private bucket is always ephemeral. Any failure returns an
-    /// error and leaves the cache empty so a later spawn can retry; callers
-    /// must fail closed rather than using CEF's global context.
-    fn resolve_workspace_context(
-        &mut self,
-        bucket: ContextBucket,
-    ) -> Result<cef::RequestContext, workspace_context::WorkspaceContextError> {
-        if bucket != ContextBucket::Private {
-            if let Some(error) = self.workspace_cache_hygiene_failure.as_ref() {
-                return Err(workspace_context::WorkspaceContextError::CreateContext {
-                    bucket,
-                    reason: format!(
-                        "workspace cache hygiene failed at startup; refusing persistent profile: {error}"
-                    ),
-                });
-            }
-        }
-        if bucket == ContextBucket::Bank {
-            return Err(workspace_context::WorkspaceContextError::CreateContext {
-                bucket,
-                reason: "Banking contexts must use the credential lock-down initialization path"
-                    .to_string(),
-            });
-        }
-        if let Some(context) = self.workspace_contexts.get(bucket) {
-            return Ok(context);
-        }
-        let root = self.workspace_cache_root.clone();
-        let spec = workspace_context::resolve_context_spec(&root, bucket)?;
-        let saved_masks = if matches!(bucket, ContextBucket::Private) {
-            Vec::new()
-        } else {
-            self.saved_content_setting_masks()
-        };
-        let mut handler = if matches!(bucket, ContextBucket::Private) {
-            None
-        } else {
-            Some(client::create_workspace_request_context_handler(
-                saved_masks,
-            ))
-        };
-        self.workspace_contexts.get_or_create(bucket, |_| {
-            Self::create_cef_request_context(&spec, handler.as_mut())
-        })
-    }
-
-    fn create_cef_request_context(
-        spec: &ContextSpec,
-        handler: Option<&mut RequestContextHandler>,
-    ) -> Result<cef::RequestContext, workspace_context::WorkspaceContextError> {
-        let mut settings = cef::RequestContextSettings::default();
-        match spec.cache_path.as_ref() {
-            Some(path) => {
-                let Some(cache_path) = path.to_str() else {
-                    return Err(workspace_context::WorkspaceContextError::CreateContext {
-                        bucket: spec.bucket,
-                        reason: "cache path is not valid UTF-8".to_string(),
-                    });
-                };
-                settings.cache_path = CefString::from(cache_path);
-                settings.persist_session_cookies = if spec.persist_session_cookies { 1 } else { 0 };
-            }
-            None => {
-                settings.cache_path = CefString::from("");
-                settings.persist_session_cookies = 0;
-            }
-        }
-        cef::request_context_create_context(Some(&settings), handler).ok_or_else(|| {
-            workspace_context::WorkspaceContextError::CreateContext {
-                bucket: spec.bucket,
-                reason: "request_context_create_context returned null".to_string(),
-            }
-        })
-    }
-
-    fn create_bank_context(
-        &mut self,
-        now: Instant,
-    ) -> Result<(), workspace_context::WorkspaceContextError> {
-        if let Some(error) = self.workspace_cache_hygiene_failure.clone() {
-            return Err(workspace_context::WorkspaceContextError::CreateContext {
-                bucket: ContextBucket::Bank,
-                reason: format!(
-                    "workspace cache hygiene failed at startup; refusing Banking profile: {error}"
-                ),
-            });
-        }
-        if let Some(error) = self.bank_startup_failure.clone() {
-            return Err(workspace_context::WorkspaceContextError::CreateContext {
-                bucket: ContextBucket::Bank,
-                reason: error,
-            });
-        }
-        let root = self.workspace_cache_root.clone();
-        let spec = workspace_context::resolve_context_spec(&root, ContextBucket::Bank)?;
-        self.workspace_contexts.remove(ContextBucket::Bank);
-        self.bank_context_token = self.bank_context_token.wrapping_add(1);
-        let token = self.bank_context_token;
-        let mut handler =
-            client::create_bank_request_context_handler(token, self.event_sender.clone());
-        let context = Self::create_cef_request_context(&spec, Some(&mut handler))?;
-        self.workspace_contexts.insert(ContextBucket::Bank, context);
-        self.bank_context_state = BankContextState::Pending { token, since: now };
-        tracing::info!("Requested Banking request context {token} initialization");
-        Ok(())
-    }
-
-    fn record_bank_context_failure(&mut self, message: String, now: Instant) {
-        self.workspace_contexts.remove(ContextBucket::Bank);
-        if let Err(error) = workspace_context::remove_bank_cache_dir(&self.workspace_cache_root) {
-            tracing::warn!("Could not clear Banking cache after initialization failure: {error}");
-        }
-        self.bank_context_failures = self.bank_context_failures.saturating_add(1);
-        let delay = bank_clear_retry_delay(self.bank_context_failures);
-        self.bank_context_state = BankContextState::Failed {
-            error: message.clone(),
-            retry_at: now + delay,
-            attempts: self.bank_context_failures,
-        };
-        tracing::error!("Banking context initialization failed: {message}; retrying in {delay:?}");
-        if !self.bank_context_failure_toasted {
-            self.bank_context_failure_toasted = true;
-            self.queue_bank_toast(ToastKind::Error, "Banking unavailable", message);
-        }
-    }
-
-    /// Acquire the initialized Banking context for a spawn. `Ok(None)` means
-    /// initialization is pending or waiting for retry; the spawn stays queued
-    /// and retryable while never exposing an unguarded browser.
-    fn acquire_bank_context(
-        &mut self,
-        now: Instant,
-    ) -> Result<Option<cef::RequestContext>, String> {
-        if self.bank_cleanup.is_some() {
-            return Ok(None);
-        }
-        match self.bank_context_state.clone() {
-            BankContextState::Ready => match self.workspace_contexts.get(ContextBucket::Bank) {
-                Some(context) => Ok(Some(context)),
-                None => {
-                    self.record_bank_context_failure(
-                        "Banking request context disappeared after initialization".to_string(),
-                        now,
-                    );
-                    Ok(None)
-                }
-            },
-            BankContextState::Pending { token, since } => {
-                if now.saturating_duration_since(since) >= BANK_CONTEXT_INIT_TIMEOUT {
-                    self.record_bank_context_failure(
-                        format!(
-                            "timed out waiting for Banking request context {token} to initialize"
-                        ),
-                        now,
-                    );
-                }
-                Ok(None)
-            }
-            BankContextState::Failed { retry_at, .. } if now < retry_at => Ok(None),
-            BankContextState::Uninitialized | BankContextState::Failed { .. } => {
-                match self.create_bank_context(now) {
-                    Ok(()) => Ok(None),
-                    Err(error) => {
-                        self.record_bank_context_failure(error.to_string(), now);
-                        Ok(None)
-                    }
-                }
-            }
-        }
-    }
-
-    fn start_deferred_bank_cleanup_if_ready(&mut self, now: Instant) {
-        if self.bank_cleanup_requested
-            && !matches!(self.bank_context_state, BankContextState::Pending { .. })
-        {
-            self.bank_cleanup_requested = false;
-            self.start_bank_cleanup(now);
-        }
-    }
-
-    fn advance_bank_context(&mut self, now: Instant) {
-        if let BankContextState::Pending { token, since } = self.bank_context_state {
-            if now.saturating_duration_since(since) >= BANK_CONTEXT_INIT_TIMEOUT {
-                self.record_bank_context_failure(
-                    format!("timed out waiting for Banking request context {token} to initialize"),
-                    now,
-                );
-            }
-        }
-        self.discard_orphaned_bank_context();
-        self.start_deferred_bank_cleanup_if_ready(now);
-    }
-
     /// Requeue an active tab whose browser creation/close failed or expired
     /// while it still genuinely wants a live browser.
     fn requeue_active_tab_if_wanted(&mut self, tab_id: u64) {
@@ -1998,171 +1551,6 @@ impl TabManager {
             tracing::warn!("Requeuing active tab {tab_id} browser spawn after lifecycle failure");
             self.queue_browser_spawn(tab_id, url, BrowserSpawnMode::ActiveOnly);
         }
-    }
-
-    /// Expire tracking records whose CEF creation/close callback was lost so a
-    /// single dropped callback cannot permanently wedge workspace/Banking
-    /// cleanup or leave an active tab browserless forever.
-    fn expire_orphaned_bank_tracking(&mut self, now: Instant) {
-        // Pending closes (including id-less/stale close acknowledgements) bound
-        // their accounting so they cannot leak or block isolated cleanup.
-        let stale_closes: Vec<i32> = self
-            .pending_browser_closes
-            .iter()
-            .filter(|(_, since)| {
-                now.saturating_duration_since(**since) >= BROWSER_LIFECYCLE_STALE_TIMEOUT
-            })
-            .map(|(browser_id, _)| *browser_id)
-            .collect();
-        for browser_id in stale_closes {
-            self.pending_browser_closes.remove(&browser_id);
-            self.pending_browser_close_buckets.remove(&browser_id);
-            tracing::error!(
-                "Expiring stale pending browser close tracking for browser {browser_id}"
-            );
-        }
-
-        // Every bucket's pending create carries a timestamp and expires boundedly.
-        let stale_creates: Vec<(u64, PendingBrowserCreate)> = self
-            .pending_browser_create_info
-            .iter()
-            .filter(|(_, create)| {
-                now.saturating_duration_since(create.since) >= BROWSER_LIFECYCLE_STALE_TIMEOUT
-            })
-            .map(|(generation, create)| (*generation, *create))
-            .collect();
-        for (generation, pending) in stale_creates {
-            if self
-                .pending_browser_create_info
-                .remove(&generation)
-                .is_none()
-            {
-                continue;
-            }
-            self.pending_browser_creates = self.pending_browser_creates.saturating_sub(1);
-            if pending.bucket == ContextBucket::Bank {
-                self.bank_pending_creates = self.bank_pending_creates.saturating_sub(1);
-                if !self.pending_browser_create_info.values().any(|create| {
-                    create.tab_id == pending.tab_id && create.bucket == ContextBucket::Bank
-                }) {
-                    self.bank_spawn_tabs.remove(&pending.tab_id);
-                }
-            }
-            tracing::error!(
-                "Expiring orphaned browser creation {generation} for tab {} (bucket {})",
-                pending.tab_id,
-                pending.bucket
-            );
-            if self.tab_active_spawn_generation.get(&pending.tab_id) == Some(&generation) {
-                self.tab_active_spawn_generation.remove(&pending.tab_id);
-                if self.tab_context_buckets.get(&pending.tab_id) == Some(&pending.bucket) {
-                    self.tab_context_buckets.remove(&pending.tab_id);
-                }
-                self.pending_navigation_checks.remove(&pending.tab_id);
-                self.requeue_active_tab_if_wanted(pending.tab_id);
-            }
-        }
-
-        let stale_devtools: Vec<u64> = self
-            .bank_pending_devtools_creates
-            .iter()
-            .filter(|(_, since)| {
-                now.saturating_duration_since(**since) >= BANK_TRACKING_STALE_TIMEOUT
-            })
-            .map(|(tab_id, _)| *tab_id)
-            .collect();
-        for tab_id in stale_devtools {
-            if self.bank_pending_devtools_creates.remove(&tab_id).is_some() {
-                tracing::error!(
-                    "Expiring orphaned Banking DevTools creation tracking for tab {tab_id}"
-                );
-            }
-        }
-        let stale_live: Vec<i32> =
-            self.bank_live_browsers
-                .iter()
-                .copied()
-                .filter(|browser_id| {
-                    let too_old = self
-                        .bank_tracking_since
-                        .get(browser_id)
-                        .is_some_and(|since| {
-                            now.saturating_duration_since(*since) >= BANK_TRACKING_STALE_TIMEOUT
-                        });
-                    if !too_old {
-                        return false;
-                    }
-                    let main_live = self.bank_main_browsers.iter().any(|(tab_id, id)| {
-                        *id == *browser_id
-                            && self.tabs.iter().any(|tab| {
-                                tab.id == *tab_id
-                                    && tab
-                                        .browser
-                                        .as_ref()
-                                        .is_some_and(|browser| browser.identifier() == *browser_id)
-                            })
-                    });
-                    let devtools_live = self.bank_devtools_browsers.iter().any(|(tab_id, ids)| {
-                        ids.contains(browser_id)
-                            && self.tabs.iter().any(|tab| {
-                                tab.id == *tab_id
-                                    && (tab.devtools.windowed
-                                        || tab.devtools.docked_browser.as_ref().is_some_and(
-                                            |browser| browser.identifier() == *browser_id,
-                                        ))
-                            })
-                    });
-                    !main_live && !devtools_live
-                })
-                .collect();
-        for browser_id in stale_live {
-            self.bank_live_browsers.remove(&browser_id);
-            self.bank_tracking_since.remove(&browser_id);
-            self.bank_main_browsers.retain(|_, id| *id != browser_id);
-            for ids in self.bank_devtools_browsers.values_mut() {
-                ids.remove(&browser_id);
-            }
-            self.bank_devtools_browsers.retain(|_, ids| !ids.is_empty());
-            tracing::error!(
-                "Expiring orphaned Banking live-browser tracking for browser {browser_id}"
-            );
-        }
-        // Expire stale display-capture acknowledgements and authorizations.
-        self.pending_display_media_acks
-            .retain(|_, ack| ack.expires_at > now);
-        self.desktop_capture_authorizations
-            .retain(|_, authorization| authorization.expires_at > now);
-    }
-
-    fn handle_bank_context_initialized(
-        &mut self,
-        token: u64,
-        ready: bool,
-        error: String,
-        now: Instant,
-    ) {
-        let current = matches!(
-            self.bank_context_state,
-            BankContextState::Pending { token: current, .. } if current == token
-        );
-        if !current {
-            tracing::info!("Ignoring stale Banking context initialization {token}");
-            return;
-        }
-        if ready {
-            self.bank_context_state = BankContextState::Ready;
-            self.bank_context_failures = 0;
-            self.bank_context_failure_toasted = false;
-            tracing::info!("Banking request context {token} initialized with credential lock-down");
-        } else {
-            let message = if error.trim().is_empty() {
-                "required credential preferences could not be applied".to_string()
-            } else {
-                error
-            };
-            self.record_bank_context_failure(message, now);
-        }
-        self.start_deferred_bank_cleanup_if_ready(now);
     }
 
     /// Replace startup metadata from SQLite. Active CEF callbacks never survive
@@ -2395,726 +1783,6 @@ impl TabManager {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or_default()
-    }
-
-    /// Reserved incognito and Banking spaces must never touch SQLite. Keeping
-    /// the checks in one place avoids accidental persistence when new tab
-    /// actions are added.
-    fn is_private_workspace(workspace_id: u64) -> bool {
-        Workspace::is_private_id(workspace_id)
-    }
-
-    fn is_bank_workspace(workspace_id: u64) -> bool {
-        Workspace::is_bank_id(workspace_id)
-    }
-
-    fn is_ephemeral_workspace(workspace_id: u64) -> bool {
-        Self::is_private_workspace(workspace_id) || Self::is_bank_workspace(workspace_id)
-    }
-
-    fn is_private_tab(&self, tab_id: u64) -> bool {
-        self.private_tab_ids.contains(&tab_id)
-            || self
-                .tabs
-                .iter()
-                .find(|tab| tab.id == tab_id)
-                .is_some_and(|tab| Self::is_private_workspace(tab.workspace_id))
-    }
-
-    fn is_bank_tab(&self, tab_id: u64) -> bool {
-        self.bank_tab_ids.contains(&tab_id)
-            || self
-                .tabs
-                .iter()
-                .find(|tab| tab.id == tab_id)
-                .is_some_and(|tab| Self::is_bank_workspace(tab.workspace_id))
-    }
-
-    fn is_ephemeral_tab(&self, tab_id: u64) -> bool {
-        self.is_private_tab(tab_id) || self.is_bank_tab(tab_id)
-    }
-
-    /// Lazily create CEF's in-memory incognito request context. An empty cache
-    /// path puts the browser into Chromium's incognito mode: cookies, HTTP
-    /// cache, IndexedDB, localStorage, and service workers stay off disk.
-    fn private_context(&mut self) -> Option<cef::RequestContext> {
-        match self.resolve_workspace_context(ContextBucket::Private) {
-            Ok(context) => Some(context),
-            Err(error) => {
-                tracing::error!("Could not create CEF incognito request context: {error}");
-                None
-            }
-        }
-    }
-
-    /// Return the request context actually owned by a live browser, or the
-    /// ephemeral private/banking context for their origins. Normal tabs
-    /// without a live browser return `None` so downloads and permission syncs
-    /// fail closed instead of falling back to CEF's global context.
-    fn live_request_context_for_tab(&self, tab_id: u64) -> Option<cef::RequestContext> {
-        if self.is_private_tab(tab_id) {
-            return self.workspace_contexts.get(ContextBucket::Private);
-        }
-        if self.is_bank_tab(tab_id) {
-            return if self.bank_context_ready() {
-                self.workspace_contexts.get(ContextBucket::Bank)
-            } else {
-                None
-            };
-        }
-        self.tabs
-            .iter()
-            .find(|tab| tab.id == tab_id)
-            .and_then(|tab| tab.browser.as_ref())
-            .and_then(|browser| browser.host())
-            .and_then(|host| host.request_context())
-    }
-
-    /// Drop the incognito request context only once no private tab or private
-    /// download can still issue a request through it. Deferring this until after
-    /// event draining keeps a download whose source tab just closed from falling
-    /// back to any persistent context.
-    fn active_private_download_ids(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> = self
-            .downloads
-            .iter()
-            .filter(|info| !info.is_finished() && self.is_private_download(info))
-            .map(|info| info.id)
-            .collect();
-        for id in self.parallel_downloads.keys() {
-            if self.is_private_download_id(*id) && !ids.contains(id) {
-                ids.push(*id);
-            }
-        }
-        ids
-    }
-
-    /// Detach a closed private session's request context from future private
-    /// tabs. If a private download is still running, the old context remains
-    /// reachable only for those download ids; the next Incognito session always
-    /// creates a fresh ephemeral context.
-    fn retire_private_context(&mut self) {
-        let active_downloads = self.active_private_download_ids();
-        if let Some(context) = self.workspace_contexts.remove(ContextBucket::Private) {
-            if !active_downloads.is_empty() {
-                for id in active_downloads {
-                    self.private_download_contexts
-                        .entry(id)
-                        .or_insert_with(|| context.clone());
-                }
-            }
-        }
-    }
-
-    fn private_context_for_download(&mut self, download_id: u32) -> Option<cef::RequestContext> {
-        if let Some(context) = self.private_download_contexts.get(&download_id) {
-            return Some(context.clone());
-        }
-        self.private_context()
-    }
-
-    fn forget_download_context(&mut self, download_id: u32) {
-        self.private_download_contexts.remove(&download_id);
-        self.download_context_buckets.remove(&download_id);
-    }
-
-    fn cleanup_private_context_if_idle(&mut self) {
-        if self.shutting_down
-            || self
-                .tabs
-                .iter()
-                .any(|tab| Self::is_private_workspace(tab.workspace_id))
-        {
-            return;
-        }
-        self.retire_private_context();
-        if self.active_private_download_ids().is_empty() {
-            self.private_download_contexts.clear();
-            self.private_site_permissions.clear();
-        }
-    }
-
-    fn workspace_context_in_use(&self, workspace_id: u64) -> bool {
-        let bucket = ContextBucket::Isolated(workspace_id);
-        self.tab_context_buckets
-            .values()
-            .any(|tracked| *tracked == bucket)
-            || self
-                .pending_browser_create_info
-                .values()
-                .any(|create| create.bucket == bucket)
-            || self
-                .pending_browser_close_buckets
-                .values()
-                .any(|close_bucket| *close_bucket == bucket)
-            || self.downloads.iter().any(|info| {
-                !info.is_finished() && self.download_context_buckets.get(&info.id) == Some(&bucket)
-            })
-            || self
-                .parallel_downloads
-                .keys()
-                .any(|id| self.download_context_buckets.get(id) == Some(&bucket))
-    }
-
-    /// Clean up deleted workspaces' isolated contexts and cache directories
-    /// only once no live browser, pending create/close, or in-flight download
-    /// tied to that bucket can still use them. A workspace id that has been
-    /// re-created in Isolated mode keeps its cache; stale tombstones are dropped.
-    fn cleanup_pending_workspace_contexts(&mut self) {
-        if self.pending_workspace_context_cleanups.is_empty() {
-            return;
-        }
-        let pending = std::mem::take(&mut self.pending_workspace_context_cleanups);
-        for workspace_id in pending {
-            if self
-                .workspaces
-                .iter()
-                .any(|workspace| workspace.id == workspace_id)
-                && self.context_bucket_for_workspace(workspace_id)
-                    == ContextBucket::Isolated(workspace_id)
-            {
-                tracing::info!(
-                    "Dropping stale workspace cleanup tombstone for re-created isolated workspace {workspace_id}"
-                );
-                continue;
-            }
-            if self.workspace_context_in_use(workspace_id) {
-                self.pending_workspace_context_cleanups.push(workspace_id);
-                continue;
-            }
-            self.workspace_contexts
-                .remove(ContextBucket::Isolated(workspace_id));
-            if let Err(error) = workspace_context::remove_context_cache_dir(
-                &self.workspace_cache_root,
-                workspace_id,
-            ) {
-                tracing::warn!(
-                    "Could not remove isolated cache dir for deleted workspace {workspace_id}: {error}"
-                );
-                self.pending_workspace_context_cleanups.push(workspace_id);
-            }
-        }
-    }
-
-    fn is_private_download(&self, info: &DownloadInfo) -> bool {
-        self.private_download_ids.contains(&info.id) || self.is_private_tab(info.tab_id)
-    }
-
-    fn is_private_download_id(&self, download_id: u32) -> bool {
-        self.private_download_ids.contains(&download_id)
-            || self
-                .downloads
-                .iter()
-                .any(|info| info.id == download_id && self.is_private_tab(info.tab_id))
-    }
-
-    fn is_bank_download(&self, info: &DownloadInfo) -> bool {
-        self.bank_download_ids.contains(&info.id) || self.is_bank_tab(info.tab_id)
-    }
-
-    fn is_bank_download_id(&self, download_id: u32) -> bool {
-        self.bank_download_ids.contains(&download_id)
-            || self
-                .downloads
-                .iter()
-                .any(|info| info.id == download_id && self.is_bank_tab(info.tab_id))
-    }
-
-    fn is_ephemeral_download(&self, info: &DownloadInfo) -> bool {
-        self.is_private_download(info) || self.is_bank_download(info)
-    }
-
-    fn bank_context_ready(&self) -> bool {
-        self.bank_cleanup.is_none()
-            && self.bank_startup_failure.is_none()
-            && self.bank_context_state == BankContextState::Ready
-            && self.workspace_contexts.get(ContextBucket::Bank).is_some()
-    }
-
-    fn bank_has_active_session(&self) -> bool {
-        self.tabs
-            .iter()
-            .any(|tab| Self::is_bank_workspace(tab.workspace_id))
-            || !self.bank_main_browsers.is_empty()
-            || !self.bank_devtools_browsers.is_empty()
-            || self
-                .pending_browser_spawns
-                .iter()
-                .any(|(tab_id, _, _)| self.bank_tab_ids.contains(tab_id))
-            || self.bank_pending_creates > 0
-    }
-
-    fn track_bank_main_browser(&mut self, tab_id: u64, browser_id: i32) {
-        self.bank_live_browsers.insert(browser_id);
-        self.bank_tracking_since
-            .entry(browser_id)
-            .or_insert_with(Instant::now);
-        self.bank_main_browsers.insert(tab_id, browser_id);
-    }
-
-    fn untrack_bank_main_browser(&mut self, tab_id: u64, browser_id: Option<i32>) {
-        let tracked = match browser_id {
-            Some(id) => self
-                .bank_main_browsers
-                .get(&tab_id)
-                .copied()
-                .filter(|tracked| *tracked == id),
-            None => self.bank_main_browsers.get(&tab_id).copied(),
-        };
-        if let Some(id) = tracked {
-            self.bank_main_browsers.remove(&tab_id);
-            self.bank_live_browsers.remove(&id);
-            self.bank_tracking_since.remove(&id);
-        }
-        self.bank_spawn_tabs.remove(&tab_id);
-    }
-
-    fn track_bank_devtools_browser(&mut self, tab_id: u64, browser_id: i32) {
-        self.bank_live_browsers.insert(browser_id);
-        self.bank_tracking_since
-            .entry(browser_id)
-            .or_insert_with(Instant::now);
-        self.bank_devtools_browsers
-            .entry(tab_id)
-            .or_default()
-            .insert(browser_id);
-    }
-
-    fn untrack_bank_devtools_browser(&mut self, tab_id: u64, browser_id: Option<i32>) {
-        match browser_id {
-            Some(id) => {
-                let mut remove_entry = false;
-                if let Some(tracked) = self.bank_devtools_browsers.get_mut(&tab_id) {
-                    if tracked.remove(&id) {
-                        self.bank_live_browsers.remove(&id);
-                        self.bank_tracking_since.remove(&id);
-                    }
-                    remove_entry = tracked.is_empty();
-                }
-                if remove_entry {
-                    self.bank_devtools_browsers.remove(&tab_id);
-                }
-            }
-            None => {
-                if let Some(tracked) = self.bank_devtools_browsers.remove(&tab_id) {
-                    for id in tracked {
-                        self.bank_live_browsers.remove(&id);
-                        self.bank_tracking_since.remove(&id);
-                    }
-                }
-            }
-        }
-    }
-
-    fn discard_orphaned_bank_context(&mut self) {
-        if matches!(
-            self.bank_context_state,
-            BankContextState::Pending { .. } | BankContextState::Ready
-        ) && !self.bank_has_active_session()
-            && self.bank_cleanup.is_none()
-            && !self.bank_cleanup_requested
-        {
-            tracing::info!("Discarding orphaned Banking request context");
-            self.workspace_contexts.remove(ContextBucket::Bank);
-            self.bank_context_state = BankContextState::Uninitialized;
-        }
-    }
-
-    /// Cancel and finalize every Banking download before Banking cleanup or
-    /// shutdown can wait on resource release. Banking rows remain memory-only.
-    fn cancel_bank_downloads_for_cleanup(&mut self) {
-        let mut ids: Vec<u32> = self
-            .parallel_downloads
-            .iter()
-            .filter(|(id, runtime)| {
-                self.is_bank_download_id(**id) || self.is_bank_tab(runtime.tab_id)
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for info in &self.downloads {
-            if self.is_bank_download(info) && !ids.contains(&info.id) {
-                ids.push(info.id);
-            }
-        }
-        for download_id in ids {
-            self.bank_download_ids.insert(download_id);
-            self.cancel_native_requests(download_id);
-            self.download_writer.cancel(download_id);
-            self.parallel_downloads.remove(&download_id);
-            self.finalizing_downloads.remove(&download_id);
-            self.finalizing_paths.remove(&download_id);
-            if let Some(callback) = self.download_callbacks.remove(&download_id) {
-                callback.cancel();
-            }
-            self.superseded_cef_downloads.insert(download_id);
-            if let Some(info) = self
-                .downloads
-                .iter_mut()
-                .find(|info| info.id == download_id)
-            {
-                if !info.is_finished() {
-                    info.state = DownloadState::Canceled;
-                    info.current_speed = 0;
-                    info.updated_at = Self::now_unix_secs();
-                }
-            }
-            self.forget_download_context(download_id);
-        }
-    }
-
-    /// True while any live Banking browser, DevTools browser, pending creation,
-    /// queued spawn, or in-flight Banking download can still reference the
-    /// Banking bucket. The check is scoped to the Bank bucket so unrelated
-    /// workspaces never block or endanger Banking cleanup.
-    fn bank_context_in_use(&self) -> bool {
-        if self.bank_pending_creates > 0
-            || !self.bank_live_browsers.is_empty()
-            || !self.bank_pending_devtools_creates.is_empty()
-        {
-            return true;
-        }
-        if !self.bank_main_browsers.is_empty() || !self.bank_devtools_browsers.is_empty() {
-            return true;
-        }
-        if self
-            .tab_context_buckets
-            .values()
-            .any(|bucket| *bucket == ContextBucket::Bank)
-        {
-            return true;
-        }
-        if self
-            .pending_browser_close_buckets
-            .values()
-            .any(|bucket| *bucket == ContextBucket::Bank)
-        {
-            return true;
-        }
-        if self
-            .pending_browser_create_info
-            .values()
-            .any(|create| create.bucket == ContextBucket::Bank)
-        {
-            return true;
-        }
-        if self.pending_browser_spawns.iter().any(|(tab_id, _, _)| {
-            self.bank_spawn_tabs.contains(tab_id)
-                || self.bank_tab_ids.contains(tab_id)
-                || self
-                    .tabs
-                    .iter()
-                    .any(|tab| tab.id == *tab_id && Self::is_bank_workspace(tab.workspace_id))
-        }) {
-            return true;
-        }
-        if self
-            .parallel_downloads
-            .keys()
-            .any(|id| self.is_bank_download_id(*id))
-        {
-            return true;
-        }
-        if self
-            .downloads
-            .iter()
-            .any(|info| !info.is_finished() && self.is_bank_download(info))
-        {
-            return true;
-        }
-        self.tabs.iter().any(|tab| {
-            Self::is_bank_workspace(tab.workspace_id)
-                && (tab.browser.is_some() || tab.devtools.docked_browser.is_some())
-        })
-    }
-
-    fn queue_bank_toast(
-        &mut self,
-        kind: ToastKind,
-        title: impl Into<String>,
-        message: impl Into<String>,
-    ) {
-        let title = title.into();
-        let message = message.into();
-        if self
-            .bank_toasts
-            .iter()
-            .any(|(queued_kind, queued_title, queued_message)| {
-                *queued_kind == kind && *queued_title == title && *queued_message == message
-            })
-        {
-            return;
-        }
-        self.bank_toasts.push_back((kind, title, message));
-    }
-
-    /// Consume native Banking cleanup/availability toasts for the shell.
-    pub fn consume_bank_toasts(&mut self) -> Vec<(ToastKind, String, String)> {
-        self.bank_toasts.drain(..).collect()
-    }
-
-    fn report_bank_cleanup_failure(
-        &mut self,
-        token: u64,
-        step: BankClearStep,
-        error: String,
-        delay: Duration,
-    ) {
-        tracing::error!(
-            "Banking cleanup {token} failed at {}: {error}; retrying in {delay:?}",
-            step.label()
-        );
-        let message = format!("{} failed: {error}", step.label());
-        let _ = self
-            .event_sender
-            .send(BrowserEvent::BankCleanupFailure { token, message });
-    }
-
-    fn begin_bank_cleanup_job(
-        &mut self,
-        now: Instant,
-        include_context_steps: bool,
-        backend: Option<Box<dyn BankClearBackend>>,
-    ) {
-        if self.bank_cleanup.is_some() {
-            return;
-        }
-        self.bank_cleanup_failure_toast_sent = false;
-        self.bank_clear_token = self.bank_clear_token.wrapping_add(1);
-        let token = self.bank_clear_token;
-        self.bank_clear_backend = backend;
-        let coordinator = BankCleanupCoordinator::new(include_context_steps);
-        if include_context_steps && self.bank_clear_backend.is_none() {
-            tracing::error!(
-                "Banking cleanup {token} requires a backend but none is available; failing closed"
-            );
-            self.bank_clear_backend = None;
-        }
-        self.bank_cleanup = Some(BankCleanupJob {
-            token,
-            coordinator,
-            current_callback_token: None,
-        });
-        tracing::info!("Started Banking cleanup {token} (context_steps={include_context_steps})");
-        let _ = self.advance_bank_cleanup(now);
-    }
-
-    /// Start asynchronous cleanup of the dedicated Banking context and cache
-    /// directory. Safe to call from close-last-tab or shutdown paths.
-    fn start_bank_cleanup(&mut self, now: Instant) {
-        self.cancel_bank_downloads_for_cleanup();
-        if self.bank_cleanup.is_some() {
-            return;
-        }
-        if matches!(self.bank_context_state, BankContextState::Pending { .. }) {
-            // CEF has not finished initializing/lock-down yet; starting clear
-            // callbacks now could run against an uninitialized context.
-            self.bank_cleanup_requested = true;
-            tracing::info!(
-                "Deferring Banking cleanup until request context initialization completes"
-            );
-            return;
-        }
-        self.bank_cleanup_requested = false;
-        self.bank_context_state = BankContextState::Uninitialized;
-        let context = self.workspace_contexts.remove(ContextBucket::Bank);
-        let backend: Option<Box<dyn BankClearBackend>> = match self.bank_clear_backend.take() {
-            Some(existing) => Some(existing),
-            None => context.map(|context| {
-                Box::new(CefBankClearBackend::new(context, self.event_sender.clone()))
-                    as Box<dyn BankClearBackend>
-            }),
-        };
-        let include_context_steps = backend.is_some();
-        self.begin_bank_cleanup_job(now, include_context_steps, backend);
-    }
-
-    fn finish_bank_cleanup_success(&mut self, token: u64) {
-        if !self
-            .bank_cleanup
-            .as_ref()
-            .is_some_and(|job| job.token == token)
-        {
-            return;
-        }
-        self.bank_cleanup = None;
-        if let Some(mut backend) = self.bank_clear_backend.take() {
-            backend.release();
-        }
-        self.bank_cleanup_failure_toast_sent = false;
-        self.bank_context_failures = 0;
-        self.bank_context_failure_toasted = false;
-        tracing::info!("Banking cleanup {token} completed; Banking cache removed");
-        let _ = self
-            .event_sender
-            .send(BrowserEvent::BankCleanupComplete { token });
-    }
-
-    /// Drive the Banking cleanup state machine from the UI thread. Called
-    /// after event draining and from watchdog ticks; also runs during shutdown.
-    fn advance_bank_cleanup(&mut self, now: Instant) -> bool {
-        let mut changed = false;
-        loop {
-            let Some(job) = self.bank_cleanup.as_ref() else {
-                break;
-            };
-            if job.coordinator.is_complete() {
-                let token = job.token;
-                self.finish_bank_cleanup_success(token);
-                changed = true;
-                continue;
-            }
-            let expired = self.bank_cleanup.as_mut().and_then(|job| {
-                let expired = job
-                    .coordinator
-                    .expire_awaiting(now, workspace_context::BANK_CLEAR_STEP_TIMEOUT);
-                if expired.is_some() {
-                    job.current_callback_token = None;
-                }
-                expired
-            });
-            if let Some((step, delay, error)) = expired {
-                let token = self.bank_cleanup.as_ref().map_or(0, |job| job.token);
-                self.report_bank_cleanup_failure(token, step, error, delay);
-                changed = true;
-                break;
-            }
-            let awaiting = self
-                .bank_cleanup
-                .as_ref()
-                .is_some_and(|job| job.coordinator.is_awaiting());
-            if !awaiting && self.bank_context_in_use() {
-                // Defer even the first CEF cleanup step until every Bank
-                // browser/DevTools browser/spawn/download has released its
-                // reference to the dedicated context.
-                break;
-            }
-            let Some(job) = self.bank_cleanup.as_mut() else {
-                break;
-            };
-            let Some(step) = job.coordinator.take_ready_step(now) else {
-                break;
-            };
-            let token = job.token;
-            changed = true;
-            if step.is_cef_step() {
-                self.bank_clear_token = self.bank_clear_token.wrapping_add(1);
-                let callback_token = self.bank_clear_token;
-                if let Some(job) = self.bank_cleanup.as_mut() {
-                    job.current_callback_token = Some(callback_token);
-                }
-                let result = match self.bank_clear_backend.as_mut() {
-                    Some(backend) => backend.start_step(step, callback_token),
-                    None => Err("Banking cleanup backend unavailable".to_string()),
-                };
-                if let Err(error) = result {
-                    if let Some(job) = self.bank_cleanup.as_mut() {
-                        job.current_callback_token = None;
-                    }
-                    let delay = self
-                        .bank_cleanup
-                        .as_mut()
-                        .and_then(|job| job.coordinator.on_step_failure(step, error.clone(), now))
-                        .unwrap_or(workspace_context::BANK_CLEAR_RETRY_BASE);
-                    self.report_bank_cleanup_failure(token, step, error, delay);
-                }
-                break;
-            }
-            if let Some(backend) = self.bank_clear_backend.as_mut() {
-                backend.release();
-            }
-            match workspace_context::remove_bank_cache_dir(&self.workspace_cache_root) {
-                Ok(()) => {
-                    let completed = self
-                        .bank_cleanup
-                        .as_mut()
-                        .is_some_and(|job| job.coordinator.on_step_success(step, now));
-                    if completed {
-                        self.finish_bank_cleanup_success(token);
-                    }
-                    continue;
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    let delay = self
-                        .bank_cleanup
-                        .as_mut()
-                        .and_then(|job| job.coordinator.on_step_failure(step, message.clone(), now))
-                        .unwrap_or(workspace_context::BANK_CLEAR_RETRY_BASE);
-                    self.report_bank_cleanup_failure(token, step, message, delay);
-                    break;
-                }
-            }
-        }
-        changed
-    }
-
-    /// True while a Banking cleanup job (including retry/backoff) has not
-    /// completed or been reported as an exit failure.
-    pub fn bank_cleanup_pending(&self) -> bool {
-        self.bank_cleanup.is_some() || self.bank_cleanup_requested
-    }
-
-    /// Called at the bounded end of shutdown when Banking cleanup did not
-    /// finish. Persists a failure report for the next launch and keeps the
-    /// residue fail-closed so the shell exits nonzero.
-    pub fn fail_incomplete_bank_cleanup_on_exit(&mut self) -> Option<String> {
-        if self.bank_cleanup_requested && self.bank_cleanup.is_none() {
-            let message =
-                "Banking cleanup did not complete before exit at pending context initialization"
-                    .to_string();
-            tracing::error!("{message}");
-            match workspace_context::persist_bank_failure_report(
-                &self.workspace_cache_root,
-                &message,
-            ) {
-                Ok(()) => {
-                    tracing::error!("Persisted Banking cleanup failure report for next launch")
-                }
-                Err(error) => {
-                    tracing::error!("Could not persist Banking cleanup failure report: {error}")
-                }
-            }
-            self.bank_cleanup_requested = false;
-            self.bank_context_state = BankContextState::Uninitialized;
-            self.bank_exit_failure = Some(message.clone());
-            return Some(message);
-        }
-        let job = self.bank_cleanup.as_ref()?;
-        let step = job.coordinator.current_step();
-        let last_error = job.coordinator.last_error().map(str::to_string);
-        let message = match (step, last_error) {
-            (Some(step), Some(error)) => format!(
-                "Banking cleanup did not complete before exit at {}: {error}",
-                step.label()
-            ),
-            (Some(step), None) => format!(
-                "Banking cleanup did not complete before exit at {}",
-                step.label()
-            ),
-            (None, Some(error)) => {
-                format!("Banking cleanup did not complete before exit: {error}")
-            }
-            (None, None) => "Banking cleanup did not complete before exit".to_string(),
-        };
-        tracing::error!("{message}");
-        match workspace_context::persist_bank_failure_report(&self.workspace_cache_root, &message) {
-            Ok(()) => tracing::error!("Persisted Banking cleanup failure report for next launch"),
-            Err(error) => {
-                tracing::error!("Could not persist Banking cleanup failure report: {error}")
-            }
-        }
-        if let Some(mut backend) = self.bank_clear_backend.take() {
-            backend.release();
-        }
-        self.bank_cleanup = None;
-        self.bank_cleanup_requested = false;
-        self.bank_context_state = BankContextState::Uninitialized;
-        self.bank_exit_failure = Some(message.clone());
-        Some(message)
-    }
-
-    pub fn bank_exit_failure(&self) -> Option<&str> {
-        self.bank_exit_failure.as_deref()
     }
 
     fn active_media_permission_request_id(&self) -> Option<u64> {
@@ -3576,145 +2244,6 @@ impl TabManager {
         }
     }
 
-    fn normal_workspace_fallback(&self) -> u64 {
-        if !Self::is_ephemeral_workspace(self.last_normal_workspace_id)
-            && self
-                .workspaces
-                .iter()
-                .any(|workspace| workspace.id == self.last_normal_workspace_id)
-        {
-            return self.last_normal_workspace_id;
-        }
-        self.workspaces
-            .iter()
-            .find(|workspace| !Self::is_ephemeral_workspace(workspace.id))
-            .map(|workspace| workspace.id)
-            .unwrap_or(Workspace::DEFAULT_ID)
-    }
-
-    fn remember_normal_workspace(&mut self, workspace_id: u64) {
-        if !Self::is_ephemeral_workspace(workspace_id) {
-            self.last_normal_workspace_id = workspace_id;
-        }
-    }
-
-    fn ensure_private_workspace(&mut self) {
-        if !self
-            .workspaces
-            .iter()
-            .any(|workspace| Self::is_private_workspace(workspace.id))
-        {
-            self.workspaces.push(Workspace::private_workspace());
-            self.regroup_tabs();
-        }
-    }
-
-    fn ensure_bank_workspace(&mut self) {
-        if !self
-            .workspaces
-            .iter()
-            .any(|workspace| Self::is_bank_workspace(workspace.id))
-        {
-            self.workspaces.push(Workspace::bank_workspace());
-            self.regroup_tabs();
-        }
-    }
-
-    /// Remove the Banking workspace metadata when its last tab closes and
-    /// start asynchronous cleanup of its dedicated context/cache directory.
-    fn cleanup_bank_workspace_if_empty(&mut self, workspace_id: u64) -> bool {
-        if !Self::is_bank_workspace(workspace_id)
-            || self
-                .tabs
-                .iter()
-                .any(|tab| Self::is_bank_workspace(tab.workspace_id))
-        {
-            return false;
-        }
-        self.workspaces
-            .retain(|workspace| !Self::is_bank_workspace(workspace.id));
-        self.bank_site_permissions.clear();
-        self.active_tab_by_workspace.remove(&Workspace::BANK_ID);
-        self.recently_closed
-            .retain(|closed| !Self::is_bank_workspace(closed.workspace_id));
-        if Self::is_bank_workspace(self.active_workspace_id) {
-            self.active_workspace_id = self.normal_workspace_fallback();
-        }
-        self.start_bank_cleanup(Instant::now());
-        true
-    }
-
-    /// Open the built-in Banking workspace from the workspace dropdown or
-    /// command palette. Like Incognito it is ephemeral; unlike Incognito its
-    /// dedicated on-disk context is cleared asynchronously when the last tab
-    /// closes or on exit.
-    pub fn new_banking_workspace(&mut self) {
-        if let Some(error) = self
-            .workspace_cache_hygiene_failure
-            .clone()
-            .or_else(|| self.bank_startup_failure.clone())
-        {
-            tracing::error!("Refusing to open Banking: {error}");
-            self.queue_bank_toast(ToastKind::Error, "Banking unavailable", error);
-            return;
-        }
-        if self.bank_cleanup_pending() {
-            let message =
-                "Banking cleanup is still pending; try again after cleanup completes".to_string();
-            tracing::warn!("Refusing to open Banking: {message}");
-            self.queue_bank_toast(ToastKind::Error, "Banking unavailable", message);
-            return;
-        }
-        self.ensure_bank_workspace();
-        if Workspace::is_bank_id(self.active_workspace_id) {
-            tracing::info!("Opening another tab in the Banking workspace");
-            self.create_tab(None, true);
-            return;
-        }
-        tracing::info!("Opening Banking workspace with dedicated isolated request context");
-        self.switch_workspace(Workspace::BANK_ID);
-    }
-
-    /// Remove the ephemeral workspace and CEF request context after the last
-    /// private tab closes. Download ids are retained until their CEF callbacks
-    /// finish so late updates still bypass SQLite.
-    fn cleanup_private_workspace_if_empty(&mut self, workspace_id: u64) -> bool {
-        if !Self::is_private_workspace(workspace_id)
-            || self
-                .tabs
-                .iter()
-                .any(|tab| Self::is_private_workspace(tab.workspace_id))
-        {
-            return false;
-        }
-        self.workspaces
-            .retain(|workspace| !Self::is_private_workspace(workspace.id));
-        // Detach the closed session's context immediately so reopening
-        // Incognito always creates a fresh ephemeral context, while active
-        // private downloads retain the old context by download id.
-        self.retire_private_context();
-        self.private_site_permissions.clear();
-        if Self::is_private_workspace(self.active_workspace_id) {
-            self.active_workspace_id = self.normal_workspace_fallback();
-        }
-        true
-    }
-
-    /// Open the incognito space from a shell shortcut, native menu, or palette.
-    /// Pressing it again while incognito is visible opens another private tab,
-    /// matching the familiar browser behavior without spawning a second native
-    /// window.
-    pub fn new_private_window(&mut self) {
-        self.ensure_private_workspace();
-        if Workspace::is_private_id(self.active_workspace_id) {
-            tracing::info!("Opening another tab in the incognito space");
-            self.create_tab(None, true);
-            return;
-        }
-        tracing::info!("Opening incognito space with isolated CEF request context");
-        self.switch_workspace(Workspace::PRIVATE_ID);
-    }
-
     fn path_exists_case_insensitive(path: &Path) -> bool {
         if std::fs::symlink_metadata(path).is_ok() {
             return true;
@@ -4123,35 +2652,36 @@ impl TabManager {
         };
         let total_bytes = expected_total;
 
-        let mut start_failed = false;
-        let mut requests = Vec::with_capacity(ranges.len());
-        for (index, range) in ranges.iter().enumerate() {
-            let request = parallel_download::start_segment(
-                &self.event_sender,
-                download_id,
-                generation,
-                &url,
-                *range,
-                index as u8,
-                expected_total,
-                context.clone(),
-                ranged,
-            );
-            if request.is_none() {
-                start_failed = true;
-            }
-            requests.push(request);
-        }
-        if start_failed {
+        let items: Vec<(u8, SegmentRange)> = ranges
+            .iter()
+            .enumerate()
+            .map(|(index, range)| (index as u8, *range))
+            .collect();
+        let Some(requests) = schedule_segment_batch(
+            &items,
+            |index, range| {
+                parallel_download::start_segment(
+                    &self.event_sender,
+                    download_id,
+                    generation,
+                    &url,
+                    range,
+                    index,
+                    expected_total,
+                    context.clone(),
+                    ranged,
+                )
+            },
+            |request| request.cancel(),
+        ) else {
             // Cancel every segment request that was already started before
             // failing and removing the stale runtime.
-            cancel_scheduled_requests(requests, |request| request.cancel());
             tracing::error!(
                 "Aborting download {download_id}: could not schedule every segment request"
             );
             self.fail_native_download(download_id);
             return;
-        }
+        };
         let Some(runtime) = self.parallel_downloads.get_mut(&download_id) else {
             return;
         };
@@ -4221,53 +2751,52 @@ impl TabManager {
 
         let generation = self.next_download_generation;
         self.next_download_generation = self.next_download_generation.wrapping_add(1);
-        let mut requests = Vec::new();
-        let mut start_failed = false;
+        let mut already_complete = Vec::new();
+        let mut items = Vec::new();
         for (index, range) in ranges {
             if range.start > range.end && range.end >= 0 {
-                requests.push((index, None, true));
+                already_complete.push(index);
                 continue;
             }
-            let request = parallel_download::start_segment(
-                &self.event_sender,
-                download_id,
-                generation,
-                &url,
-                range,
-                index,
-                total_bytes,
-                context.clone(),
-                ranged,
-            );
-            if request.is_none() {
-                start_failed = true;
-            }
-            requests.push((index, request, false));
+            items.push((index, range));
         }
-        if start_failed {
+        let Some(requests) = schedule_segment_batch(
+            &items,
+            |index, range| {
+                parallel_download::start_segment(
+                    &self.event_sender,
+                    download_id,
+                    generation,
+                    &url,
+                    range,
+                    index,
+                    total_bytes,
+                    context.clone(),
+                    ranged,
+                )
+            },
+            |request| request.cancel(),
+        ) else {
             // Cancel already-started resumed segments before failing the
             // transfer and removing its stale runtime.
-            cancel_scheduled_requests(
-                requests.into_iter().map(|(_, request, _)| request),
-                |request| request.cancel(),
-            );
             tracing::error!(
                 "Aborting download {download_id}: could not resume every segment request"
             );
             self.fail_native_download(download_id);
             return;
-        }
+        };
         let Some(runtime) = self.parallel_downloads.get_mut(&download_id) else {
             return;
         };
         runtime.generation = generation;
-        for (index, request, already_complete) in requests {
+        for index in already_complete {
             if let Some(segment) = runtime.segments.get_mut(index as usize) {
-                if already_complete {
-                    segment.complete = true;
-                } else {
-                    segment.request = request;
-                }
+                segment.complete = true;
+            }
+        }
+        for ((index, _), request) in items.into_iter().zip(requests) {
+            if let Some(segment) = runtime.segments.get_mut(index as usize) {
+                segment.request = request;
             }
         }
     }
@@ -4909,6 +3438,115 @@ impl TabManager {
         }
     }
 
+    /// Production `BrowserCreated` bookkeeping used by `handle_browser_event`.
+    /// Tracks pending-create accounting, captured-bucket installation checks,
+    /// Bank tracking, active-generation cleanup, and active-tab requeue.
+    fn bookkeep_browser_created(
+        &mut self,
+        tab_id: u64,
+        generation: u64,
+        context_bucket: ContextBucket,
+        browser_id: i32,
+    ) -> BrowserCreatedDisposition {
+        let Some(pending) = self.pending_browser_create_info.remove(&generation) else {
+            tracing::warn!(
+                "Closing unknown or duplicate BrowserCreated for tab {tab_id} generation {generation}"
+            );
+            return BrowserCreatedDisposition::Reject {
+                bucket: context_bucket,
+                browser_id,
+            };
+        };
+        self.pending_browser_creates = self.pending_browser_creates.saturating_sub(1);
+        if pending.bucket == ContextBucket::Bank {
+            self.bank_pending_creates = self.bank_pending_creates.saturating_sub(1);
+            if !self.pending_browser_create_info.values().any(|create| {
+                create.tab_id == pending.tab_id && create.bucket == ContextBucket::Bank
+            }) {
+                self.bank_spawn_tabs.remove(&pending.tab_id);
+            }
+        }
+        if pending.tab_id != tab_id {
+            tracing::warn!(
+                "Closing mismatched BrowserCreated for tab {tab_id} (registered for {})",
+                pending.tab_id
+            );
+            let pending_generation_matches =
+                self.tab_active_spawn_generation.get(&pending.tab_id) == Some(&generation);
+            if pending_generation_matches {
+                self.tab_active_spawn_generation.remove(&pending.tab_id);
+                if self.tab_context_buckets.get(&pending.tab_id) == Some(&pending.bucket) {
+                    self.tab_context_buckets.remove(&pending.tab_id);
+                }
+                self.pending_navigation_checks.remove(&pending.tab_id);
+                self.requeue_active_tab_if_wanted(pending.tab_id);
+            }
+            return BrowserCreatedDisposition::Reject {
+                bucket: pending.bucket,
+                browser_id,
+            };
+        }
+        let active_generation = self.tab_active_spawn_generation.get(&tab_id).copied();
+        let captured_bucket = pending.bucket;
+        tracing::info!(
+            "CEF browser created for tab {tab_id} (generation {generation}, bucket {:?})",
+            captured_bucket
+        );
+        let tracked_bucket = self.tab_context_buckets.get(&tab_id).copied();
+        let install = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|tab| {
+                browser_created_installs_captured_bucket(
+                    browser_created_should_install(
+                        self.shutting_down,
+                        true,
+                        tab.browser.is_some(),
+                        tab.state == TabState::Hibernated,
+                    ),
+                    active_generation,
+                    generation,
+                    captured_bucket,
+                    tracked_bucket,
+                )
+            });
+        if !install {
+            if captured_bucket == ContextBucket::Bank {
+                self.bank_live_browsers.remove(&browser_id);
+                self.bank_tracking_since.remove(&browser_id);
+            }
+            tracing::info!(
+                "Closing stale CEF browser for tab {tab_id} (shutdown={}, captured_bucket={:?}, active_generation={:?})",
+                self.shutting_down,
+                captured_bucket,
+                active_generation
+            );
+            if active_generation == Some(generation) {
+                self.tab_active_spawn_generation.remove(&tab_id);
+                if self.tab_context_buckets.get(&tab_id) == Some(&captured_bucket) {
+                    self.tab_context_buckets.remove(&tab_id);
+                }
+                self.tab_bridge_tokens.remove(&tab_id);
+                self.pending_navigation_checks.remove(&tab_id);
+                self.requeue_active_tab_if_wanted(tab_id);
+            }
+            return BrowserCreatedDisposition::Reject {
+                bucket: captured_bucket,
+                browser_id,
+            };
+        }
+        self.tab_active_spawn_generation.remove(&tab_id);
+        if captured_bucket == ContextBucket::Bank {
+            self.track_bank_main_browser(tab_id, browser_id);
+            self.bank_tracking_since.insert(browser_id, Instant::now());
+        }
+        BrowserCreatedDisposition::Install {
+            bucket: captured_bucket,
+            browser_id,
+        }
+    }
+
     fn reject_created_browser(
         &mut self,
         tab_id: u64,
@@ -5348,7 +3986,8 @@ impl TabManager {
         self.pending_find_on_wake.remove(&id);
         self.display_picker_last_enumeration.remove(&id);
         self.tab_bridge_tokens.remove(&id);
-        self.page_event_sequences.remove(&id);
+        self.address_event_sequences.remove(&id);
+        self.title_event_sequences.remove(&id);
         self.find_owners.remove(&id);
         self.find_auth.remove(&id);
         self.find_results.remove(&id);
@@ -5513,379 +4152,6 @@ impl TabManager {
             changed |= self.hibernate_tab(id);
         }
         changed
-    }
-
-    /// Name of a workspace, falling back to the default if it was removed.
-    pub fn workspace_name(&self, workspace_id: u64) -> String {
-        self.workspaces
-            .iter()
-            .find(|workspace| workspace.id == workspace_id)
-            .map(|workspace| workspace.name.clone())
-            .unwrap_or_else(|| Workspace::DEFAULT_NAME.to_string())
-    }
-
-    /// Keep the flat tab vector grouped by workspace and pinned-first inside
-    /// each group after a workspace is deleted.
-    fn regroup_tabs(&mut self) {
-        let rank: HashMap<u64, usize> = self
-            .workspaces
-            .iter()
-            .enumerate()
-            .map(|(index, workspace)| (workspace.id, index))
-            .collect();
-        self.tabs.sort_by_key(|tab| {
-            (
-                rank.get(&tab.workspace_id).copied().unwrap_or(usize::MAX),
-                !tab.pinned,
-            )
-        });
-    }
-
-    /// Switch the visible workspace, preserving each workspace's selected tab.
-    pub fn switch_workspace(&mut self, workspace_id: u64) {
-        if !self
-            .workspaces
-            .iter()
-            .any(|workspace| workspace.id == workspace_id)
-        {
-            return;
-        }
-        if self.active_workspace_id == workspace_id {
-            if self.active_tab_id.is_some() {
-                self.show_active_tab_view();
-            }
-            return;
-        }
-
-        self.active_workspace_id = workspace_id;
-        self.remember_normal_workspace(workspace_id);
-        let target = self
-            .active_tab_by_workspace
-            .get(&workspace_id)
-            .copied()
-            .or_else(|| {
-                self.tabs
-                    .iter()
-                    .find(|tab| tab.workspace_id == workspace_id)
-                    .map(|tab| tab.id)
-            });
-
-        match target {
-            Some(tab_id) => self.focus_tab(tab_id),
-            None => {
-                self.create_tab(None, true);
-            }
-        }
-    }
-
-    /// Choose the workspace that opens at startup. This does not change which
-    /// workspace is visible in the current session.
-    pub fn set_default_workspace(&mut self, workspace_id: u64) {
-        if Self::is_ephemeral_workspace(workspace_id)
-            || !self
-                .workspaces
-                .iter()
-                .any(|workspace| workspace.id == workspace_id)
-        {
-            return;
-        }
-        for workspace in &mut self.workspaces {
-            workspace.is_default = workspace.id == workspace_id;
-        }
-        self.sync_session();
-    }
-
-    /// Choose a unique workspace name. Names double as bookmark folder names,
-    /// so collisions would merge two workspaces' bookmarks in the UI.
-    fn unique_workspace_name(&self, requested: &str, exclude_id: Option<u64>) -> String {
-        let base = Workspace::normalize_name(requested);
-        let collides = |candidate: &str| {
-            self.workspaces.iter().any(|workspace| {
-                Some(workspace.id) != exclude_id && workspace.name.eq_ignore_ascii_case(candidate)
-            })
-        };
-        if !collides(&base) {
-            return base;
-        }
-
-        let mut suffix = 2_u32;
-        loop {
-            let suffix_text = suffix.to_string();
-            let room = Workspace::MAX_NAME_LEN.saturating_sub(suffix_text.len() + 1);
-            let root: String = base.chars().take(room).collect();
-            let candidate = format!("{root} {suffix_text}");
-            if !collides(&candidate) {
-                return candidate;
-            }
-            suffix += 1;
-        }
-    }
-
-    /// Create a workspace and make it active.
-    pub fn create_workspace(&mut self, name: String, icon: WorkspaceIcon, color: WorkspaceColor) {
-        let name = self.unique_workspace_name(&name, None);
-
-        let mut existing_ids: Vec<u64> = self
-            .workspaces
-            .iter()
-            .filter(|workspace| !Self::is_ephemeral_workspace(workspace.id))
-            .map(|workspace| workspace.id)
-            .collect();
-        existing_ids.extend(self.pending_workspace_context_cleanups.iter().copied());
-        existing_ids.extend(
-            self.recently_closed
-                .iter()
-                .map(|closed| closed.workspace_id)
-                .filter(|id| !Self::is_ephemeral_workspace(*id)),
-        );
-        existing_ids.extend(
-            self.bookmarks
-                .iter()
-                .map(|bookmark| bookmark.workspace_id)
-                .filter(|id| !Self::is_ephemeral_workspace(*id)),
-        );
-        let Some(id) =
-            workspace_context::reserve_next_workspace_id(&self.workspace_cache_root, &existing_ids)
-        else {
-            tracing::error!(
-                "Could not create workspace {name:?}: no unused workspace id available"
-            );
-            return;
-        };
-        self.workspaces.push(Workspace {
-            id,
-            name,
-            icon,
-            color,
-            storage_mode: None,
-            is_default: false,
-            is_active: false,
-        });
-        if let Err(error) = workspace_context::ensure_workspace_id_high_water(
-            &self.workspace_cache_root,
-            id.saturating_add(1),
-        ) {
-            self.record_workspace_cache_hygiene_failure(format!(
-                "Could not persist workspace id floor after creating workspace {id}: {error}"
-            ));
-        }
-        self.switch_workspace(id);
-        self.sync_session();
-    }
-
-    /// Rename, re-icon, or recolour a workspace. Renaming also updates its
-    /// bookmark folder so saved pages stay grouped under the new name.
-    pub fn update_workspace(
-        &mut self,
-        workspace_id: u64,
-        name: String,
-        icon: WorkspaceIcon,
-        color: WorkspaceColor,
-    ) {
-        if Self::is_ephemeral_workspace(workspace_id) {
-            return;
-        }
-        let name = self.unique_workspace_name(&name, Some(workspace_id));
-        let Some(workspace) = self
-            .workspaces
-            .iter_mut()
-            .find(|workspace| workspace.id == workspace_id)
-        else {
-            return;
-        };
-        let old_name = workspace.name.clone();
-        let name_changed = old_name != name;
-        workspace.name = name.clone();
-        workspace.icon = icon;
-        workspace.color = color;
-
-        if name_changed {
-            if let Some(storage) = self.storage.as_ref() {
-                storage.rename_bookmark_folder(workspace_id, old_name.clone(), name.clone());
-            }
-            for bookmark in &mut self.bookmarks {
-                if bookmark.workspace_id == workspace_id && bookmark.folder == old_name {
-                    bookmark.folder = name.clone();
-                }
-            }
-        }
-        self.sync_session();
-    }
-
-    /// True when `delete_workspace` will accept the request: the workspace
-    /// exists, is not the private space, and another normal workspace remains.
-    pub fn can_delete_workspace(&self, workspace_id: u64) -> bool {
-        !Self::is_ephemeral_workspace(workspace_id)
-            && self
-                .workspaces
-                .iter()
-                .filter(|workspace| !Self::is_ephemeral_workspace(workspace.id))
-                .count()
-                > 1
-            && self
-                .workspaces
-                .iter()
-                .any(|workspace| workspace.id == workspace_id)
-    }
-
-    /// Delete a workspace without losing its tabs or bookmarks. Tabs move to
-    /// the first remaining workspace; bookmarks move to an archived folder.
-    pub fn delete_workspace(&mut self, workspace_id: u64) {
-        if !self.can_delete_workspace(workspace_id) {
-            return;
-        }
-
-        // Never migrate normal tabs into the ephemeral Incognito/Banking spaces.
-        let Some(target_id) = self
-            .workspaces
-            .iter()
-            .find(|workspace| {
-                workspace.id != workspace_id && !Self::is_ephemeral_workspace(workspace.id)
-            })
-            .map(|workspace| workspace.id)
-        else {
-            return;
-        };
-        let old_bucket = self.context_bucket_for_workspace(workspace_id);
-        let old_name = self.workspace_name(workspace_id);
-        let archived = Workspace::archived_folder(&old_name);
-        let default_was_deleted = self
-            .workspaces
-            .iter()
-            .find(|workspace| workspace.id == workspace_id)
-            .is_some_and(|workspace| workspace.is_default);
-        let active_was_deleted = self.active_workspace_id == workspace_id;
-        let active_tab_in_deleted = self
-            .active_tab_id
-            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
-            .is_some_and(|tab| tab.workspace_id == workspace_id);
-        let target_bucket = self.context_bucket_for_workspace(target_id);
-        let active_tab_id = self.active_tab_id;
-
-        let mut active_tab_url: Option<String> = None;
-        let mut rehomed_ids: Vec<u64> = Vec::new();
-        for tab in &mut self.tabs {
-            if tab.workspace_id != workspace_id {
-                continue;
-            }
-            tab.workspace_id = target_id;
-            let destination_differs = self
-                .tab_context_buckets
-                .get(&tab.id)
-                .is_some_and(|bucket| *bucket != target_bucket);
-            if !destination_differs {
-                continue;
-            }
-            // Re-home only live browsers whose actual context bucket differs
-            // from the destination bucket: close the old browser and let the
-            // active tab respawn in the destination context.
-            let close_bucket = self.tab_context_buckets.remove(&tab.id);
-            rehomed_ids.push(tab.id);
-            if let Some(devtools_browser) = tab.devtools.docked_browser.take() {
-                let devtools_id = devtools_browser.identifier();
-                Self::hide_devtools_browser_view(&devtools_browser);
-                Self::close_tracked_browser(&mut self.pending_browser_closes, devtools_browser);
-                if let Some(bucket) = close_bucket {
-                    self.pending_browser_close_buckets
-                        .insert(devtools_id, bucket);
-                }
-            }
-            tab.devtools.reset_closed();
-            tab.devtools.pending_create = None;
-            if let Some(browser) = tab.browser.take() {
-                let browser_id = browser.identifier();
-                Self::close_tracked_browser(&mut self.pending_browser_closes, browser);
-                if let Some(bucket) = close_bucket {
-                    self.pending_browser_close_buckets
-                        .insert(browser_id, bucket);
-                }
-            }
-            tab.blocked_requests = 0;
-            tab.is_loading = false;
-            if Some(tab.id) == active_tab_id {
-                tab.state = TabState::Active;
-                active_tab_url = Some(tab.url.clone());
-            } else {
-                tab.state = TabState::Hibernated;
-            }
-        }
-        for tab_id in &rehomed_ids {
-            self.invalidate_tab_spawn(*tab_id);
-            self.discard_media_permissions_for_tab(*tab_id);
-            self.release_print_resources_for_tab(*tab_id);
-        }
-        self.active_tab_by_workspace.remove(&workspace_id);
-        if active_tab_in_deleted {
-            if let Some(active_id) = self.active_tab_id {
-                self.active_tab_by_workspace.insert(target_id, active_id);
-            }
-        }
-        self.workspaces
-            .retain(|workspace| workspace.id != workspace_id);
-        self.workspace_storage_overrides.remove(&workspace_id);
-        if let Err(error) = workspace_context::ensure_workspace_id_high_water(
-            &self.workspace_cache_root,
-            workspace_id.saturating_add(1),
-        ) {
-            self.record_workspace_cache_hygiene_failure(format!(
-                "Could not persist retired workspace id floor after deleting workspace {workspace_id}: {error}"
-            ));
-        }
-        for closed in &mut self.recently_closed {
-            if closed.workspace_id == workspace_id {
-                closed.workspace_id = target_id;
-            }
-        }
-        self.regroup_tabs();
-
-        // Defer dropping an isolated context and removing its cache directory
-        // while live browsers, pending creates/closes, or bucket-associated
-        // downloads can still use it. Shared workspaces never owned an isolated
-        // cache, so only isolated buckets schedule cleanup.
-        if (old_bucket == ContextBucket::Isolated(workspace_id)
-            || workspace_context::isolated_cache_dir_exists(
-                &self.workspace_cache_root,
-                workspace_id,
-            ))
-            && !self
-                .pending_workspace_context_cleanups
-                .contains(&workspace_id)
-        {
-            self.pending_workspace_context_cleanups.push(workspace_id);
-        }
-        self.cleanup_pending_workspace_contexts();
-
-        if active_was_deleted {
-            self.active_workspace_id = target_id;
-            if let Some(url) = active_tab_url {
-                if let Some(active_id) = self.active_tab_id {
-                    self.queue_browser_spawn(active_id, url, BrowserSpawnMode::ActiveOnly);
-                }
-            }
-            if self.active_tab_id.is_some() {
-                self.show_active_tab_view();
-            }
-        } else if let (Some(url), Some(active_id)) = (active_tab_url, active_tab_id) {
-            // The active tab moved even if the visible workspace flag was
-            // inconsistent; respawn it in the destination bucket.
-            self.queue_browser_spawn(active_id, url, BrowserSpawnMode::ActiveOnly);
-        }
-        if default_was_deleted {
-            // Never leave the browser without a startup workspace.
-            for workspace in &mut self.workspaces {
-                workspace.is_default = workspace.id == target_id;
-            }
-        }
-
-        if let Some(storage) = self.storage.as_ref() {
-            storage.rename_bookmark_folder(workspace_id, old_name.clone(), archived.clone());
-        }
-        for bookmark in &mut self.bookmarks {
-            if bookmark.workspace_id == workspace_id && bookmark.folder == old_name {
-                bookmark.folder = archived.clone();
-            }
-        }
-        self.sync_session();
     }
 
     /// Bookmark a tab in a folder named after the tab's workspace.
@@ -6797,46 +5063,84 @@ impl TabManager {
     /// Drain incoming CEF callbacks and update tab states. Returns `true` if
     /// any browser event was handled.
     pub fn pump_events(&mut self) -> bool {
+        const MAX_EVENTS_PER_PUMP: usize = 2048;
+        const MAX_CHANNEL_DRAIN_PER_PUMP: usize = 2048;
         let mut handled = false;
         let mut processed = 0usize;
-        const MAX_EVENTS_PER_PUMP: usize = 2048;
-        while processed < MAX_EVENTS_PER_PUMP {
-            let Ok(event) = self.event_receiver.try_recv() else {
-                break;
-            };
-            processed += 1;
-            // During teardown only browser lifecycle acknowledgements may be
-            // processed; page events must not enqueue new persistence writes
-            // after the shutdown snapshot.
-            if self.shutting_down
-                && !matches!(
-                    event,
-                    BrowserEvent::BrowserClosed { .. }
-                        | BrowserEvent::BrowserCreated { .. }
-                        | BrowserEvent::DevToolsCreated { .. }
-                        | BrowserEvent::DevToolsClosed { .. }
-                        | BrowserEvent::PrintJobFinished { .. }
-                        | BrowserEvent::BankContextInitialized { .. }
-                        | BrowserEvent::BankCleanupProgress { .. }
-                        | BrowserEvent::BankCleanupComplete { .. }
-                        | BrowserEvent::BankCleanupFailure { .. }
-                        | BrowserEvent::BankStartupReport { .. }
-                )
-            {
-                continue;
+        let mut drained_channel = 0usize;
+        // Merge coalesced page updates only while the ordered buffer has
+        // headroom. The coalescing map is itself bounded, so updates withheld
+        // here are drained on a later pump instead of growing memory unbounded.
+        if self.pending_ordered_events.len() < MAX_EVENTS_PER_PUMP {
+            let mut coalesced = self.event_sender.drain_coalesced_page_events();
+            if self.shutting_down {
+                coalesced.clear();
+            } else if !coalesced.is_empty() {
+                self.pending_ordered_events.extend(coalesced);
             }
-            self.handle_browser_event(event);
-            handled = true;
         }
-        // Drain per-tab latest-value address/title coalescing slots after the
-        // channel backlog so the newest value always wins for each tab.
-        let coalesced = self.event_sender.drain_coalesced_page_events();
-        if self.shutting_down {
-            // Page-driven updates are dropped during teardown.
-        } else {
-            for event in coalesced {
+        loop {
+            let mut drained_any = false;
+            // Drain at most one bounded channel batch per pump so a page flood
+            // cannot bypass MAX_PENDING_PAGE_EVENTS or cause UI stalls.
+            while drained_channel < MAX_CHANNEL_DRAIN_PER_PUMP {
+                match self.event_receiver.try_recv() {
+                    Ok(queued) => {
+                        self.pending_ordered_events.push_back(queued);
+                        drained_channel += 1;
+                        drained_any = true;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if self.pending_ordered_events.is_empty() {
+                break;
+            }
+            if self.pending_ordered_events.len() > 1 {
+                self.pending_ordered_events
+                    .make_contiguous()
+                    .sort_by_key(|queued| queued.sequence);
+            }
+            while processed < MAX_EVENTS_PER_PUMP {
+                let Some(queued) = self.pending_ordered_events.pop_front() else {
+                    break;
+                };
+                let event = queued.event;
+                // During teardown only browser lifecycle acknowledgements may
+                // be processed; page events must not enqueue new persistence
+                // writes after the shutdown snapshot.
+                if self.shutting_down
+                    && !matches!(
+                        event,
+                        BrowserEvent::BrowserClosed { .. }
+                            | BrowserEvent::BrowserCreated { .. }
+                            | BrowserEvent::DevToolsCreated { .. }
+                            | BrowserEvent::DevToolsClosed { .. }
+                            | BrowserEvent::PrintJobFinished { .. }
+                            | BrowserEvent::BankContextInitialized { .. }
+                            | BrowserEvent::BankCleanupProgress { .. }
+                            | BrowserEvent::BankCleanupComplete { .. }
+                            | BrowserEvent::BankCleanupFailure { .. }
+                            | BrowserEvent::BankStartupReport { .. }
+                    )
+                {
+                    continue;
+                }
+                processed += 1;
                 self.handle_browser_event(event);
                 handled = true;
+            }
+            if processed >= MAX_EVENTS_PER_PUMP {
+                break;
+            }
+            if !drained_any && self.pending_ordered_events.is_empty() {
+                break;
+            }
+            if drained_channel >= MAX_CHANNEL_DRAIN_PER_PUMP
+                && self.pending_ordered_events.is_empty()
+            {
+                // Leave any remaining channel backlog for the next pump.
+                break;
             }
         }
         self.resolve_ready_auto_media_permissions();
@@ -7549,103 +5853,14 @@ impl TabManager {
                 generation,
                 context_bucket,
             } => {
-                let Some(pending) = self.pending_browser_create_info.remove(&generation) else {
-                    tracing::warn!(
-                        "Closing unknown or duplicate BrowserCreated for tab {tab_id} generation {generation}"
-                    );
-                    self.reject_created_browser(tab_id, browser, Some(context_bucket));
-                    return;
-                };
-                self.pending_browser_creates = self.pending_browser_creates.saturating_sub(1);
-                if pending.bucket == ContextBucket::Bank {
-                    self.bank_pending_creates = self.bank_pending_creates.saturating_sub(1);
-                    if !self.pending_browser_create_info.values().any(|create| {
-                        create.tab_id == pending.tab_id && create.bucket == ContextBucket::Bank
-                    }) {
-                        self.bank_spawn_tabs.remove(&pending.tab_id);
+                let browser_id = browser.identifier();
+                match self.bookkeep_browser_created(tab_id, generation, context_bucket, browser_id)
+                {
+                    BrowserCreatedDisposition::Reject { bucket, .. } => {
+                        self.reject_created_browser(tab_id, browser, Some(bucket));
+                        return;
                     }
-                }
-                if pending.tab_id != tab_id {
-                    tracing::warn!(
-                        "Closing mismatched BrowserCreated for tab {tab_id} (registered for {})",
-                        pending.tab_id
-                    );
-                    let pending_generation_matches =
-                        self.tab_active_spawn_generation.get(&pending.tab_id) == Some(&generation);
-                    if pending_generation_matches {
-                        self.tab_active_spawn_generation.remove(&pending.tab_id);
-                        if self.tab_context_buckets.get(&pending.tab_id) == Some(&pending.bucket) {
-                            self.tab_context_buckets.remove(&pending.tab_id);
-                        }
-                        self.pending_navigation_checks.remove(&pending.tab_id);
-                    }
-                    self.reject_created_browser(tab_id, browser, Some(pending.bucket));
-                    if pending_generation_matches {
-                        self.requeue_active_tab_if_wanted(pending.tab_id);
-                    }
-                    return;
-                }
-                let active_generation = self.tab_active_spawn_generation.get(&tab_id).copied();
-                // The captured spawn bucket is authoritative for installation;
-                // a preference change while creation was in flight keeps this
-                // browser on the bucket it was spawned with.
-                let captured_bucket = pending.bucket;
-                tracing::info!(
-                    "CEF browser created for tab {tab_id} (generation {generation}, bucket {:?})",
-                    captured_bucket
-                );
-                // A browser whose tab was closed, hibernated, re-homed to a
-                // different bucket, superseded by a newer spawn, or belongs to
-                // shutdown must be closed instead of installed.
-                let tracked_bucket = self.tab_context_buckets.get(&tab_id).copied();
-                let install = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == tab_id)
-                    .is_some_and(|tab| {
-                        browser_created_installs_captured_bucket(
-                            browser_created_should_install(
-                                self.shutting_down,
-                                true,
-                                tab.browser.is_some(),
-                                tab.state == TabState::Hibernated,
-                            ),
-                            active_generation,
-                            generation,
-                            captured_bucket,
-                            tracked_bucket,
-                        )
-                    });
-                if !install {
-                    if captured_bucket == ContextBucket::Bank {
-                        // Never leave a rejected Banking creation tracked as live.
-                        let browser_id = browser.identifier();
-                        self.bank_live_browsers.remove(&browser_id);
-                        self.bank_tracking_since.remove(&browser_id);
-                    }
-                    tracing::info!(
-                        "Closing stale CEF browser for tab {tab_id} (shutdown={}, captured_bucket={:?}, active_generation={:?})",
-                        self.shutting_down,
-                        captured_bucket,
-                        active_generation
-                    );
-                    self.reject_created_browser(tab_id, browser, Some(captured_bucket));
-                    if active_generation == Some(generation) {
-                        self.tab_active_spawn_generation.remove(&tab_id);
-                        if self.tab_context_buckets.get(&tab_id) == Some(&captured_bucket) {
-                            self.tab_context_buckets.remove(&tab_id);
-                        }
-                        self.tab_bridge_tokens.remove(&tab_id);
-                        self.pending_navigation_checks.remove(&tab_id);
-                        self.requeue_active_tab_if_wanted(tab_id);
-                    }
-                    return;
-                }
-                self.tab_active_spawn_generation.remove(&tab_id);
-                if pending.bucket == ContextBucket::Bank {
-                    self.track_bank_main_browser(tab_id, browser.identifier());
-                    self.bank_tracking_since
-                        .insert(browser.identifier(), Instant::now());
+                    BrowserCreatedDisposition::Install { .. } => {}
                 }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.browser = Some(browser);
@@ -7718,11 +5933,15 @@ impl TabManager {
                 sequence,
             } => {
                 if sequence != 0 {
-                    let last = self.page_event_sequences.get(&tab_id).copied().unwrap_or(0);
+                    let last = self
+                        .title_event_sequences
+                        .get(&tab_id)
+                        .copied()
+                        .unwrap_or(0);
                     if sequence < last {
                         return;
                     }
-                    self.page_event_sequences.insert(tab_id, sequence);
+                    self.title_event_sequences.insert(tab_id, sequence);
                 }
                 let title = sanitize_chrome_text(&title);
                 let ephemeral = self.is_ephemeral_tab(tab_id);
@@ -7743,11 +5962,15 @@ impl TabManager {
                 sequence,
             } => {
                 if sequence != 0 {
-                    let last = self.page_event_sequences.get(&tab_id).copied().unwrap_or(0);
+                    let last = self
+                        .address_event_sequences
+                        .get(&tab_id)
+                        .copied()
+                        .unwrap_or(0);
                     if sequence < last {
                         return;
                     }
-                    self.page_event_sequences.insert(tab_id, sequence);
+                    self.address_event_sequences.insert(tab_id, sequence);
                 }
                 // A committed navigation invalidates any prompt from the page
                 // that was showing before it. Drop the callback here instead of

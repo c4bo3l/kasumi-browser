@@ -255,3 +255,91 @@ fn find_result_payload_round_trips_bridge_token_and_auth() {
     assert!(safe_bridge_token(payload.bridge_token));
     assert!(safe_bridge_token(payload.auth));
 }
+
+#[test]
+fn find_shim_executes_under_node_and_round_trips_per_load_bridge_tokens() {
+    const HARNESS: &str = r#"
+const assert = require('assert');
+global.window = global;
+global.Node = { DOCUMENT_POSITION_PRECEDING: 2 };
+global.NodeFilter = { SHOW_TEXT: 4, FILTER_REJECT: 2, FILTER_ACCEPT: 1 };
+const parent = { closest: () => null };
+const textNode = { nodeValue: 'Hello world Hello', parentElement: parent, compareDocumentPosition: () => 0 };
+global.document = {
+  body: {},
+  querySelectorAll: () => [],
+  createTreeWalker: () => {
+    let done = false;
+    return { nextNode: () => { if (done) return null; done = true; return textNode; } };
+  },
+  createRange: () => ({
+    startContainer: textNode,
+    endContainer: textNode,
+    startOffset: 0,
+    endOffset: 0,
+    setStart(node, offset) { this.startContainer = node; this.startOffset = offset; },
+    setEnd(node, offset) { this.endContainer = node; this.endOffset = offset; }
+  })
+};
+window.getSelection = () => null;
+const logs = [];
+console.log = (...args) => logs.push(args.join(' '));
+const PREFIX = '__KASUMI_FIND_RESULT__:';
+const parseLogs = () => logs.filter((line) => line.startsWith(PREFIX))
+  .map((line) => JSON.parse(line.slice(PREFIX.length)));
+__SHIM_77__
+const api77 = window.__kasumiFind;
+assert.strictEqual(api77.__kasumiOwner, 42);
+assert.strictEqual(api77.__kasumiBridgeToken, 77);
+api77.run({ requestId: 7, query: 'Hello', matchCase: true, regex: false, wholeWord: false, multiTerm: false }, 99);
+let payloads = parseLogs();
+assert.ok(payloads.length >= 1);
+const result = payloads[0];
+assert.strictEqual(result.requestId, 7);
+assert.strictEqual(result.auth, 99);
+assert.strictEqual(result.bridgeToken, 77);
+assert.strictEqual(result.count, 2);
+assert.strictEqual(result.cleared, false);
+assert.strictEqual(result.snippets.length, 2);
+assert.strictEqual(result.snippets[0].matched, 'Hello');
+__SHIM_88__
+assert.strictEqual(window.__kasumiFind.__kasumiOwner, 42);
+assert.strictEqual(window.__kasumiFind.__kasumiBridgeToken, 88);
+const beforeStale = logs.length;
+__FOCUS_77__
+assert.strictEqual(logs.length, beforeStale, 'stale token focus script must be rejected');
+__CLEAR_88__
+payloads = parseLogs();
+const cleared = payloads[payloads.length - 1];
+assert.strictEqual(cleared.bridgeToken, 88);
+assert.strictEqual(cleared.cleared, true);
+process.stdout.write('ok\n');
+"#;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "kasumi-find-shim-test-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create harness dir");
+    let path = dir.join("harness.js");
+    let script = HARNESS
+        .replace("__SHIM_77__", &shim_script(42, 77))
+        .replace("__SHIM_88__", &shim_script(42, 88))
+        .replace("__FOCUS_77__", &focus_script(42, 77, 1))
+        .replace("__CLEAR_88__", &clear_script(42, 88));
+    std::fs::write(&path, script).expect("write harness");
+    let output = std::process::Command::new("node")
+        .arg(&path)
+        .output()
+        .expect("node is required to execute the find shim test");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "node find shim harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

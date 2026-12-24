@@ -234,3 +234,92 @@ fn notification_close_trims_id_and_rejects_empty() {
     )
     .is_none());
 }
+
+#[test]
+fn notification_shim_executes_under_node_and_round_trips_per_load_bridge_tokens() {
+    const HARNESS: &str = r#"
+const assert = require('assert');
+global.window = global;
+global.location = { origin: 'https://chat.example' };
+function NativeNotification() {}
+global.Notification = NativeNotification;
+global.setTimeout = (fn) => { queueMicrotask(fn); return 0; };
+global.clearTimeout = () => {};
+const logs = [];
+console.log = (...args) => logs.push(args.join(' '));
+const PERMISSION = '__KASUMI_NOTIFICATION_PERMISSION__:';
+const SHOW = '__KASUMI_NOTIFICATION_SHOW__:';
+const CLOSE = '__KASUMI_NOTIFICATION_CLOSE__:';
+const parsePrefix = (prefix) => logs.filter((line) => line.startsWith(prefix))
+  .map((line) => JSON.parse(line.slice(prefix.length)));
+__SHIM_4242__
+(async () => {
+  const api = window.Notification;
+  const promise = api.requestPermission();
+  assert.strictEqual(api.permission, 'default');
+  const permission = parsePrefix(PERMISSION)[0];
+  assert.ok(permission);
+  assert.strictEqual(permission.bridgeToken, 4242);
+  assert.ok(typeof permission.token === 'string' && permission.token.length > 0);
+  assert.strictEqual(permission.origin, 'https://chat.example');
+  window.__kasumiResolveNotificationPermission(permission.token, true);
+  assert.strictEqual(await promise, 'granted');
+  assert.strictEqual(api.permission, 'granted');
+
+  const notification = new api('Hello', { body: 'Body', tag: 'chat' });
+  const show = parsePrefix(SHOW)[0];
+  assert.ok(show);
+  assert.strictEqual(show.bridgeToken, 4242);
+  assert.strictEqual(show.id, notification.__kasumiId);
+  assert.strictEqual(show.title, 'Hello');
+  assert.strictEqual(show.body, 'Body');
+  let clicked = false;
+  notification.addEventListener('click', () => { clicked = true; });
+  window.__kasumiNotificationEvent(show.id, 'click');
+  assert.strictEqual(clicked, true);
+  const closed = parsePrefix(CLOSE)[0];
+  assert.ok(closed);
+  assert.strictEqual(closed.bridgeToken, 4242);
+  assert.strictEqual(closed.id, show.id);
+
+  __SHIM_9999__
+  const nextApi = window.Notification;
+  assert.notStrictEqual(nextApi, api);
+  const nextPromise = nextApi.requestPermission();
+  const nextPermission = parsePrefix(PERMISSION).slice(-1)[0];
+  assert.strictEqual(nextPermission.bridgeToken, 9999);
+  window.__kasumiResolveNotificationPermission(nextPermission.token, true);
+  assert.strictEqual(await nextPromise, 'granted');
+  assert.strictEqual(parsePrefix(PERMISSION)[0].bridgeToken, 4242);
+  process.stdout.write('ok\n');
+})().catch((error) => {
+  console.error(error && error.stack ? error.stack : String(error));
+  process.exit(1);
+});
+"#;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "kasumi-notification-shim-test-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create harness dir");
+    let path = dir.join("harness.js");
+    let script = HARNESS
+        .replace("__SHIM_4242__", &shim_script(4242))
+        .replace("__SHIM_9999__", &shim_script(9999));
+    std::fs::write(&path, script).expect("write harness");
+    let output = std::process::Command::new("node")
+        .arg(&path)
+        .output()
+        .expect("node is required to execute the notification shim test");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "node notification shim harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

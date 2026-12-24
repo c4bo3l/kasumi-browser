@@ -813,6 +813,7 @@ class HardeningTests(unittest.TestCase):
         self.assertIn("verify-filter-list-provenance.py", filters)
         pr = (repo / ".github/workflows/pr.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", pr)
+        self.assertIn("test_verify_cef_runtime.py", pr)
         self.assertIn(
             "group: pr-${{ github.event.pull_request.number || github.run_id }}",
             pr,

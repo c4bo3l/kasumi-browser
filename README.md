@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Roadmap](ROADMAP.md) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.24.2**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.24.3**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 > **Platform availability:** Kasumi currently supports **macOS and Windows**. **Linux support is not available yet** and is deferred to a future release; Linux builds exit nonzero with a clear support-unavailable error before CEF initializes or any UI loop starts.
 
@@ -114,13 +114,16 @@ src/
 ├── main.rs                 # mimalloc, CEF subprocess trap, winit loop, shutdown
 ├── config.rs               # Preferences, thresholds, geometry constants
 ├── events.rs               # BrowserEvent / UiAction cross-thread bridges
+├── workspace.rs            # Neutral ContextBucket / BankClearStep shared types
 ├── app/                    # cef::App implementation and Chromium flags
 ├── browser/
 │   ├── client.rs           # CEF handlers (lifecycle, load, input, permissions, downloads)
 │   ├── adblocker.rs        # adblock-rust request interception
 │   ├── find.rs             # rich find shim, snippets, and result parser
 │   ├── notifications.rs    # Web Notification API shim and native bridge
-│   └── hibernation.rs      # TabManager, workspace state, RAM watchdog
+│   ├── workspace_context.rs# Workspace profile layout, migration, credential policy
+│   └── hibernation.rs      # TabManager, RAM watchdog
+│       └── hibernation/    # banking.rs lifecycle/state, workspace_state.rs policy/methods
 ├── storage/                # SQLite WAL schema and async worker
 └── ui/
     ├── chrome.rs           # egui rail, palette, overlays, HUDs, prompts
@@ -301,7 +304,8 @@ signtool verify /pa /v "target\kasumi-browser-$version-setup.exe"
 ```bash
 cargo fmt --all -- --check
 cargo test --all-targets
-python3 scripts/verify-workspace-profiles.py   # seeded macOS dev profile probe (see docs/verification/workspace-banking-runtime-check.md)
+python3 scripts/verify-workspace-profiles.py   # seeded macOS dev profile probe with loopback cookie/localStorage isolation (see docs/verification/workspace-banking-runtime-check.md)
+python3 -m unittest discover -s scripts -p 'test_verify_cef_runtime.py' -v
 cargo build --release
 make bundle
 codesign --verify --deep --strict target/bundle/kasumi-browser.app

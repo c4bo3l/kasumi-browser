@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::browser::workspace_context::{BankClearStep, ContextBucket};
 use crate::config::{BrowserPreferences, WorkspaceColor, WorkspaceIcon};
 use crate::storage::import::{BrowserProfile, ImportReport};
+use crate::workspace::{BankClearStep, ContextBucket};
 use cef::{ImplMediaAccessCallback, ImplPermissionPromptCallback};
 use crossbeam_channel::{SendError, Sender};
 
@@ -1239,6 +1239,24 @@ impl BrowserEvent {
     }
 }
 
+/// One event plus its sender-assigned monotonic sequence. Every event posted
+/// through `BrowserEventSender` carries a sequence so coalesced page updates
+/// and channel events can be merged into one ordered UI stream.
+#[derive(Clone)]
+pub struct QueuedBrowserEvent {
+    pub sequence: u64,
+    pub event: BrowserEvent,
+}
+
+impl std::fmt::Debug for QueuedBrowserEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuedBrowserEvent")
+            .field("sequence", &self.sequence)
+            .field("event", &self.event)
+            .finish()
+    }
+}
+
 /// Bounded per-tab latest-value coalescing slots for address and title
 /// updates. Address/title events are the sole updaters of URL, history,
 /// session, adblock and prompt state, so they must never be rate-limited or
@@ -1250,15 +1268,26 @@ pub(crate) const MAX_COALESCED_PAGE_TABS: usize = 4096;
 struct CoalescedPageUpdates {
     titles: HashMap<u64, (u64, String)>,
     addresses: HashMap<u64, (u64, String)>,
+    /// Distinct tab ids across both maps so the cap bounds the union of tabs
+    /// rather than allowing `2 * MAX_COALESCED_PAGE_TABS` distinct tabs.
+    tabs: std::collections::HashSet<u64>,
 }
 
 impl CoalescedPageUpdates {
     fn tracked_tabs(&self) -> usize {
-        self.titles.len().max(self.addresses.len())
+        self.tabs.len()
     }
 
     fn total_entries(&self) -> usize {
         self.titles.len().saturating_add(self.addresses.len())
+    }
+
+    fn has_tab(&self, tab_id: u64) -> bool {
+        self.tabs.contains(&tab_id)
+    }
+
+    fn clear_tabs(&mut self) {
+        self.tabs.clear();
     }
 }
 
@@ -1268,28 +1297,31 @@ impl CoalescedPageUpdates {
 /// until the next watchdog deadline.
 #[derive(Clone)]
 pub struct BrowserEventSender {
-    sender: Sender<BrowserEvent>,
+    sender: Sender<QueuedBrowserEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
     coalesced: Arc<Mutex<CoalescedPageUpdates>>,
-    page_sequence: Arc<AtomicU64>,
+    event_sequence: Arc<AtomicU64>,
 }
 
 impl BrowserEventSender {
-    pub fn new(sender: Sender<BrowserEvent>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn new(
+        sender: Sender<QueuedBrowserEvent>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         Self {
             sender,
             wake: Arc::new(wake),
             coalesced: Arc::new(Mutex::new(CoalescedPageUpdates::default())),
-            page_sequence: Arc::new(AtomicU64::new(0)),
+            event_sequence: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    fn next_page_sequence(&self) -> u64 {
+    fn next_sequence(&self) -> u64 {
         loop {
-            let current = self.page_sequence.load(Ordering::Relaxed);
+            let current = self.event_sequence.load(Ordering::Relaxed);
             let next = current.wrapping_add(1).max(1);
             if self
-                .page_sequence
+                .event_sequence
                 .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
@@ -1298,7 +1330,11 @@ impl BrowserEventSender {
         }
     }
 
-    fn send_through_channel(&self, event: BrowserEvent) -> Result<(), SendError<BrowserEvent>> {
+    fn send_through_channel(
+        &self,
+        event: BrowserEvent,
+        sequence: u64,
+    ) -> Result<(), SendError<BrowserEvent>> {
         // Lifecycle and callback-bearing events must never be dropped. Cosmetic
         // page-driven events are bounded once the backlog grows so a
         // misbehaving page cannot grow the UI queue without bound.
@@ -1307,7 +1343,9 @@ impl BrowserEventSender {
             tracing::debug!("Dropping page event while UI event backlog is full");
             return Ok(());
         }
-        self.sender.send(event)?;
+        self.sender
+            .send(QueuedBrowserEvent { sequence, event })
+            .map_err(|error| SendError(error.0.event))?;
         (self.wake)();
         Ok(())
     }
@@ -1323,8 +1361,13 @@ impl BrowserEventSender {
                 title,
                 sequence,
             } => {
-                if !state.titles.contains_key(&tab_id)
-                    && state.tracked_tabs() >= MAX_COALESCED_PAGE_TABS
+                if let Some((stored_sequence, _)) = state.titles.get(&tab_id) {
+                    // A concurrent sender allocated a newer sequence before
+                    // taking the lock; never let the older value overwrite it.
+                    if sequence < *stored_sequence {
+                        return Ok(());
+                    }
+                } else if !state.has_tab(tab_id) && state.tracked_tabs() >= MAX_COALESCED_PAGE_TABS
                 {
                     return Err(BrowserEvent::TitleChange {
                         tab_id,
@@ -1332,6 +1375,7 @@ impl BrowserEventSender {
                         sequence,
                     });
                 }
+                state.tabs.insert(tab_id);
                 state.titles.insert(tab_id, (sequence, title));
                 Ok(())
             }
@@ -1340,8 +1384,11 @@ impl BrowserEventSender {
                 url,
                 sequence,
             } => {
-                if !state.addresses.contains_key(&tab_id)
-                    && state.tracked_tabs() >= MAX_COALESCED_PAGE_TABS
+                if let Some((stored_sequence, _)) = state.addresses.get(&tab_id) {
+                    if sequence < *stored_sequence {
+                        return Ok(());
+                    }
+                } else if !state.has_tab(tab_id) && state.tracked_tabs() >= MAX_COALESCED_PAGE_TABS
                 {
                     return Err(BrowserEvent::AddressChange {
                         tab_id,
@@ -1349,6 +1396,7 @@ impl BrowserEventSender {
                         sequence,
                     });
                 }
+                state.tabs.insert(tab_id);
                 state.addresses.insert(tab_id, (sequence, url));
                 Ok(())
             }
@@ -1357,9 +1405,9 @@ impl BrowserEventSender {
     }
 
     pub fn send(&self, event: BrowserEvent) -> Result<(), SendError<BrowserEvent>> {
+        let sequence = self.next_sequence();
         match event {
             BrowserEvent::TitleChange { tab_id, title, .. } => {
-                let sequence = self.next_page_sequence();
                 let event = BrowserEvent::TitleChange {
                     tab_id,
                     title,
@@ -1370,11 +1418,10 @@ impl BrowserEventSender {
                         (self.wake)();
                         Ok(())
                     }
-                    Err(event) => self.send_through_channel(event),
+                    Err(event) => self.send_through_channel(event, sequence),
                 }
             }
             BrowserEvent::AddressChange { tab_id, url, .. } => {
-                let sequence = self.next_page_sequence();
                 let event = BrowserEvent::AddressChange {
                     tab_id,
                     url,
@@ -1385,40 +1432,50 @@ impl BrowserEventSender {
                         (self.wake)();
                         Ok(())
                     }
-                    Err(event) => self.send_through_channel(event),
+                    Err(event) => self.send_through_channel(event, sequence),
                 }
             }
-            other => self.send_through_channel(other),
+            other => self.send_through_channel(other, sequence),
         }
     }
 
-    /// Drain coalesced latest-value address/title updates in deterministic
-    /// order (addresses before titles so history/session state uses the final
-    /// committed URL). Called by the UI pump/tick on the main thread.
-    pub fn drain_coalesced_page_events(&self) -> Vec<BrowserEvent> {
+    /// Drain coalesced latest-value address/title updates as one
+    /// sequence-ordered stream across both kinds. Called by the UI
+    /// pump/tick on the main thread.
+    pub fn drain_coalesced_page_events(&self) -> Vec<QueuedBrowserEvent> {
         let mut state = match self.coalesced.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let mut addresses: Vec<(u64, (u64, String))> = state.addresses.drain().collect();
-        let mut titles: Vec<(u64, (u64, String))> = state.titles.drain().collect();
-        addresses.sort_by_key(|(tab_id, _)| *tab_id);
-        titles.sort_by_key(|(tab_id, _)| *tab_id);
-        let mut events = Vec::with_capacity(addresses.len() + titles.len());
-        for (tab_id, (sequence, url)) in addresses {
-            events.push(BrowserEvent::AddressChange {
-                tab_id,
-                url,
+        let mut events: Vec<QueuedBrowserEvent> = Vec::new();
+        for (tab_id, (sequence, url)) in state.addresses.drain() {
+            events.push(QueuedBrowserEvent {
                 sequence,
+                event: BrowserEvent::AddressChange {
+                    tab_id,
+                    url,
+                    sequence,
+                },
             });
         }
-        for (tab_id, (sequence, title)) in titles {
-            events.push(BrowserEvent::TitleChange {
-                tab_id,
-                title,
+        for (tab_id, (sequence, title)) in state.titles.drain() {
+            events.push(QueuedBrowserEvent {
                 sequence,
+                event: BrowserEvent::TitleChange {
+                    tab_id,
+                    title,
+                    sequence,
+                },
             });
         }
+        state.clear_tabs();
+        events.sort_by(|left, right| {
+            left.sequence.cmp(&right.sequence).then_with(|| {
+                left.event
+                    .matching_tab_id()
+                    .cmp(&right.event.matching_tab_id())
+            })
+        });
         events
     }
 
@@ -1427,6 +1484,15 @@ impl BrowserEventSender {
         match self.coalesced.lock() {
             Ok(guard) => guard.total_entries(),
             Err(poisoned) => poisoned.into_inner().total_entries(),
+        }
+    }
+}
+
+impl BrowserEvent {
+    fn matching_tab_id(&self) -> u64 {
+        match self {
+            Self::TitleChange { tab_id, .. } | Self::AddressChange { tab_id, .. } => *tab_id,
+            _ => 0,
         }
     }
 }

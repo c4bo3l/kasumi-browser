@@ -18,30 +18,7 @@ use crate::config::{
     create_private_dir_all_owned, validate_owned_chain, BrowserPreferences, Workspace,
     WorkspaceStorageMode,
 };
-
-/// Logical request-context identity. Every live browser resolves one bucket
-/// when it is spawned; live tabs keep that bucket even if preferences change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ContextBucket {
-    Shared,
-    Isolated(u64),
-    Private,
-    /// Dedicated on-disk isolated context for the built-in Banking workspace.
-    /// It lives at `<workspace_cache_root>/bank` and is cleared asynchronously
-    /// and removed when the Banking workspace closes or Kasumi exits.
-    Bank,
-}
-
-impl fmt::Display for ContextBucket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Shared => f.write_str("shared workspace context"),
-            Self::Isolated(id) => write!(f, "isolated workspace {id} context"),
-            Self::Private => f.write_str("private context"),
-            Self::Bank => f.write_str("banking workspace context"),
-        }
-    }
-}
+pub use crate::workspace::{BankClearStep, ContextBucket};
 
 /// Errors returned while resolving or creating workspace request contexts.
 /// Callers must fail closed instead of falling back to CEF's global context.
@@ -727,7 +704,7 @@ fn migrate_legacy_floor_and_report(
     }
 
     let destination_report = bank_failure_report_path(profile_root);
-    let destination_report_exists = match std::fs::symlink_metadata(&destination_report) {
+    let mut destination_report_exists = match std::fs::symlink_metadata(&destination_report) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return Err(WorkspaceContextError::LegacyLayout {
@@ -777,6 +754,9 @@ fn migrate_legacy_floor_and_report(
                         }
                     })?;
                     outcome.migrated_report = true;
+                    // The destination now exists: a second legacy report name
+                    // is a duplicate to remove, never overwrite the moved one.
+                    destination_report_exists = true;
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1067,54 +1047,6 @@ pub fn apply_banking_credential_lockdown<S: CredentialPreferenceSink>(
 // ---------------------------------------------------------------------------
 // Banking cleanup coordinator
 // ---------------------------------------------------------------------------
-
-/// Ordered asynchronous cleanup operations for the Banking context. The final
-/// local step removes the cache directory only after CEF callbacks complete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BankClearStep {
-    CloseAllConnections,
-    ClearHttpCache,
-    ClearHttpAuthCredentials,
-    ClearCertificateExceptions,
-    DeleteCookies,
-    FlushStore,
-    RemoveCacheDir,
-}
-
-impl BankClearStep {
-    pub const ALL: [Self; 7] = [
-        Self::CloseAllConnections,
-        Self::ClearHttpCache,
-        Self::ClearHttpAuthCredentials,
-        Self::ClearCertificateExceptions,
-        Self::DeleteCookies,
-        Self::FlushStore,
-        Self::RemoveCacheDir,
-    ];
-
-    pub fn is_cef_step(self) -> bool {
-        !matches!(self, Self::RemoveCacheDir)
-    }
-
-    pub fn index(self) -> u8 {
-        Self::ALL
-            .iter()
-            .position(|step| *step == self)
-            .map_or(u8::MAX, |index| index as u8)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::CloseAllConnections => "close all connections",
-            Self::ClearHttpCache => "clear HTTP cache",
-            Self::ClearHttpAuthCredentials => "clear HTTP auth credentials",
-            Self::ClearCertificateExceptions => "clear certificate exceptions",
-            Self::DeleteCookies => "delete cookies",
-            Self::FlushStore => "flush cookie store",
-            Self::RemoveCacheDir => "remove Banking cache directory",
-        }
-    }
-}
 
 pub const BANK_CLEAR_RETRY_BASE: Duration = Duration::from_secs(1);
 pub const BANK_CLEAR_RETRY_MAX: Duration = Duration::from_secs(30);
