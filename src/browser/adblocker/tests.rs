@@ -1,7 +1,8 @@
 use super::{
-    adblock_applies_to, create_adblock_engine, filter_list_candidates, filter_list_hash_matches,
-    load_filter_list_from_candidates, map_resource_type, read_filter_list_limited, route_open_url,
-    FirstPartyUrl, MAX_FILTER_LIST_BYTES, STARTER_RULES,
+    adblock_applies_to, banking_navigation_action, certificate_error_event, create_adblock_engine,
+    filter_list_candidates, filter_list_hash_matches, load_filter_list_from_candidates,
+    map_resource_type, read_filter_list_limited, route_open_url, upgrade_http_to_https,
+    BankingNavigationAction, FirstPartyUrl, MAX_FILTER_LIST_BYTES, STARTER_RULES,
 };
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
@@ -24,6 +25,64 @@ fn resource_types_map_to_adblock_names() {
     assert_eq!(map_resource_type(ResourceType::PING), "ping");
     assert_eq!(map_resource_type(ResourceType::WORKER), "other");
     assert_eq!(map_resource_type(ResourceType::SUB_RESOURCE), "other");
+}
+
+#[test]
+fn banking_navigation_upgrades_plain_http_only_in_banking_main_frames() {
+    assert_eq!(
+        banking_navigation_action(false, true, "http://example.com/login"),
+        BankingNavigationAction::Continue
+    );
+    assert_eq!(
+        banking_navigation_action(true, false, "http://example.com/login"),
+        BankingNavigationAction::Continue
+    );
+    assert_eq!(
+        banking_navigation_action(true, true, "https://example.com/login"),
+        BankingNavigationAction::Continue
+    );
+    assert_eq!(
+        banking_navigation_action(true, true, "http://Example.com:80/a?b=1"),
+        BankingNavigationAction::Upgrade("https://example.com/a?b=1".to_string())
+    );
+    assert_eq!(
+        banking_navigation_action(true, true, "http://[invalid"),
+        BankingNavigationAction::Block
+    );
+}
+
+#[test]
+fn upgrade_http_to_https_preserves_path_and_rejects_non_http() {
+    assert_eq!(
+        upgrade_http_to_https("http://bank.example/sign-in?next=1"),
+        Some("https://bank.example/sign-in?next=1".to_string())
+    );
+    assert_eq!(
+        upgrade_http_to_https("http://bank.example:8080/path"),
+        Some("https://bank.example:8080/path".to_string())
+    );
+    assert_eq!(upgrade_http_to_https("https://bank.example/"), None);
+    assert_eq!(upgrade_http_to_https("about:blank"), None);
+    assert_eq!(upgrade_http_to_https("not a url"), None);
+}
+
+#[test]
+fn certificate_error_event_only_blocks_banking_tabs() {
+    assert!(certificate_error_event(false, 7, "https://example.com", "reason").is_none());
+    let event = certificate_error_event(true, 7, "https://bank.example", "certificate error")
+        .expect("banking event");
+    match event {
+        crate::events::BrowserEvent::BankingConnectionBlocked {
+            tab_id,
+            url,
+            reason,
+        } => {
+            assert_eq!(tab_id, 7);
+            assert_eq!(url, "https://bank.example");
+            assert_eq!(reason, "certificate error");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
 }
 
 #[test]

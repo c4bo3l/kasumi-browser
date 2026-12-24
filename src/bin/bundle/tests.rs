@@ -1021,3 +1021,54 @@ fn workspace_profile_probe_guards_and_evidence_docs_couple_to_release() {
     assert!(agents.contains("Name the evidence level"));
     assert!(agents.contains("Rerun the whole-codebase gate after remediation"));
 }
+
+#[test]
+fn connection_safety_probe_docs_and_ci_couple_to_release() {
+    let probe = repo_file("scripts/verify-connection-safety.py");
+    for needle in [
+        "X25519MLKEM768",
+        "--endpoint",
+        "--groups",
+        "--cert-error-endpoint",
+        "--record",
+        "Negotiated TLS1.3 group:",
+        "Peer Temp Key:",
+        "openssl",
+    ] {
+        assert!(probe.contains(needle), "probe missing {needle:?}");
+    }
+    let tests = repo_file("scripts/test_verify_connection_safety.py");
+    for needle in [
+        "test_parse_negotiated_group_handles_pqc_and_classical_output",
+        "test_cli_failure_records_negotiated_group_and_writes_record",
+        "test_probe_certificate_error_requires_connection_and_error",
+    ] {
+        assert!(tests.contains(needle), "probe tests missing {needle:?}");
+    }
+    let docs = repo_file("docs/verification/connection-safety-runtime-check.md");
+    for needle in [
+        "X25519MLKEM768",
+        "Darwin x86_64",
+        "Windows",
+        "Linux",
+        "Unrun",
+        "owner-required",
+        "self-signed certificate",
+        "Banking",
+        "TLS 1.3",
+        "Not secure",
+    ] {
+        assert!(
+            docs.contains(needle),
+            "runtime checklist missing {needle:?}"
+        );
+    }
+    let ci = repo_file(".github/workflows/pr.yml");
+    assert!(ci.contains("test_verify_connection_safety.py"));
+    let readme = repo_file("README.md");
+    assert!(readme.contains("docs/verification/connection-safety-runtime-check.md"));
+    assert!(readme.contains("verify-connection-safety.py"));
+    let agents = repo_file("AGENTS.md");
+    assert!(agents.contains("PQC & connection safety"));
+    assert!(agents.contains("ssl-version-max"));
+}

@@ -79,7 +79,7 @@ Use these exact crate versions and release profile settings:
 ```toml
 [package]
 name = "kasumi-browser"
-version = "0.24.4"
+version = "0.25.0"
 edition = "2021"
 
 [lib]
@@ -190,6 +190,7 @@ kasumi-browser/
 ### 5.1 Chromium Memory & Bloat Switches (`src/app/flags.rs`)
 In `App::on_before_command_line_processing`, verify `process_type` is empty/`None` (main browser process only), then inject:
 - **Sandbox (INV-1):** `apply_sandbox_settings` sets `Settings.no_sandbox = 0` on every platform. Never add `no-sandbox`, `disable-gpu-sandbox`, or `in-process-gpu` switches, and never retry unsandboxed. Linux support is not available yet: `linux_sandbox::linux_support_gate()` stops every Linux browser-main launch after logging setup with a logged and persisted support-unavailable error before `cef::initialize()`; never bypass the gate. The deferred Linux groundwork runs the `linux_sandbox` preflight before `cef::initialize` and forces winit's X11/XWayland backend; packaged Linux staging enforces a `root:root` mode-`4755` `chrome-sandbox` beside `kasumi-browser`.
+- **PQC & connection safety (INV-7, INV-9, INV-10):** keep Chromium's hybrid post-quantum TLS key exchange enabled in every shipped build; never ship switches, values, or features that disable it (such as `post-quantum`, `mlkem`, `kyber`, or `ssl-version-max`). Native chrome shows HTTPS and TLS connection status; Banking upgrades or blocks plain-HTTP main-frame navigations and cancels certificate errors before credentials can load, while normal-workspace certificate handling stays unchanged.
 - **Process Consolidation:**
   - `process-per-site` (shares 1 V8/Blink renderer process across tabs from the same domain)
   - `renderer-process-limit=6` (hard cap on concurrent renderer processes)

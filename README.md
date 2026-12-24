@@ -4,7 +4,7 @@ A low-memory, daily-driver desktop browser written in Rust and powered by CEF (`
 
 Repository: [github.com/c4bo3l/kasumi-browser](https://github.com/c4bo3l/kasumi-browser) · [Roadmap](ROADMAP.md) · [Release notes](RELEASE_NOTES.md) · [PR checks](https://github.com/c4bo3l/kasumi-browser/actions/workflows/pr.yml)
 
-Current version: **0.24.4**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
+Current version: **0.25.0**. Version bumps land in release PRs and become official at merge, as required by [AGENTS.md](AGENTS.md).
 
 > **Platform availability:** Kasumi currently supports **macOS and Windows**. **Linux support is not available yet** and is deferred to a future release; Linux builds exit nonzero with a clear support-unavailable error before CEF initializes or any UI loop starts.
 
@@ -58,6 +58,7 @@ Current version: **0.24.4**. Version bumps land in release PRs and become offici
 - **Incognito:** a reserved private workspace with a lazily created ephemeral CEF request context (`persist_session_cookies = 0`, empty cache path) that is unaffected by Shared/Isolated workspace settings and dropped once private tabs and transfers finish. Private tabs never write history, session, bookmarks, downloads, or site permissions to SQLite, and camera/microphone decisions stay in memory only.
 - **Banking:** a reserved built-in temporary workspace with its own isolated on-disk context at `<data_dir>/cache/bank`, credential save/autofill lock-down, and no Banking workspaces, session tabs, history, bookmarks, downloads, or site-permission decisions written to the app SQLite database (app-database memory-only; its dedicated Chromium profile remains on disk only until close/exit cleanup removes it), plus asynchronous clear-on-close/exit with startup residue purge and failure reporting; normal workspaces cannot opt into Banking behavior.
 - **Aggressive tab hibernation:** idle tabs are fully closed at the CEF `BrowserHost` level, with a configurable timeout, shortened timeout under high RAM pressure, and immediate hibernation of background tabs under critical pressure. Restored sessions reopen only the active tab live.
+- **Connection safety:** the native URL bar shows an HTTPS lock with a tooltip naming the TLS version (or a not-secure indicator on plain HTTP). The Banking workspace upgrades or blocks plain-HTTP main-frame navigations and cancels certificate errors before credentials can load. Chromium's hybrid post-quantum key exchange (X25519MLKEM768) stays enabled by default, with launch-switch guards against disabling it.
 - **Network-level blocking:** `adblock-rust` cancels ad and tracker subresource requests before Blink downloads or compiles them. Built-in starter rules work out of the box; optional EasyList/EasyPrivacy files can be added locally.
 - **Process consolidation:** Chromium switches enforce process-per-site and a renderer-process cap, with background networking and telemetry services disabled.
 - **WebRTC permissions:** native camera, microphone, and desktop audio/video prompts with per-origin decisions remembered for normal spaces. `getDisplayMedia` opens Kasumi's own display/window picker and passes the exact selected source to Chromium, with a video-only retry when macOS denies system audio.
@@ -305,7 +306,10 @@ signtool verify /pa /v "target\kasumi-browser-$version-setup.exe"
 cargo fmt --all -- --check
 cargo test --all-targets
 python3 scripts/verify-workspace-profiles.py   # seeded macOS dev probe: Shared + two Isolated profiles, cookie/localStorage + HTTP disk-cache isolation across 6 launches (see docs/verification/workspace-banking-runtime-check.md)
+python3 scripts/verify-connection-safety.py --endpoint cloudflare.com:443 --cert-error-endpoint self-signed.badssl.com:443   # PQC X25519MLKEM768 + certificate-error endpoint smoke
+python3 scripts/verify-connection-safety.py --endpoint cloudflare.com:443 --groups X25519   # expected failure: records negotiated group X25519
 python3 -m unittest discover -s scripts -p 'test_verify_cef_runtime.py' -v
+python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v
 cargo build --release
 make bundle
 codesign --verify --deep --strict target/bundle/kasumi-browser.app
@@ -327,7 +331,7 @@ CI runs the same checks, including a single `cargo test --all-targets` build, on
 
 ## Known issues
 
-Windows native child-view, tooltip, download, bookmark, history-manager, media-permission, website-notification, find-in-page, printing, and browser-import flows still need hands-on verification. **Linux support is not available yet** and is deferred to a future release; existing Linux launch paths and Linux verification flows (including Linux printing with real CUPS destinations via the CEF `PrintHandler`, native print panel, and `lp`/`lpstat` spooling) remain blocked behind the launch gate. Browser import needs confirmation against real Chrome, Edge, Firefox, and Safari profiles; Safari history is intentionally unsupported. Workspace/Banking owner-required runtime items (interactive Banking checklist 1–8, private-space restart row 10, Windows runtime profile checks, and live CEF handler-callback wiring) remain explicitly unrun/owner-required in [docs/verification/workspace-banking-runtime-check.md](docs/verification/workspace-banking-runtime-check.md); the v0.24.4 macOS seeded real-CEF probe passes Shared + two Isolated profiles across 6 launches for cookie/localStorage and HTTP disk-cache persistence/isolation.
+Windows native child-view, tooltip, download, bookmark, history-manager, media-permission, website-notification, find-in-page, printing, and browser-import flows still need hands-on verification. **Linux support is not available yet** and is deferred to a future release; existing Linux launch paths and Linux verification flows (including Linux printing with real CUPS destinations via the CEF `PrintHandler`, native print panel, and `lp`/`lpstat` spooling) remain blocked behind the launch gate. Browser import needs confirmation against real Chrome, Edge, Firefox, and Safari profiles; Safari history is intentionally unsupported. Workspace/Banking owner-required runtime items (interactive Banking checklist 1–8, private-space restart row 10, Windows runtime profile checks, and live CEF handler-callback wiring) remain explicitly unrun/owner-required in [docs/verification/workspace-banking-runtime-check.md](docs/verification/workspace-banking-runtime-check.md); the v0.24.4 macOS seeded real-CEF probe passes Shared + two Isolated profiles across 6 launches for cookie/localStorage and HTTP disk-cache persistence/isolation. Connection-safety runtime items (live Banking HTTP upgrade and certificate-error cancellation, live native URL-bar status inspection, Windows/Linux smoke runs) remain explicitly unrun/owner-required in [docs/verification/connection-safety-runtime-check.md](docs/verification/connection-safety-runtime-check.md); the macOS endpoint probe passes X25519MLKEM768 negotiation and the certificate-error endpoint check.
 
 ## Adblock filter lists
 

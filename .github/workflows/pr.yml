@@ -109,6 +109,7 @@ jobs:
           fi
           "$py" -m unittest discover -s scripts -p 'test_verify_cef_runtime.py' -v
           "$py" -m unittest discover -s scripts -p 'test_verify_workspace_profiles.py' -v
+          "$py" -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v
 
       - name: Build Linux release and stage sandboxed layout
         if: ${{ matrix.linux }}
