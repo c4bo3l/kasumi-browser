@@ -64,6 +64,12 @@ Every single commit must honor three non-negotiable engineering goals:
 - After implementation and/or fixing review findings, do not commit or push anything until the user tests the result and explicitly tells you to commit.
 - Once the user approves the tested result, commit the ticket work on its branch and follow the versioning and PR rules in sections 2.3 and 2.4.
 
+### 2.6 Process Guardrails (MANDATORY)
+- **Settle semantics before approval and write them back:** Requirements negotiated during planning or mid-build (for example Shared-default opt-in workspace isolation or Banking last-tab close semantics) MUST be written back into the owning epic/story/requirement text in the same batch, with an ADR for any reversed assumption.
+- **Scope HITL-discovered fixes:** A fix discovered during user testing MUST land on its own ticket/branch or be recorded explicitly in the plan-change log; never commit unrelated incidental fixes silently on another ticket.
+- **Name the evidence level:** Before closing an isolation, persistence, security, or cleanup gate, state the required evidence level for the specific claim and record it. Real-CEF/runtime probes or recorded manual checklist results are required for runtime behavior claims; synthetic, fake-backed, or source-string tests alone MUST NOT be recorded as runtime verification. Unrun checks stay explicitly unrun/owner-required.
+- **Rerun the whole-codebase gate after remediation:** After remediation commits, rerun the whole-codebase `bmad-review` + `security-audit` gate and record source-only versus runtime-validated outcomes; never fabricate validation for items the environment cannot observe.
+
 ---
 
 ## 3. Canonical `Cargo.toml`
@@ -73,7 +79,7 @@ Use these exact crate versions and release profile settings:
 ```toml
 [package]
 name = "kasumi-browser"
-version = "0.24.2"
+version = "0.24.3"
 edition = "2021"
 
 [lib]

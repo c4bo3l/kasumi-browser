@@ -179,6 +179,9 @@ fn windows_staging_script_stages_bootstrap_beside_client_dll_and_fails_closed() 
     assert!(script.contains(
         "for required in kasumi-browser.exe kasumi-browser.dll libcef.dll chrome_elf.dll; do"
     ));
+    assert!(script.contains("--platform windows-x86_64 --root \"$STAGING_DIR\" --staging"));
+    assert!(script.contains("LOCALE_LIST"));
+    assert!(script.contains("could not enumerate CEF locales directory"));
 
     // CEF's bootstrap carries an embedded manifest; no external manifest is
     // copied or required.
@@ -218,6 +221,7 @@ fn windows_build_and_ci_wire_lib_tests_and_sandbox_staging() {
     assert!(ci.contains("\"$staging_dir/kasumi-browser.exe\""));
     assert!(ci.contains("\"$staging_dir/kasumi-browser.dll\""));
     assert!(ci.contains("RunWinMain"));
+    assert!(ci.contains("test_verify_cef_runtime.py"));
     assert!(ci.contains("\"$staging_dir/kasumi-browser.dll\"") && ci.contains("VCRUNTIME"));
     assert!(!ci.contains("VCRUNTIME\" \"$release_dir/kasumi-browser.exe\""));
 }
@@ -967,4 +971,39 @@ fn bundled_cef_framework_verification_rejects_symlinked_ancestor() {
         verify_framework_manifest(&framework, &manifest).expect_err("ancestor symlink rejected");
     assert!(error.contains("symlink"), "{error}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn workspace_profile_probe_guards_and_evidence_docs_couple_to_release() {
+    let probe = repo_file("scripts/verify-workspace-profiles.py");
+    assert!(probe.contains("--allow-non-macos"));
+    assert!(probe.contains("does not contain the debug-only KASUMI_DATA_DIR override"));
+    assert!(probe.contains("assert_absent"));
+    assert!(probe.contains("cache/workspace-2"));
+    assert!(probe.contains("after_cookie"));
+    assert!(probe.contains("before_storage"));
+    assert!(probe.contains("KASUMI_PROBE_EXIT_FILE"));
+    assert!(probe.contains("process.returncode != 0"));
+    let docs = repo_file("docs/verification/workspace-banking-runtime-check.md");
+    for needle in [
+        "cookie",
+        "localStorage",
+        "Unrun",
+        "owner-required",
+        "Windows",
+        "Linux",
+        "Cannot create profile at path",
+        "cache/shared",
+        "cache/workspace-2",
+    ] {
+        assert!(
+            docs.contains(needle),
+            "runtime checklist missing {needle:?}"
+        );
+    }
+    let agents = repo_file("AGENTS.md");
+    assert!(agents.contains("### 2.6 Process Guardrails"));
+    assert!(agents.contains("Settle semantics before approval"));
+    assert!(agents.contains("Name the evidence level"));
+    assert!(agents.contains("Rerun the whole-codebase gate after remediation"));
 }

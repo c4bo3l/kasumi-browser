@@ -39,7 +39,7 @@ fn browser_event_sender_wakes_after_successful_sends_only() {
         .send(BrowserEvent::RequestBlocked { tab_id: 3 })
         .expect("send event");
     assert!(matches!(
-        rx.try_recv(),
+        rx.try_recv().map(|queued| queued.event),
         Ok(BrowserEvent::RequestBlocked { tab_id: 3 })
     ));
     assert_eq!(wake_count.load(Ordering::SeqCst), 1);
@@ -210,7 +210,7 @@ fn browser_event_sender_delivers_bursts_without_dropping() {
             .expect("event must be enqueued");
     }
     for index in 0..count {
-        match rx.try_recv() {
+        match rx.try_recv().map(|queued| queued.event) {
             Ok(BrowserEvent::RequestBlocked { tab_id }) => assert_eq!(tab_id, index as u64),
             other => panic!("unexpected event or drop: {other:?}"),
         }
@@ -315,14 +315,14 @@ fn page_event_backlog_caps_only_cosmetic_events() {
     assert_eq!(sender.coalesced_len(), 2);
     let drained = sender.drain_coalesced_page_events();
     assert_eq!(drained.len(), 2);
-    match &drained[0] {
+    match &drained[0].event {
         BrowserEvent::AddressChange { tab_id, url, .. } => {
             assert_eq!(*tab_id, 7);
             assert_eq!(url, "https://final.example/");
         }
         other => panic!("expected address event, got {other:?}"),
     }
-    match &drained[1] {
+    match &drained[1].event {
         BrowserEvent::TitleChange { tab_id, title, .. } => {
             assert_eq!(*tab_id, 7);
             assert_eq!(title, "Final");
@@ -368,7 +368,7 @@ fn coalescing_slots_are_bounded_and_overflow_falls_back_to_channel() {
         .expect("overflow event sent through channel");
     assert_eq!(rx.len(), 1);
     assert!(matches!(
-        rx.try_recv(),
+        rx.try_recv().map(|queued| queued.event),
         Ok(BrowserEvent::AddressChange {
             tab_id: 999_999,
             ..
@@ -377,8 +377,8 @@ fn coalescing_slots_are_bounded_and_overflow_falls_back_to_channel() {
     let drained = sender.drain_coalesced_page_events();
     assert_eq!(drained.len(), super::MAX_COALESCED_PAGE_TABS);
     assert!(matches!(
-        drained.iter().find(|event| matches!(event, BrowserEvent::AddressChange { tab_id: 0, .. })),
-        Some(BrowserEvent::AddressChange { url, .. }) if url == "https://example.com/updated"
+        drained.iter().find(|queued| matches!(queued.event, BrowserEvent::AddressChange { tab_id: 0, .. })),
+        Some(queued) if matches!(&queued.event, BrowserEvent::AddressChange { url, .. } if url == "https://example.com/updated")
     ));
 }
 
@@ -403,7 +403,7 @@ fn devtools_events_and_actions_debug_without_browser_handles() {
 #[test]
 fn banking_events_and_action_carry_cleanup_and_startup_state() {
     use super::UiAction;
-    use crate::browser::workspace_context::BankClearStep;
+    use crate::workspace::BankClearStep;
 
     let action = UiAction::NewBankingWorkspace;
     assert_eq!(action.clone(), action);
@@ -439,4 +439,114 @@ fn banking_events_and_action_carry_cleanup_and_startup_state() {
         let _ = format!("{event:?}");
         assert_eq!(format!("{cloned:?}"), format!("{event:?}"));
     }
+}
+
+#[test]
+fn coalesced_drain_preserves_mixed_address_title_sequence_order() {
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let sender = BrowserEventSender::new(tx, || {});
+    // Title is emitted before address; draining must keep sender sequence
+    // order instead of forcing addresses ahead of newer/older titles.
+    sender
+        .send(BrowserEvent::TitleChange {
+            tab_id: 7,
+            title: "Old Title".to_string(),
+            sequence: 0,
+        })
+        .expect("queue title");
+    sender
+        .send(BrowserEvent::AddressChange {
+            tab_id: 7,
+            url: "https://example.com/final".to_string(),
+            sequence: 0,
+        })
+        .expect("queue address");
+    sender
+        .send(BrowserEvent::TitleChange {
+            tab_id: 7,
+            title: "New Title".to_string(),
+            sequence: 0,
+        })
+        .expect("update title");
+    let drained = sender.drain_coalesced_page_events();
+    assert_eq!(drained.len(), 2);
+    let sequences: Vec<u64> = drained.iter().map(|queued| queued.sequence).collect();
+    assert!(sequences[0] < sequences[1]);
+    assert!(matches!(
+        &drained[0].event,
+        BrowserEvent::AddressChange { tab_id: 7, url, .. } if url == "https://example.com/final"
+    ));
+    assert!(matches!(
+        &drained[1].event,
+        BrowserEvent::TitleChange { tab_id: 7, title, .. } if title == "New Title"
+    ));
+}
+
+#[test]
+fn older_coalesced_sequence_cannot_overwrite_newer_entry() {
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let sender = BrowserEventSender::new(tx, || {});
+    // Simulate two concurrent senders: the sequence-2 insert takes the lock
+    // first, then the older sequence-1 insert arrives.
+    sender
+        .coalesce_or_return(BrowserEvent::AddressChange {
+            tab_id: 9,
+            url: "https://newer.example/".to_string(),
+            sequence: 2,
+        })
+        .expect("newer coalesced insert");
+    sender
+        .coalesce_or_return(BrowserEvent::AddressChange {
+            tab_id: 9,
+            url: "https://older.example/".to_string(),
+            sequence: 1,
+        })
+        .expect("older coalesced insert accepted as stale");
+    let drained = sender.drain_coalesced_page_events();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].sequence, 2);
+    assert!(matches!(
+        &drained[0].event,
+        BrowserEvent::AddressChange { url, .. } if url == "https://newer.example/"
+    ));
+}
+
+#[test]
+fn coalescing_cap_tracks_distinct_tab_union_across_kinds() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let sender = BrowserEventSender::new(tx, || {});
+    let max_tabs = super::MAX_COALESCED_PAGE_TABS as u64;
+    for tab_id in 0..max_tabs {
+        sender
+            .send(BrowserEvent::AddressChange {
+                tab_id,
+                url: format!("https://example.com/{tab_id}"),
+                sequence: 0,
+            })
+            .expect("fill address slots");
+    }
+    // Adding a title for an already-tracked tab fits in the same distinct-tab
+    // union instead of being rejected by a doubled entry count.
+    for tab_id in 0..max_tabs {
+        sender
+            .send(BrowserEvent::TitleChange {
+                tab_id,
+                title: format!("Tab {tab_id}"),
+                sequence: 0,
+            })
+            .expect("title for tracked tab");
+    }
+    assert_eq!(sender.coalesced_len(), 2 * super::MAX_COALESCED_PAGE_TABS);
+    // A new distinct tab beyond the union cap falls back to the channel in
+    // either kind rather than growing either map beyond the bound.
+    sender
+        .send(BrowserEvent::TitleChange {
+            tab_id: max_tabs + 5,
+            title: "Overflow".to_string(),
+            sequence: 0,
+        })
+        .expect("overflow title falls back to channel");
+    assert_eq!(rx.len(), 1);
+    let drained = sender.drain_coalesced_page_events();
+    assert_eq!(drained.len(), 2 * super::MAX_COALESCED_PAGE_TABS);
 }

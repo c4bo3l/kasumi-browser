@@ -98,6 +98,18 @@ jobs:
         if: ${{ !matrix.installer }}
         run: cargo test --all-targets
 
+      - name: Run CEF runtime verifier tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            py=python3
+          else
+            py=python
+          fi
+          "$py" -m unittest discover -s scripts -p 'test_verify_cef_runtime.py' -v
+          "$py" -m unittest discover -s scripts -p 'test_verify_workspace_profiles.py' -v
+
       - name: Build Linux release and stage sandboxed layout
         if: ${{ matrix.linux }}
         shell: bash

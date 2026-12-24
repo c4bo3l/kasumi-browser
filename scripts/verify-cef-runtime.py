@@ -379,8 +379,34 @@ def resolve_expected_paths(
     raise AssertionError("unreachable")
 
 
-def verify_platform(root: Path, platform: str) -> int:
+def verify_platform(root: Path, platform: str, *, staging: bool = False) -> int:
     entries = load_manifest(platform)
+    verified_count = len(entries)
+    if staging:
+        if platform != "windows-x86_64":
+            _fail("--staging is only supported for windows-x86_64")
+        # Windows staging renames CEF's bootstrap.exe to kasumi-browser.exe and
+        # embeds Kasumi's icon into it, so its digest intentionally differs from
+        # the pinned bootstrap. Verify the renamed artifact is present and a
+        # regular non-symlink file, then re-hash every remaining pinned CEF
+        # runtime/locale file in the staging directory.
+        staged_bootstrap = root / "kasumi-browser.exe"
+        try:
+            bootstrap_metadata = os.lstat(staged_bootstrap)
+        except OSError as error:
+            _fail(f"missing staged Windows bootstrap executable {staged_bootstrap}: {error}")
+        if stat.S_ISLNK(bootstrap_metadata.st_mode) or not stat.S_ISREG(
+            bootstrap_metadata.st_mode
+        ):
+            _fail(f"refusing symlink or non-regular staged bootstrap: {staged_bootstrap}")
+        if bootstrap_metadata.st_size == 0:
+            _fail(f"empty staged Windows bootstrap executable {staged_bootstrap}")
+        entries = [
+            (parts, digest)
+            for parts, digest in entries
+            if parts != ("bootstrap.exe",)
+        ]
+        verified_count = len(entries)
     expected = resolve_expected_paths(root, platform, entries)
     for parts, expected_digest in entries:
         path = expected[parts]
@@ -395,7 +421,7 @@ def verify_platform(root: Path, platform: str) -> int:
                 f"CEF runtime file {'/'.join(parts)} SHA-256 {actual} "
                 f"does not match pinned {expected_digest}"
             )
-    return len(entries)
+    return verified_count
 
 
 def generate_manifest(platform: str, root: Path) -> list[str]:
@@ -428,6 +454,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="print sorted manifest entries for the supplied CEF framework tree",
     )
+    parser.add_argument(
+        "--staging",
+        action="store_true",
+        help="verify a staged Windows layout with a renamed/icon-patched bootstrap",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -435,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
             for line in generate_manifest(args.platform, args.root):
                 print(line)
             return 0
-        count = verify_platform(args.root, args.platform)
+        count = verify_platform(args.root, args.platform, staging=args.staging)
     except VerifyError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

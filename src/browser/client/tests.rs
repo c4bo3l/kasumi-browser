@@ -2,13 +2,18 @@ use super::download_target_path;
 use super::media_permissions_for_prompt_types;
 use super::new_tab_disposition;
 use super::{
+    bridge_token_matches, console_source_matches_main, desktop_capture_frame_allowed,
+    handle_internal_console_message, rotate_load_bridge_token, validate_popup_url,
+};
+use super::{
     browser_shortcut, browser_shortcut_from_char, trusted_notification_origin, ConsoleRateLimiter,
     CONSOLE_EVENTS_PER_SECOND,
 };
-use super::{console_source_matches_main, desktop_capture_frame_allowed, validate_popup_url};
+use crate::events::{BrowserEvent, BrowserEventSender};
 use crate::events::{BrowserShortcut, MediaAccessPermissions};
 use cef::{PermissionRequestTypes, WindowOpenDisposition};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
 fn chrome_runtime_prompt_types_map_to_media_permissions() {
@@ -438,4 +443,188 @@ fn web_view_ignores_repeats_and_unrelated_modifiers() {
     // native event monitor routes it through graceful winit shutdown.
     assert_eq!(browser_shortcut(true, 0x51, 128), None);
     assert_eq!(browser_shortcut_from_char(true, 'q' as u16, 128), None);
+}
+
+fn console_sender() -> (
+    BrowserEventSender,
+    crossbeam_channel::Receiver<crate::events::QueuedBrowserEvent>,
+) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    (BrowserEventSender::new(tx, || {}), rx)
+}
+
+#[test]
+fn bridge_tokens_rotate_per_load_and_reject_zero_or_stale_values() {
+    let shared = AtomicU64::new(0);
+    assert!(!bridge_token_matches(0, 0));
+    assert!(!bridge_token_matches(0, 7));
+    let first = rotate_load_bridge_token(&shared);
+    assert!(first != 0);
+    assert_eq!(shared.load(Ordering::Acquire), first);
+    assert!(bridge_token_matches(first, first));
+    assert!(!bridge_token_matches(first, first.wrapping_add(1)));
+    let second = rotate_load_bridge_token(&shared);
+    assert!(second != 0 && second != first);
+    assert_eq!(shared.load(Ordering::Acquire), second);
+    assert!(bridge_token_matches(second, second));
+    assert!(!bridge_token_matches(second, first), "stale token rejected");
+}
+
+#[test]
+fn internal_console_handler_rejects_uninstalled_mismatched_and_stale_tokens() {
+    let (sender, rx) = console_sender();
+    let main = "https://chat.example/room";
+    let find_with = |token: u64| {
+        format!(
+            "__KASUMI_FIND_RESULT__:{{\"requestId\":7,\"auth\":99,\"bridgeToken\":{token},\"count\":2,\"activeOrdinal\":1,\"snippets\":[],\"error\":\"\",\"cleared\":false}}"
+        )
+    };
+    // Ordinary page logging is not an internal message.
+    assert_eq!(
+        handle_internal_console_message("hello page", main, main, 3, 77, &sender),
+        None
+    );
+    // No load token installed yet (token == 0): reject even a well-formed payload.
+    assert_eq!(
+        handle_internal_console_message(&find_with(77), main, main, 3, 0, &sender),
+        Some(1)
+    );
+    // Mismatched token is rejected.
+    assert_eq!(
+        handle_internal_console_message(&find_with(78), main, main, 3, 77, &sender),
+        Some(1)
+    );
+    // Cross-origin / subframe source is rejected before dispatch.
+    assert_eq!(
+        handle_internal_console_message(
+            &find_with(77),
+            main,
+            "https://evil.example/",
+            3,
+            77,
+            &sender
+        ),
+        Some(1)
+    );
+    // Old token after rotation is rejected, new token dispatches.
+    let rotated = AtomicU64::new(77);
+    let new_token = rotate_load_bridge_token(&rotated);
+    assert_eq!(
+        handle_internal_console_message(
+            &find_with(77),
+            main,
+            main,
+            3,
+            rotated.load(Ordering::Acquire),
+            &sender
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        handle_internal_console_message(
+            &find_with(new_token),
+            main,
+            main,
+            3,
+            rotated.load(Ordering::Acquire),
+            &sender
+        ),
+        Some(1)
+    );
+    match rx.try_recv().map(|queued| queued.event) {
+        Ok(BrowserEvent::FindResultRich {
+            tab_id,
+            request_id,
+            auth,
+            count,
+            active_ordinal,
+            cleared,
+            ..
+        }) => {
+            assert_eq!(
+                (tab_id, request_id, auth, count, active_ordinal, cleared),
+                (3, 7, 99, 2, 1, false)
+            );
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "rejected payloads must not emit events"
+    );
+}
+
+#[test]
+fn internal_console_handler_dispatches_notification_and_display_payloads_only_with_current_token() {
+    let (sender, rx) = console_sender();
+    let main = "https://chat.example/";
+    let token = 4242u64;
+    let permission = format!(
+        "__KASUMI_NOTIFICATION_PERMISSION__:{{\"token\":\"ntok\",\"origin\":\"https://spoof.example\",\"bridgeToken\":{token}}}"
+    );
+    assert_eq!(
+        handle_internal_console_message(&permission, main, main, 5, token, &sender),
+        Some(1)
+    );
+    let show = format!(
+        "__KASUMI_NOTIFICATION_SHOW__:{{\"id\":\"kn-1\",\"title\":\"Hi\",\"body\":\"Body\",\"tag\":\"\",\"origin\":\"https://spoof.example\",\"bridgeToken\":{token}}}"
+    );
+    assert_eq!(
+        handle_internal_console_message(&show, main, main, 5, token, &sender),
+        Some(1)
+    );
+    let ack = format!(
+        "__KASUMI_DISPLAY_MEDIA_ACK__:{{\"token\":\"kdm-1\",\"deviceId\":\"screen:1:0\",\"audioRequested\":true,\"bridgeToken\":{token}}}"
+    );
+    assert_eq!(
+        handle_internal_console_message(&ack, main, main, 5, token, &sender),
+        Some(1)
+    );
+    let wrong = format!(
+        "__KASUMI_DISPLAY_MEDIA_REQUEST__:{{\"token\":\"kdm-2\",\"bridgeToken\":{}}}",
+        token + 1
+    );
+    assert_eq!(
+        handle_internal_console_message(&wrong, main, main, 5, token, &sender),
+        Some(1)
+    );
+    match rx.try_recv().map(|queued| queued.event) {
+        Ok(BrowserEvent::NotificationPermissionRequested {
+            tab_id,
+            origin,
+            token,
+            ..
+        }) => {
+            assert_eq!(tab_id, 5);
+            assert_eq!(origin, "https://chat.example");
+            assert_eq!(token, "ntok");
+        }
+        other => panic!("unexpected permission event: {other:?}"),
+    }
+    match rx.try_recv().map(|queued| queued.event) {
+        Ok(BrowserEvent::WebNotificationShown(notification)) => {
+            assert_eq!(notification.id, "kn-1");
+            assert_eq!(notification.origin, "https://chat.example");
+            assert_eq!(notification.title, "Hi");
+        }
+        other => panic!("unexpected show event: {other:?}"),
+    }
+    match rx.try_recv().map(|queued| queued.event) {
+        Ok(BrowserEvent::DisplayMediaPickerAcknowledged {
+            tab_id,
+            token,
+            device_id,
+            audio_requested,
+        }) => {
+            assert_eq!(tab_id, 5);
+            assert_eq!(token, "kdm-1");
+            assert_eq!(device_id.as_deref(), Some("screen:1:0"));
+            assert!(audio_requested);
+        }
+        other => panic!("unexpected ack event: {other:?}"),
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "mismatched payload must not emit events"
+    );
 }

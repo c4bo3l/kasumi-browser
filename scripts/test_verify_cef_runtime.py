@@ -354,6 +354,121 @@ class VerifierNegativeTests(unittest.TestCase):
             self.assertEqual(len({line.split("|", 2)[2] for line in lines}), len(MACOS_FILES))
             relative_paths = [line.split("|", 2)[2] for line in lines]
             self.assertEqual(relative_paths, sorted(relative_paths))
+            expected = sorted(manifest_lines("macos-x86_64", MACOS_FILES))
+            self.assertEqual(sorted(lines), expected)
+
+    def test_mutated_macos_manifest_digest_fails_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            lines = standard_manifest_lines()
+            mutated = []
+            for line in lines:
+                if line.startswith("macos-x86_64|") and "|Resources/icudtl.dat" in line:
+                    _, _, rel = line.split("|", 2)
+                    mutated.append(f"macos-x86_64|{'0' * 64}|{rel}")
+                else:
+                    mutated.append(line)
+            self.assertNotEqual(lines, mutated)
+            repo = setup_verifier_repo(temp_path, mutated)
+            root = temp_path / "framework"
+            write_files(root, MACOS_FILES)
+            result = run_verifier(repo, "macos-x86_64", root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match pinned", result.stderr)
+
+    def test_staging_verifier_allows_renamed_patched_bootstrap_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            repo = setup_verifier_repo(temp_path)
+            staging = temp_path / "staging"
+            write_files(staging, WINDOWS_FILES)
+            # Rename bootstrap to the staged application name, change its bytes
+            # (icon patch), and add out-of-manifest app artifacts.
+            (staging / "bootstrap.exe").rename(staging / "kasumi-browser.exe")
+            (staging / "kasumi-browser.exe").write_bytes(b"patched-bootstrap")
+            write_files(
+                staging,
+                {
+                    "kasumi-browser.dll": b"client",
+                    "assets/icons/windows/kasumi-browser.ico": b"icon",
+                },
+            )
+            result = run_verifier(repo, "windows-x86_64", staging, "--staging")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(
+                f"Verified {len(WINDOWS_FILES) - 1} pinned CEF runtime file(s)",
+                result.stdout,
+            )
+
+            # A tampered pinned staging file still fails.
+            (staging / "libcef.dll").write_bytes(b"tampered")
+            result = run_verifier(repo, "windows-x86_64", staging, "--staging")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match pinned", result.stderr)
+
+            # A symlinked renamed bootstrap is refused.
+            staging2 = temp_path / "staging2"
+            write_files(staging2, WINDOWS_FILES)
+            (staging2 / "bootstrap.exe").unlink()
+            outside = temp_path / "outside.exe"
+            outside.write_bytes(b"patched")
+            self.make_symlink(outside, staging2 / "kasumi-browser.exe")
+            result = run_verifier(repo, "windows-x86_64", staging2, "--staging")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("symlink", result.stderr.lower())
+
+
+def find_pinned_macos_framework() -> Path | None:
+    """Locate the pinned macOS CEF framework from supported locations.
+
+    CEF_PATH may point at a distribution/version root, the repo-local .cef tree
+    may exist from a local config, or cef-dll-sys may have extracted the binary
+    under target/.../build/cef-dll-sys*/out/cef_macos_x86_64 during CI builds.
+    """
+    candidates: list[Path] = []
+
+    def add_root(root: Path) -> None:
+        if not root.exists():
+            return
+        for pattern in (
+            MACOS_FRAMEWORK,
+            f"*/{MACOS_FRAMEWORK}",
+            f"*/cef_macos_x86_64/{MACOS_FRAMEWORK}",
+            f"cef_macos_x86_64/{MACOS_FRAMEWORK}",
+        ):
+            try:
+                candidates.extend(sorted(root.glob(pattern)))
+            except OSError:
+                continue
+
+    cef_path = os.environ.get("CEF_PATH")
+    if cef_path:
+        add_root(Path(cef_path))
+    add_root(REPO / ".cef")
+    add_root(REPO / ".cef" / "cef_macos_x86_64")
+
+    target_root = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    if not target_root.is_absolute():
+        target_root = REPO / target_root
+    for build_prefix in ("build", "*/build", "*/*/build"):
+        for cef_out in (
+            "cef-dll-sys-*/out/cef_macos_x86_64",
+            "cef-dll-sys/*/out/cef_macos_x86_64",
+        ):
+            try:
+                candidates.extend(
+                    sorted(
+                        target_root.glob(
+                            f"{build_prefix}/{cef_out}/{MACOS_FRAMEWORK}"
+                        )
+                    )
+                )
+            except OSError:
+                continue
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
 
 
 class RepoManifestTests(unittest.TestCase):
@@ -361,30 +476,70 @@ class RepoManifestTests(unittest.TestCase):
         lines = (REPO / "assets" / "cef-runtime.sha256").read_text(
             encoding="utf-8"
         ).splitlines()
-        macos_paths = {
-            line.split("|", 2)[2]
-            for line in lines
-            if line.startswith("macos-x86_64|")
-        }
+        macos_lines = [line for line in lines if line.startswith("macos-x86_64|")]
+        macos_paths = {line.split("|", 2)[2] for line in macos_lines}
         self.assertEqual(len(macos_paths), 233)
-        pinned = (
-            REPO
-            / ".cef"
-            / "cef_macos_x86_64"
-            / "158.0.7"
-            / "cef_macos_x86_64"
-            / MACOS_FRAMEWORK
+        pinned = find_pinned_macos_framework()
+        if pinned is None:
+            if sys.platform == "darwin" and os.environ.get("CI"):
+                self.fail(
+                    "macOS CI must have the pinned CEF framework tree present to "
+                    "verify checked-in digests (checked CEF_PATH, .cef, and "
+                    "target/.../build/cef-dll-sys*/out/cef_macos_x86_64)"
+                )
+            self.skipTest(
+                "pinned macOS CEF framework tree not present in CEF_PATH, .cef, "
+                "or target/.../build/cef-dll-sys*/out/cef_macos_x86_64"
+            )
+        actual = set()
+        for directory, dirs, files in os.walk(pinned, followlinks=False):
+            dirs[:] = [name for name in dirs if name != "_CodeSignature"]
+            for name in files:
+                if name == ".DS_Store":
+                    continue
+                rel = (Path(directory) / name).relative_to(pinned).as_posix()
+                actual.add(rel)
+        self.assertEqual(macos_paths, actual)
+
+        # Regeneration from the pinned framework tree must reproduce the
+        # checked-in macOS manifest lines (paths and SHA-256 digests) exactly.
+        generated = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER),
+                "--platform",
+                "macos-x86_64",
+                "--root",
+                str(pinned),
+                "--generate",
+            ],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        if pinned.is_dir():
-            actual = set()
-            for directory, dirs, files in os.walk(pinned, followlinks=False):
-                dirs[:] = [name for name in dirs if name != "_CodeSignature"]
-                for name in files:
-                    if name == ".DS_Store":
-                        continue
-                    rel = (Path(directory) / name).relative_to(pinned).as_posix()
-                    actual.add(rel)
-            self.assertEqual(macos_paths, actual)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        self.assertEqual(
+            sorted(generated.stdout.strip().splitlines()), sorted(macos_lines)
+        )
+
+        # And the verifier must confirm every pinned digest against the tree.
+        verified = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER),
+                "--platform",
+                "macos-x86_64",
+                "--root",
+                str(pinned),
+            ],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertIn("Verified 233 pinned CEF runtime file(s)", verified.stdout)
 
 
 class StagingScriptTests(unittest.TestCase):
@@ -412,6 +567,11 @@ class StagingScriptTests(unittest.TestCase):
             windows.index("verify-cef-runtime.py"), windows.index('cp "$BOOTSTRAP"')
         )
         self.assertIn('--platform windows-x86_64 --root "$RELEASE_DIR"', windows)
+        self.assertIn('--platform windows-x86_64 --root "$STAGING_DIR" --staging', windows)
+        self.assertIn('find "$RELEASE_DIR/locales" -mindepth 1 -maxdepth 1 -type f -print0 >"$LOCALE_LIST"', windows)
+        self.assertIn('while IFS= read -r -d \'\' locale_file; do', windows)
+        self.assertIn('done <"$LOCALE_LIST"', windows)
+        self.assertNotIn('done < <(find "$RELEASE_DIR/locales"', windows)
         result = subprocess.run(
             ["bash", "-n", "scripts/stage-linux.sh", "scripts/stage-windows.sh"],
             cwd=REPO,
@@ -513,6 +673,147 @@ class StagingScriptTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("error:", result.stderr.lower())
             self.assertFalse(staging.exists())
+
+    def _valid_windows_stage_release(self, temp_path: Path) -> Path:
+        release = temp_path / "release"
+        write_files(release, WINDOWS_FILES)
+        write_files(release, {"kasumi-browser.dll": b"client"})
+        return release
+
+    def _run_stage_windows(
+        self,
+        repo: Path,
+        release: Path,
+        staging: Path,
+        *,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        run_env = dict(os.environ if env is None else env)
+        run_env.setdefault("PYTHON", sys.executable)
+        return subprocess.run(
+            [
+                "bash",
+                str(repo / "scripts" / "stage-windows.sh"),
+                str(release),
+                str(staging),
+            ],
+            cwd=repo,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _write_fake_readobj(self, bin_dir: Path) -> None:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        fake = bin_dir / "llvm-readobj"
+        fake.write_text("#!/usr/bin/env bash\necho RunWinMain\nexit 0\n", encoding="utf-8")
+        fake.chmod(0o755)
+
+    def test_stage_windows_positive_reverifies_staged_runtime_and_locales(self) -> None:
+        if os.name == "nt" or shutil.which("bash") is None:
+            self.skipTest("bash is unavailable")
+        manifest = manifest_lines("windows-x86_64", WINDOWS_FILES)
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            repo = temp_path / "repo"
+            self._copy_stage_repo(repo, "stage-windows.sh", manifest)
+            release = self._valid_windows_stage_release(temp_path)
+            staging = temp_path / "staging"
+            bin_dir = temp_path / "bin"
+            self._write_fake_readobj(bin_dir)
+            env = dict(os.environ)
+            env["PYTHON"] = sys.executable
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            result = self._run_stage_windows(repo, release, staging, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((staging / "kasumi-browser.exe").is_file())
+            self.assertEqual(
+                (staging / "libcef.dll").read_bytes(), WINDOWS_FILES["libcef.dll"]
+            )
+            self.assertEqual(
+                (staging / "locales/en-US.pak").read_bytes(),
+                WINDOWS_FILES["locales/en-US.pak"],
+            )
+
+    def test_stage_windows_rejects_runtime_tampered_after_pre_copy_verify(self) -> None:
+        if os.name == "nt" or shutil.which("bash") is None:
+            self.skipTest("bash is unavailable")
+        manifest = manifest_lines("windows-x86_64", WINDOWS_FILES)
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            repo = temp_path / "repo"
+            self._copy_stage_repo(repo, "stage-windows.sh", manifest)
+            release = self._valid_windows_stage_release(temp_path)
+            (repo / "scripts" / "embed-windows-icon.py").write_text(
+                "import pathlib, sys\n"
+                f"release = pathlib.Path({str(release)!r})\n"
+                "(release / 'libcef.dll').write_bytes(b'tampered-after-verify')\n",
+                encoding="utf-8",
+            )
+            staging = temp_path / "staging"
+            result = self._run_stage_windows(repo, release, staging)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("error:", result.stderr.lower())
+            self.assertIn("staged CEF runtime integrity verification failed", result.stderr)
+
+    def test_stage_windows_rejects_extra_locale_created_after_pre_copy_verify(self) -> None:
+        if os.name == "nt" or shutil.which("bash") is None:
+            self.skipTest("bash is unavailable")
+        manifest = manifest_lines("windows-x86_64", WINDOWS_FILES)
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            repo = temp_path / "repo"
+            self._copy_stage_repo(repo, "stage-windows.sh", manifest)
+            release = self._valid_windows_stage_release(temp_path)
+            (repo / "scripts" / "embed-windows-icon.py").write_text(
+                "import pathlib, sys\n"
+                "target = pathlib.Path(sys.argv[sys.argv.index('--target') + 1])\n"
+                "extra_dir = target.parent / 'locales'\n"
+                "extra_dir.mkdir(parents=True, exist_ok=True)\n"
+                "(extra_dir / 'extra.pak').write_bytes(b'extra')\n",
+                encoding="utf-8",
+            )
+            staging = temp_path / "staging"
+            result = self._run_stage_windows(repo, release, staging)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("error:", result.stderr.lower())
+            self.assertIn("staged CEF runtime integrity verification failed", result.stderr)
+
+    def test_stage_windows_propagates_locale_find_failure(self) -> None:
+        if os.name == "nt" or shutil.which("bash") is None:
+            self.skipTest("bash is unavailable")
+        manifest = manifest_lines("windows-x86_64", WINDOWS_FILES)
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            repo = temp_path / "repo"
+            self._copy_stage_repo(repo, "stage-windows.sh", manifest)
+            release = self._valid_windows_stage_release(temp_path)
+            bin_dir = temp_path / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            real_find = shutil.which("find")
+            self.assertIsNotNone(real_find, "real find binary is required for the fixture")
+            fake_find = bin_dir / "find"
+            fake_find.write_text(
+                "#!/usr/bin/env bash\n"
+                "for arg in \"$@\"; do\n"
+                "  if [ \"$arg\" = \"-print0\" ]; then\n"
+                "    exit 1\n"
+                "  fi\n"
+                "done\n"
+                f"exec {real_find} \"$@\"\n",
+                encoding="utf-8",
+            )
+            fake_find.chmod(0o755)
+            staging = temp_path / "staging"
+            env = dict(os.environ)
+            env["PYTHON"] = sys.executable
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            result = self._run_stage_windows(repo, release, staging, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("error:", result.stderr.lower())
+            self.assertIn("could not enumerate CEF locales directory", result.stderr)
+            self.assertNotIn("could not inspect CEF locales directory", result.stderr)
 
 
 if __name__ == "__main__":

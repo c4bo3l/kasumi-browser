@@ -2,9 +2,9 @@
 
 This is the live status board for planned and in-flight work. Detailed shipped history lives in [RELEASE_NOTES.md](RELEASE_NOTES.md); active work items are tracked on the [GitHub issues board](https://github.com/c4bo3l/kasumi-browser/issues) under the milestone [Harden Kasumi for banking-grade use and add Chromium settings and external-app handoff](https://github.com/c4bo3l/kasumi-browser/milestone/1).
 
-Last updated: **2026-12-18** · Current release line: **0.22.0 (released)**
+Last updated: **2026-12-24** · Current release line: **0.24.3**
 
-**Next up:** Story [#66 Workspace request contexts isolate cookies and storage](https://github.com/c4bo3l/kasumi-browser/issues/66) under Epic [#30 Isolated workspaces and banking profile](https://github.com/c4bo3l/kasumi-browser/issues/30), then the remaining P0 trust foundation.
+**In progress:** Epic [#30 Isolated workspaces and banking profile](https://github.com/c4bo3l/kasumi-browser/issues/30) — stories [#66](https://github.com/c4bo3l/kasumi-browser/issues/66) and [#67](https://github.com/c4bo3l/kasumi-browser/issues/67) are built; the macOS real-CEF cookie/localStorage isolation probe and automated suites pass; owner-required runtime checks (interactive Banking checklist, two-Isolated/cache probe extension, Windows runtime verification) remain recorded before closure. **Next up:** Epic [#31 Connection safety and PQC verification](https://github.com/c4bo3l/kasumi-browser/issues/31) (after #30), then the remaining P0 trust foundation.
 
 ## Status legend
 
@@ -28,7 +28,9 @@ Last updated: **2026-12-18** · Current release line: **0.22.0 (released)**
 
 ## In progress
 
-None.
+| Status | Priority | Item | What done looks like | Tracking |
+| --- | --- | --- | --- | --- |
+| **In progress — accepted with open items** | P0 | **Per-workspace profile isolation and banking workspace** | Shared-default workspace storage with opt-in Isolated direct-child profiles (`cache/shared`, `cache/workspace-<id>`), ephemeral memory-only private spaces, and a reserved Banking workspace (`cache/bank`) that blocks credential saving and clears its dedicated profile on last-tab close or exit. v0.24.3: both stories built; automated suites and the macOS real-CEF cookie/localStorage isolation probe pass; owner-required interactive Banking checklist, two-Isolated/cache runtime evidence, and Windows runtime checks remain recorded as open [verification checklist](docs/verification/workspace-banking-runtime-check.md) items. | Epic [#30](https://github.com/c4bo3l/kasumi-browser/issues/30) · Stories [#66](https://github.com/c4bo3l/kasumi-browser/issues/66), [#67](https://github.com/c4bo3l/kasumi-browser/issues/67) (built) |
 
 ## Pending
 
@@ -37,7 +39,6 @@ None.
 | Status | Priority | Item | What done looks like | Tracking |
 | --- | --- | --- | --- | --- |
 | Pending | P0 | Finish the CEF sandbox rollout (Windows HITL) | Windows HITL page/WebGL/video and helper process inspection; Linux support is deferred behind the v0.22.0 fail-closed launch gate (not available yet) until manually tested. | Epic [#24](https://github.com/c4bo3l/kasumi-browser/issues/24) · Windows HITL smoke pending · Linux story [#27](https://github.com/c4bo3l/kasumi-browser/issues/27) deferred |
-| Pending | P0 | Per-workspace profile isolation and banking workspace | Each persistent workspace gets its own CEF request context (cookies, cache, storage); private spaces stay memory-only; dedicated banking workspace clears session data on exit and disables autofill, password, and payment saving. | Epic [#30](https://github.com/c4bo3l/kasumi-browser/issues/30) · Stories [#66](https://github.com/c4bo3l/kasumi-browser/issues/66), [#67](https://github.com/c4bo3l/kasumi-browser/issues/67) |
 | Pending | P0 | Connection safety and PQC verification | Keep Chromium's hybrid post-quantum key exchange (X25519MLKEM768) enabled, verify negotiation on a supporting endpoint, surface HTTPS/TLS status, and enforce HTTPS-First plus certificate-error cancellation in the banking workspace. | Epic [#31](https://github.com/c4bo3l/kasumi-browser/issues/31) · Story [#56](https://github.com/c4bo3l/kasumi-browser/issues/56) (after #30) |
 | Pending | P0 | Cross-platform verification | Hands-on verify Windows chrome, overlays, downloads, permissions, find, printing, and browser import; Linux verification waits until Linux support is available again. | Epic [#32](https://github.com/c4bo3l/kasumi-browser/issues/32) · Story [#57](https://github.com/c4bo3l/kasumi-browser/issues/57) |
 

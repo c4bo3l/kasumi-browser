@@ -819,20 +819,17 @@ fn workspace_profile_root_is_the_single_cache_profile_parent() {
         Some(profile_root.as_path())
     );
     let lib = include_str!("lib.rs");
-    let helper_pos = lib
-        .find("workspace_profile_root(&data_dir)")
-        .expect("run derives profile root from helper");
-    let migration_pos = lib
-        .find("migrate_legacy_workspace_layout(&cache_dir)")
-        .expect("run migrates legacy layout");
+    let prepare_pos = lib
+        .find("prepare_workspace_profile_root(&data_dir)")
+        .expect("run prepares profile root before CEF initialization");
+    let def_pos = lib
+        .find("fn prepare_workspace_profile_root(")
+        .expect("profile root preparation helper is defined");
+    assert!(lib.contains("migrate_legacy_workspace_layout("));
     let init_pos = lib.find("cef::initialize(").expect("initialize call");
     assert!(
-        migration_pos < init_pos,
+        def_pos < prepare_pos && prepare_pos < init_pos,
         "legacy profile migration must run before cef::initialize"
-    );
-    assert!(
-        helper_pos < init_pos,
-        "profile root helper must be used before cef::initialize"
     );
     assert!(
         !lib.contains("data_dir.join(\"cache\").join(\"workspaces\")"),
@@ -1449,4 +1446,93 @@ fn overlay_activation_guard_blocks_inactive_process_overlays() {
     assert!(!super::overlay_front_allowed_for(
         false, false, false, false
     ));
+}
+
+#[test]
+fn workspace_profile_initialization_migrates_legacy_layout_and_reports_hygiene_failure() {
+    let base = std::env::temp_dir().join(format!("kasumi-profile-init-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create fixture base");
+    let data_dir = base.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let legacy = data_dir.join("cache/workspaces");
+    std::fs::create_dir_all(&legacy).expect("seed legacy dir");
+    std::fs::write(legacy.join(".workspace-id-high-water"), b"5\n").expect("seed floor");
+    std::fs::write(
+        legacy.join("bank-cleanup-failure.txt"),
+        b"legacy cleanup failed",
+    )
+    .expect("seed legacy report");
+
+    let (cache_dir, failure) =
+        super::prepare_workspace_profile_root(&data_dir).expect("prepare profile root");
+    assert_eq!(cache_dir, data_dir.join("cache"));
+    assert!(failure.is_none(), "clean migration must not fail closed");
+    assert!(!legacy.exists(), "legacy layout removed after migration");
+    assert!(cache_dir.join(".workspace-id-high-water").is_file());
+    assert!(cache_dir.join(".bank-cleanup-failure.txt").is_file());
+
+    // A migration failure (symlinked/irregular legacy content) returns a
+    // fail-closed hygiene reason; persistent/Bank spawns are blocked while
+    // private contexts remain allowed.
+    let failing_data = base.join("failing-data");
+    let failing_legacy = failing_data.join("cache/workspaces");
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(&failing_legacy).expect("seed failing legacy dir");
+        std::os::unix::fs::symlink(base.join("outside"), failing_legacy.join("linked"))
+            .expect("seed legacy symlink");
+    }
+    #[cfg(not(unix))]
+    {
+        // A regular file where the legacy directory belongs is unsafe on every
+        // platform (Windows symlinks may need privileges), so migration must
+        // quarantine it and report a hygiene failure.
+        std::fs::create_dir_all(failing_data.join("cache")).expect("seed failing cache dir");
+        std::fs::write(&failing_legacy, b"not a directory").expect("seed legacy file");
+    }
+    let (failing_root, failure) =
+        super::prepare_workspace_profile_root(&failing_data).expect("prepare failing root");
+    assert_eq!(failing_root, failing_data.join("cache"));
+    let message = failure.expect("migration failure must be reported");
+    assert!(message.contains("Legacy workspace profile migration failed"));
+
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let manager = super::browser::hibernation::TabManager::new_with_initial_hygiene_failure(
+        super::events::BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        super::ui::platform_view::ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        failing_root,
+        Some(message),
+        &super::config::BrowserPreferences::default(),
+        vec![super::config::Workspace::default_workspace()],
+        vec![],
+    );
+    assert!(manager.workspace_cache_hygiene_blocks_bucket(super::workspace::ContextBucket::Shared));
+    assert!(
+        manager.workspace_cache_hygiene_blocks_bucket(super::workspace::ContextBucket::Isolated(2))
+    );
+    assert!(manager.workspace_cache_hygiene_blocks_bucket(super::workspace::ContextBucket::Bank));
+    assert!(
+        !manager.workspace_cache_hygiene_blocks_bucket(super::workspace::ContextBucket::Private),
+        "private contexts remain allowed under hygiene failure"
+    );
+
+    // Cache-root creation failure (cache path is a regular file) is fatal.
+    let blocked_data = base.join("blocked-data");
+    std::fs::create_dir_all(&blocked_data).expect("blocked data dir");
+    std::fs::write(blocked_data.join("cache"), b"file blocks cache dir").expect("seed cache file");
+    let error = super::prepare_workspace_profile_root(&blocked_data)
+        .expect_err("cache root creation failure must be fatal");
+    assert!(error.contains("could not create private CEF cache dir"));
+
+    let _ = std::fs::remove_dir_all(&base);
 }
