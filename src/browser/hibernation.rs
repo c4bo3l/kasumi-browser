@@ -393,6 +393,10 @@ pub fn next_navigation_retry_delay(attempt: usize) -> Option<Duration> {
     INITIAL_NAVIGATION_RETRY_DELAYS.get(attempt).copied()
 }
 
+/// Maximum consecutive Banking HTTPS upgrades allowed for one tab without an
+/// HTTPS commit. The next upgrade is ignored with a Banking error toast.
+const MAX_BANKING_HTTPS_UPGRADE_ATTEMPTS: u32 = 3;
+
 /// Why a browser spawn was queued. Active-only spawns come from focusing a tab;
 /// background spawns come from middle-clicking a link and must load even while
 /// another tab owns the visible child view.
@@ -1025,6 +1029,10 @@ pub struct TabManager {
     bank_devtools_browsers: HashMap<u64, HashSet<i32>>,
     bank_site_permissions: BTreeMap<(String, String), bool>,
     bank_toasts: VecDeque<(ToastKind, String, String)>,
+    // Consecutive Banking plain-HTTP -> HTTPS upgrade attempts per tab.
+    // Incremented only for accepted Banking upgrades; reset on a committed
+    // HTTPS AddressChange and removed on close, shutdown, or Bank removal.
+    banking_https_attempts: HashMap<u64, u32>,
     // Normal space to restore on the next launch when the user leaves the
     // incognito space visible. Private state is never persisted.
     last_normal_workspace_id: u64,
@@ -1205,6 +1213,61 @@ fn merge_print_defaults(previous: &PrintOptions, defaults: &PrintOptions) -> Pri
         landscape: defaults.landscape,
         color: defaults.color,
         selection_only: false,
+    }
+}
+
+/// Retarget a pending navigation watchdog only when its plain-HTTP target
+/// upgrades to the accepted HTTPS URL. HTTPS or mismatched targets stay
+/// unchanged.
+fn retarget_pending_http_target(target_url: &mut String, accepted_https_url: &str) -> bool {
+    if adblocker::upgrade_http_to_https(target_url).as_deref() == Some(accepted_https_url) {
+        *target_url = accepted_https_url.to_string();
+        true
+    } else {
+        false
+    }
+}
+
+/// Validate and normalize a Banking HTTPS upgrade target. Non-HTTPS or
+/// unparseable targets are rejected.
+fn normalize_banking_https_target(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    (parsed.scheme() == "https").then(|| parsed.to_string())
+}
+
+/// True for a parseable HTTPS URL. Used to confirm committed Banking
+/// navigations before resetting the consecutive-upgrade attempt count.
+fn is_https_navigation_url(raw: &str) -> bool {
+    url::Url::parse(raw.trim()).is_ok_and(|parsed| parsed.scheme() == "https")
+}
+
+/// Normalize a Banking browser-spawn target through the same fail-closed
+/// classifier used for live navigations. Applies only to Banking spawns;
+/// normal-workspace spawns never call this helper.
+fn normalize_banking_spawn_url(raw: &str) -> Result<String, String> {
+    match adblocker::banking_navigation_action(true, true, Some(("GET", raw))) {
+        adblocker::BankingNavigationAction::Continue => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("about:blank") {
+                return Ok("about:blank".to_string());
+            }
+            const VIEW_SOURCE_PREFIX: &str = "view-source:";
+            if trimmed
+                .get(..VIEW_SOURCE_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(VIEW_SOURCE_PREFIX))
+            {
+                let inner = trimmed[VIEW_SOURCE_PREFIX.len()..].trim();
+                let parsed = url::Url::parse(inner).map_err(|_| {
+                    "Banking blocked a malformed view-source navigation".to_string()
+                })?;
+                return Ok(format!("view-source:{parsed}"));
+            }
+            let parsed = url::Url::parse(trimmed)
+                .map_err(|_| "Banking blocked a navigation with a malformed URL".to_string())?;
+            Ok(parsed.to_string())
+        }
+        adblocker::BankingNavigationAction::Upgrade(normalized) => Ok(normalized),
+        adblocker::BankingNavigationAction::Block(reason) => Err(reason),
     }
 }
 
@@ -1488,6 +1551,7 @@ impl TabManager {
             bank_devtools_browsers: HashMap::new(),
             bank_site_permissions: BTreeMap::new(),
             bank_toasts: VecDeque::new(),
+            banking_https_attempts: HashMap::new(),
             last_normal_workspace_id: active_workspace_id,
             private_download_ids: HashSet::new(),
             private_tab_ids: HashSet::new(),
@@ -3609,6 +3673,7 @@ impl TabManager {
         self.flush_pending_history_titles();
         self.pending_browser_spawns.clear();
         self.pending_navigation_checks.clear();
+        self.banking_https_attempts.clear();
         // Capture every tab's bucket before clearing the live tracking map so
         // pending-close accounting keeps isolated/Banking cleanup deferred until
         // CEF actually delivers on_before_close.
@@ -4021,6 +4086,7 @@ impl TabManager {
         }
         self.invalidate_tab_spawn(id);
         self.pending_find_on_wake.remove(&id);
+        self.banking_https_attempts.remove(&id);
         self.display_picker_last_enumeration.remove(&id);
         self.tab_bridge_tokens.remove(&id);
         self.address_event_sequences.remove(&id);
@@ -4381,30 +4447,136 @@ impl TabManager {
     /// Load the HTTPS replacement for a Banking plain-HTTP navigation that
     /// the request handler cancelled on the UI thread.
     fn handle_banking_https_upgrade(&mut self, tab_id: u64, url: &str) {
-        if !url.starts_with("https://") {
-            tracing::warn!("Ignoring non-HTTPS Banking upgrade target for tab {tab_id}");
-            return;
-        }
-        self.set_top_frame_url(tab_id, url);
-        // Retarget the initial-navigation watchdog so a slow HTTPS commit
-        // cannot make the retry loop reissue the cancelled HTTP URL.
-        if let Some(check) = self.pending_navigation_checks.get_mut(&tab_id) {
-            check.target_url = url.to_string();
-        }
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+        // Guard first: non-Banking events must not mutate any tab state,
+        // attempts, watchdogs, top-frame URLs, spawns, or toasts.
+        let Some((is_bank, has_live_frame)) =
+            self.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| {
+                (
+                    Self::is_bank_workspace(tab.workspace_id),
+                    tab.browser
+                        .as_ref()
+                        .and_then(|browser| browser.main_frame())
+                        .is_some(),
+                )
+            })
+        else {
             return;
         };
-        if !Self::is_bank_workspace(tab.workspace_id) {
+        if !is_bank {
+            tracing::debug!("Ignoring Banking HTTPS upgrade for non-Banking tab {tab_id}");
             return;
         }
-        tab.url = url.to_string();
-        if let Some(browser) = tab.browser.as_ref() {
-            if let Some(frame) = browser.main_frame() {
-                let cef_url = CefString::from(url);
-                frame.load_url(Some(&cef_url));
-                tracing::info!("Banking upgraded plain-HTTP navigation for tab {tab_id} to {url}");
-            }
+        let Some(accepted_url) = normalize_banking_https_target(url) else {
+            tracing::warn!("Ignoring non-HTTPS Banking upgrade target for tab {tab_id}");
+            return;
+        };
+        let attempts = self
+            .banking_https_attempts
+            .get(&tab_id)
+            .copied()
+            .unwrap_or(0);
+        if attempts >= MAX_BANKING_HTTPS_UPGRADE_ATTEMPTS {
+            tracing::warn!(
+                "Banking stopped HTTPS upgrades for tab {tab_id} after {attempts} consecutive attempts"
+            );
+            self.queue_bank_toast(
+                ToastKind::Error,
+                "Banking",
+                format!(
+                    "Banking stopped repeated insecure navigation upgrades after {MAX_BANKING_HTTPS_UPGRADE_ATTEMPTS} attempts"
+                ),
+            );
+            return;
         }
+        // Count only after the Bank guard, cap check, and accepted HTTPS
+        // target validation all pass.
+        self.banking_https_attempts
+            .insert(tab_id, attempts.saturating_add(1));
+        if has_live_frame {
+            // Retarget the initial-navigation watchdog only when its HTTP
+            // target upgrades to the accepted HTTPS URL.
+            if let Some(check) = self.pending_navigation_checks.get_mut(&tab_id) {
+                retarget_pending_http_target(&mut check.target_url, &accepted_url);
+            }
+            self.set_top_frame_url(tab_id, &accepted_url);
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                tab.url = accepted_url.clone();
+            }
+            let frame = self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .and_then(|tab| tab.browser.as_ref())
+                .and_then(|browser| browser.main_frame());
+            if let Some(frame) = frame {
+                let cef_url = CefString::from(accepted_url.as_str());
+                frame.load_url(Some(&cef_url));
+                tracing::info!(
+                    "Banking upgraded plain-HTTP navigation for tab {tab_id} to {accepted_url}"
+                );
+            }
+            return;
+        }
+
+        // Missing browser or main frame: release any unusable handles and
+        // Bank tracking, reset DevTools/tokens/spawn generation, and queue an
+        // HTTPS replacement spawn. Recovery counts toward the same attempt cap.
+        let close_bucket = self.tab_context_buckets.remove(&tab_id);
+        self.invalidate_tab_spawn(tab_id);
+        self.tab_bridge_tokens.remove(&tab_id);
+        self.discard_media_permissions_for_tab(tab_id);
+        self.release_print_resources_for_tab(tab_id);
+        self.untrack_bank_main_browser(tab_id, None);
+        self.untrack_bank_devtools_browser(tab_id, None);
+        let now = Instant::now();
+        let active = self.active_tab_id == Some(tab_id);
+        let recovered_url = {
+            let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+                return;
+            };
+            if let Some(devtools_browser) = tab.devtools.docked_browser.take() {
+                let devtools_id = devtools_browser.identifier();
+                Self::hide_devtools_browser_view(&devtools_browser);
+                Self::close_tracked_browser(&mut self.pending_browser_closes, devtools_browser);
+                if let Some(bucket) = close_bucket {
+                    if self.pending_browser_closes.contains_key(&devtools_id) {
+                        self.pending_browser_close_buckets
+                            .insert(devtools_id, bucket);
+                    }
+                }
+            }
+            tab.devtools.reset_closed();
+            tab.devtools.pending_create = None;
+            if let Some(browser) = tab.browser.take() {
+                let browser_id = browser.identifier();
+                Self::close_tracked_browser(&mut self.pending_browser_closes, browser);
+                if let Some(bucket) = close_bucket {
+                    if self.pending_browser_closes.contains_key(&browser_id) {
+                        self.pending_browser_close_buckets
+                            .insert(browser_id, bucket);
+                    }
+                }
+            }
+            tab.url = accepted_url.clone();
+            if active {
+                tab.state = TabState::Active;
+            } else if tab.state == TabState::Hibernated {
+                // Avoid the drain skip for hibernated tabs while preserving
+                // background wake semantics.
+                tab.state = TabState::Background { since: now };
+            }
+            tab.url.clone()
+        };
+        self.set_top_frame_url(tab_id, &recovered_url);
+        let mode = if active {
+            BrowserSpawnMode::ActiveOnly
+        } else {
+            BrowserSpawnMode::Background
+        };
+        tracing::warn!(
+            "Recovering missing Banking browser/main frame for tab {tab_id}; queueing HTTPS spawn ({recovered_url}, {mode:?})"
+        );
+        self.queue_browser_spawn(tab_id, recovered_url, mode);
     }
 
     /// Flush coalesced document.title history updates at most once per
@@ -4453,7 +4625,7 @@ impl TabManager {
         let initial_len = self.pending_browser_spawns.len();
         while examined < initial_len {
             examined += 1;
-            let Some((tab_id, url, mode)) = self.pending_browser_spawns.pop_front() else {
+            let Some((tab_id, mut url, mode)) = self.pending_browser_spawns.pop_front() else {
                 break;
             };
             let still_needed = self.tabs.iter().any(|tab| {
@@ -4472,6 +4644,31 @@ impl TabManager {
                 .find(|tab| tab.id == tab_id)
                 .is_some_and(|tab| Self::is_bank_workspace(tab.workspace_id));
             if is_bank {
+                // Validate and normalize the Banking target before acquiring
+                // a context, writing the pending check/tab URL, or creating CEF.
+                match normalize_banking_spawn_url(&url) {
+                    Ok(normalized) => {
+                        if normalized != url {
+                            tracing::info!(
+                                "Normalizing Banking spawn URL for tab {tab_id} from {url} to {normalized}"
+                            );
+                            if let Some(check) = self.pending_navigation_checks.get_mut(&tab_id) {
+                                retarget_pending_http_target(&mut check.target_url, &normalized);
+                            }
+                            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                                tab.url = normalized.clone();
+                            }
+                            self.set_top_frame_url(tab_id, &normalized);
+                            url = normalized;
+                        }
+                    }
+                    Err(reason) => {
+                        tracing::error!("Refusing Banking spawn for tab {tab_id}: {reason}");
+                        self.invalidate_tab_spawn(tab_id);
+                        self.queue_bank_toast(ToastKind::Error, "Banking", reason);
+                        continue;
+                    }
+                }
                 match self.acquire_bank_context(Instant::now()) {
                     Ok(Some(_)) => {}
                     Ok(None) => {
@@ -4484,6 +4681,8 @@ impl TabManager {
                     }
                     Err(error) => {
                         tracing::error!("Refusing Banking spawn for tab {tab_id}: {error}");
+                        // Fail closed while the context remains unavailable;
+                        // keep the spawn queued without creating a browser.
                         self.pending_browser_spawns.push_back((tab_id, url, mode));
                         continue;
                     }
@@ -4602,6 +4801,33 @@ impl TabManager {
             return false;
         };
         let bucket = self.context_bucket_for_workspace(workspace_id);
+        let mut normalized_banking_url: Option<String> = None;
+        if bucket == ContextBucket::Bank {
+            match normalize_banking_spawn_url(url) {
+                Ok(normalized) => {
+                    if normalized != url {
+                        normalized_banking_url = Some(normalized);
+                    }
+                }
+                Err(reason) => {
+                    tracing::error!("Refusing to spawn banking browser for tab {tab_id}: {reason}");
+                    self.invalidate_tab_spawn(tab_id);
+                    self.queue_bank_toast(ToastKind::Error, "Banking", reason);
+                    return false;
+                }
+            }
+        }
+        let url = normalized_banking_url.as_deref().unwrap_or(url);
+        if let Some(normalized) = normalized_banking_url.as_deref() {
+            if let Some(check) = self.pending_navigation_checks.get_mut(&tab_id) {
+                retarget_pending_http_target(&mut check.target_url, normalized);
+            }
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                tab.url = normalized.to_string();
+            }
+            self.set_top_frame_url(tab_id, normalized);
+            tracing::info!("Normalizing Banking spawn URL for tab {tab_id} to {normalized}");
+        }
         let mut context = if bucket == ContextBucket::Bank {
             match self.acquire_bank_context(Instant::now()) {
                 Ok(Some(context)) => context,
@@ -6062,6 +6288,7 @@ impl TabManager {
                     }
                 }
                 let mut fallback = None;
+                let mut reset_banking_upgrade_attempts = false;
                 self.set_top_frame_url(tab_id, &url);
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if tab.url != url {
@@ -6076,11 +6303,18 @@ impl TabManager {
                     }
                     fallback = fallback_favicon_url(&url);
                     tab.url = url.clone();
+                    reset_banking_upgrade_attempts =
+                        Self::is_bank_workspace(tab.workspace_id) && is_https_navigation_url(&url);
                     if !ephemeral {
                         if let Some(ref storage) = self.storage {
                             storage.record_visit(url, tab.title.clone());
                         }
                     }
+                }
+                if reset_banking_upgrade_attempts {
+                    // Reset the consecutive-upgrade cap only on a committed
+                    // HTTPS navigation for a live Banking tab.
+                    self.banking_https_attempts.remove(&tab_id);
                 }
                 self.session_sync_pending = true;
                 if let Some(fallback) = fallback {

@@ -4,12 +4,12 @@ use super::{
     cef_window_bounds, closed_tab_from, consume_desktop_capture_authorization,
     fallback_favicon_url, idle_timeout_for_pressure, insertion_index, is_blank_navigation_url,
     is_critical_pressure, merge_print_defaults, needs_initial_navigation,
-    next_navigation_retry_delay, normalize_workspace_selection, pinned_insert_index,
-    preferred_favicon_url, ram_pressure, record_media_permission, record_site_permission_decision,
-    remembered_permission_decision, restore_insert_index, should_hibernate_tab,
-    should_sync_omnibox, take_pending_permission, BrowserSpawnMode, DesktopCaptureAuthorization,
-    FindResultSnapshot, ParallelRuntime, ParallelSegment, PendingMediaPermission, Tab, TabManager,
-    TabState,
+    next_navigation_retry_delay, normalize_banking_spawn_url, normalize_workspace_selection,
+    pinned_insert_index, preferred_favicon_url, ram_pressure, record_media_permission,
+    record_site_permission_decision, remembered_permission_decision, restore_insert_index,
+    retarget_pending_http_target, should_hibernate_tab, should_sync_omnibox,
+    take_pending_permission, BrowserSpawnMode, DesktopCaptureAuthorization, FindResultSnapshot,
+    ParallelRuntime, ParallelSegment, PendingMediaPermission, Tab, TabManager, TabState,
 };
 use crate::browser::parallel_download::SegmentRange;
 use crate::browser::workspace_context::{
@@ -256,6 +256,629 @@ fn banking_connection_blocked_event_queues_native_error_toast() {
     assert_eq!(toasts.len(), 1);
     assert_eq!(toasts[0].1, "Banking");
     assert_eq!(toasts[0].2, "certificate error");
+}
+
+fn send_banking_upgrade(manager: &mut TabManager, tab_id: u64, url: &str) {
+    manager
+        .event_sender
+        .send(BrowserEvent::BankingHttpsUpgrade {
+            tab_id,
+            url: url.to_string(),
+        })
+        .expect("send Banking upgrade");
+    manager.pump_events();
+}
+
+#[test]
+fn banking_https_upgrade_caps_at_three_attempts_and_resets_on_https_commit() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let tab_id = add_bank_test_tab(&mut manager);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.url = "http://bank.example/start".to_string();
+        tab.state = TabState::Active;
+    }
+
+    for (index, url) in [
+        "https://bank.example/one",
+        "https://bank.example/two",
+        "https://bank.example/three",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        send_banking_upgrade(&mut manager, tab_id, url);
+        assert_eq!(
+            manager.banking_https_attempts.get(&tab_id),
+            Some(&(index as u32 + 1))
+        );
+        assert_eq!(
+            manager
+                .tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .map(|tab| tab.url.as_str()),
+            Some(url)
+        );
+    }
+    assert_eq!(manager.pending_browser_spawns.len(), 1);
+    assert_eq!(
+        manager.pending_browser_spawns.front(),
+        Some(&(
+            tab_id,
+            "https://bank.example/three".to_string(),
+            BrowserSpawnMode::ActiveOnly
+        ))
+    );
+
+    // Prepare an HTTP watchdog target that the fourth upgrade would retarget
+    // if it were accepted; the cap must leave every piece of state unchanged.
+    manager.pending_navigation_checks.insert(
+        tab_id,
+        super::PendingNavigationCheck {
+            target_url: "http://bank.example/four".to_string(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            attempt: 0,
+        },
+    );
+    send_banking_upgrade(&mut manager, tab_id, "https://bank.example/four");
+    assert_eq!(manager.banking_https_attempts.get(&tab_id), Some(&3));
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.as_str()),
+        Some("https://bank.example/three")
+    );
+    assert_eq!(
+        manager
+            .pending_navigation_checks
+            .get(&tab_id)
+            .map(|check| check.target_url.as_str()),
+        Some("http://bank.example/four")
+    );
+    assert_eq!(
+        manager.pending_browser_spawns.front(),
+        Some(&(
+            tab_id,
+            "https://bank.example/three".to_string(),
+            BrowserSpawnMode::ActiveOnly
+        ))
+    );
+    let toasts = manager.consume_bank_toasts();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].0, ToastKind::Error);
+    assert_eq!(toasts[0].1, "Banking");
+    assert!(
+        toasts[0].2.contains("3 attempts"),
+        "cap toast should explain the limit: {:?}",
+        toasts[0].2
+    );
+
+    manager
+        .event_sender
+        .send(BrowserEvent::AddressChange {
+            tab_id,
+            url: "https://bank.example/committed".to_string(),
+            sequence: 0,
+        })
+        .expect("send HTTPS commit");
+    manager.pump_events();
+    assert!(!manager.banking_https_attempts.contains_key(&tab_id));
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.as_str()),
+        Some("https://bank.example/committed")
+    );
+    send_banking_upgrade(&mut manager, tab_id, "https://bank.example/after-reset");
+    assert_eq!(manager.banking_https_attempts.get(&tab_id), Some(&1));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_upgrade_events_ignore_non_banking_tabs_and_invalid_targets() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 1);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 1) {
+        tab.url = "http://normal.example/old".to_string();
+        tab.state = TabState::Active;
+    }
+    manager.active_tab_id = Some(1);
+    let first_party = crate::browser::adblocker::FirstPartyUrl::new("http://normal.example/old");
+    manager.top_frame_urls.insert(1, Arc::clone(&first_party));
+    manager.pending_navigation_checks.insert(
+        1,
+        super::PendingNavigationCheck {
+            target_url: "http://normal.example/old".to_string(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            attempt: 2,
+        },
+    );
+
+    send_banking_upgrade(&mut manager, 1, "https://normal.example/new");
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 1)
+            .map(|tab| tab.url.as_str()),
+        Some("http://normal.example/old")
+    );
+    assert_eq!(first_party.snapshot(), "http://normal.example/old");
+    assert_eq!(
+        manager
+            .pending_navigation_checks
+            .get(&1)
+            .map(|check| (check.target_url.as_str(), check.attempt)),
+        Some(("http://normal.example/old", 2))
+    );
+    assert!(!manager.banking_https_attempts.contains_key(&1));
+    assert!(manager.pending_browser_spawns.is_empty());
+    assert!(manager.consume_bank_toasts().is_empty());
+
+    send_banking_upgrade(&mut manager, 99_999, "https://ghost.example/");
+    assert!(manager.banking_https_attempts.is_empty());
+    assert!(manager.pending_browser_spawns.is_empty());
+    assert!(manager.consume_bank_toasts().is_empty());
+
+    // Invalid non-HTTPS targets on a Banking tab are ignored before any
+    // attempt, URL, watchdog, spawn, or toast mutation.
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let bank_id = add_bank_test_tab(&mut manager);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == bank_id) {
+        tab.url = "http://bank.example/old".to_string();
+    }
+    let bank_first_party = crate::browser::adblocker::FirstPartyUrl::new("http://bank.example/old");
+    manager
+        .top_frame_urls
+        .insert(bank_id, Arc::clone(&bank_first_party));
+    manager.pending_navigation_checks.insert(
+        bank_id,
+        super::PendingNavigationCheck {
+            target_url: "http://bank.example/old".to_string(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            attempt: 0,
+        },
+    );
+    for bad_url in ["http://bank.example/not-https", "not a url", ""] {
+        send_banking_upgrade(&mut manager, bank_id, bad_url);
+        assert_eq!(
+            manager
+                .tabs
+                .iter()
+                .find(|tab| tab.id == bank_id)
+                .map(|tab| tab.url.as_str()),
+            Some("http://bank.example/old")
+        );
+        assert_eq!(bank_first_party.snapshot(), "http://bank.example/old");
+        assert_eq!(
+            manager
+                .pending_navigation_checks
+                .get(&bank_id)
+                .map(|check| check.target_url.as_str()),
+            Some("http://bank.example/old")
+        );
+        assert!(!manager.banking_https_attempts.contains_key(&bank_id));
+        assert!(manager.pending_browser_spawns.is_empty());
+        assert!(manager.consume_bank_toasts().is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_https_upgrade_recovers_missing_browser_and_hibernated_state() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let tab_id = add_bank_test_tab(&mut manager);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.url = "http://bank.example/".to_string();
+        tab.state = TabState::Hibernated;
+        tab.devtools.docked = true;
+        tab.devtools.windowed = true;
+        tab.devtools.detach_after_close = true;
+        tab.devtools.pending_create = Some((super::DevToolsMode::Docked, Instant::now()));
+    }
+    manager.active_tab_id = None;
+    manager.track_bank_main_browser(tab_id, 901);
+    manager.track_bank_devtools_browser(tab_id, 902);
+    manager.bank_spawn_tabs.insert(tab_id);
+    manager
+        .tab_bridge_tokens
+        .insert(tab_id, Arc::new(std::sync::atomic::AtomicU64::new(9)));
+    manager.find_auth.insert(tab_id, (1, 2));
+    manager.pending_navigation_checks.insert(
+        tab_id,
+        super::PendingNavigationCheck {
+            target_url: "http://bank.example/".to_string(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            attempt: 0,
+        },
+    );
+
+    send_banking_upgrade(&mut manager, tab_id, "https://bank.example/");
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("bank tab");
+    assert_eq!(tab.url, "https://bank.example/");
+    assert!(matches!(tab.state, TabState::Background { .. }));
+    assert!(!tab.devtools.docked);
+    assert!(!tab.devtools.windowed);
+    assert!(!tab.devtools.detach_after_close);
+    assert!(tab.devtools.pending_create.is_none());
+    assert_eq!(manager.banking_https_attempts.get(&tab_id), Some(&1));
+    assert!(manager.pending_navigation_checks.is_empty());
+    assert!(!manager.tab_bridge_tokens.contains_key(&tab_id));
+    assert!(!manager.find_auth.contains_key(&tab_id));
+    assert!(!manager.bank_main_browsers.contains_key(&tab_id));
+    assert!(!manager.bank_devtools_browsers.contains_key(&tab_id));
+    assert!(!manager.bank_live_browsers.contains(&901));
+    assert!(!manager.bank_live_browsers.contains(&902));
+    assert!(!manager.bank_spawn_tabs.contains(&tab_id));
+    assert_eq!(manager.pending_browser_spawns.len(), 1);
+    assert_eq!(
+        manager.pending_browser_spawns.front(),
+        Some(&(
+            tab_id,
+            "https://bank.example/".to_string(),
+            BrowserSpawnMode::Background
+        ))
+    );
+    assert!(manager.consume_bank_toasts().is_empty());
+
+    // An active hibernated tab recovers into Active and queues an ActiveOnly
+    // spawn so drain does not skip it.
+    manager.active_tab_id = Some(tab_id);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.state = TabState::Hibernated;
+    }
+    send_banking_upgrade(&mut manager, tab_id, "https://bank.example/active");
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("bank tab");
+    assert_eq!(tab.state, TabState::Active);
+    assert_eq!(manager.banking_https_attempts.get(&tab_id), Some(&2));
+    assert_eq!(manager.pending_browser_spawns.len(), 1);
+    assert_eq!(
+        manager.pending_browser_spawns.front(),
+        Some(&(
+            tab_id,
+            "https://bank.example/active".to_string(),
+            BrowserSpawnMode::ActiveOnly
+        ))
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_https_attempts_reset_only_on_fresh_banking_https_commit() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let bank_id = add_bank_test_tab(&mut manager);
+    add_permission_test_tab(&mut manager, 50);
+    manager.banking_https_attempts.insert(bank_id, 3);
+    manager.banking_https_attempts.insert(50, 2);
+
+    manager.address_event_sequences.insert(bank_id, 100);
+    manager.handle_browser_event(BrowserEvent::AddressChange {
+        tab_id: bank_id,
+        url: "https://bank.example/stale".to_string(),
+        sequence: 50,
+    });
+    assert_eq!(
+        manager.banking_https_attempts.get(&bank_id),
+        Some(&3),
+        "stale sequence must not reset upgrade attempts"
+    );
+
+    manager.handle_browser_event(BrowserEvent::AddressChange {
+        tab_id: 50,
+        url: "https://normal.example/".to_string(),
+        sequence: 0,
+    });
+    assert_eq!(
+        manager.banking_https_attempts.get(&50),
+        Some(&2),
+        "normal tab commit must not reset Banking attempts"
+    );
+
+    manager.handle_browser_event(BrowserEvent::AddressChange {
+        tab_id: bank_id,
+        url: "http://bank.example/insecure".to_string(),
+        sequence: 101,
+    });
+    assert_eq!(
+        manager.banking_https_attempts.get(&bank_id),
+        Some(&3),
+        "plain-HTTP commit must not reset upgrade attempts"
+    );
+
+    manager.banking_https_attempts.insert(777, 3);
+    manager.handle_browser_event(BrowserEvent::AddressChange {
+        tab_id: 777,
+        url: "https://bank.example/missing".to_string(),
+        sequence: 0,
+    });
+    assert_eq!(
+        manager.banking_https_attempts.get(&777),
+        Some(&3),
+        "missing tab must not reset upgrade attempts"
+    );
+
+    manager.handle_browser_event(BrowserEvent::AddressChange {
+        tab_id: bank_id,
+        url: "https://bank.example/committed".to_string(),
+        sequence: 102,
+    });
+    assert!(!manager.banking_https_attempts.contains_key(&bank_id));
+    assert_eq!(manager.banking_https_attempts.get(&50), Some(&2));
+    assert_eq!(manager.banking_https_attempts.get(&777), Some(&3));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pending_navigation_retarget_only_matches_upgraded_http_target() {
+    let mut matching = "http://bank.example:80/a".to_string();
+    assert!(retarget_pending_http_target(
+        &mut matching,
+        "https://bank.example/a"
+    ));
+    assert_eq!(matching, "https://bank.example/a");
+
+    let mut mismatch = "http://other.example/a".to_string();
+    assert!(!retarget_pending_http_target(
+        &mut mismatch,
+        "https://bank.example/a"
+    ));
+    assert_eq!(mismatch, "http://other.example/a");
+
+    let mut already_https = "https://bank.example/a".to_string();
+    assert!(!retarget_pending_http_target(
+        &mut already_https,
+        "https://bank.example/a"
+    ));
+    assert_eq!(already_https, "https://bank.example/a");
+
+    assert_eq!(
+        normalize_banking_spawn_url("http://Bank.Example:80/x").expect("normalize"),
+        "https://bank.example/x"
+    );
+    assert_eq!(
+        normalize_banking_spawn_url("https://bank.example/").expect("https"),
+        "https://bank.example/"
+    );
+    assert_eq!(
+        normalize_banking_spawn_url("  HTTPS://Bank.Example:443/path  ").expect("padded https"),
+        "https://bank.example/path"
+    );
+    assert_eq!(
+        normalize_banking_spawn_url("  ABOUT:BLANK  ").expect("about blank"),
+        "about:blank"
+    );
+    assert_eq!(
+        normalize_banking_spawn_url("  CHROME-DEVTOOLS://devtools/inspector.html  ")
+            .expect("devtools"),
+        "chrome-devtools://devtools/inspector.html"
+    );
+    assert_eq!(
+        normalize_banking_spawn_url("  VIEW-SOURCE:HTTPS://Example.COM/a  ")
+            .expect("view-source https"),
+        "view-source:https://example.com/a"
+    );
+    assert!(normalize_banking_spawn_url("file:///etc/passwd").is_err());
+    assert!(normalize_banking_spawn_url("view-source:http://bank.example/").is_err());
+}
+
+#[test]
+fn banking_spawn_normalization_precedes_pending_check_and_context() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let tab_id = add_bank_test_tab(&mut manager);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.url = "http://bank.example".to_string();
+        tab.state = TabState::Active;
+    }
+    manager.bank_context_state = super::BankContextState::Failed {
+        error: "waiting to retry".to_string(),
+        retry_at: Instant::now() + Duration::from_secs(60),
+        attempts: 1,
+    };
+    manager.pending_navigation_checks.insert(
+        tab_id,
+        super::PendingNavigationCheck {
+            target_url: "http://bank.example:80/".to_string(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            attempt: 0,
+        },
+    );
+    manager.queue_browser_spawn(
+        tab_id,
+        "http://bank.example".to_string(),
+        BrowserSpawnMode::ActiveOnly,
+    );
+
+    assert!(!manager.drain_browser_spawns());
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.as_str()),
+        Some("https://bank.example/")
+    );
+    assert_eq!(
+        manager
+            .pending_navigation_checks
+            .get(&tab_id)
+            .map(|check| check.target_url.as_str()),
+        Some("https://bank.example/")
+    );
+    assert_eq!(manager.pending_browser_spawns.len(), 1);
+    assert_eq!(
+        manager.pending_browser_spawns.front(),
+        Some(&(
+            tab_id,
+            "https://bank.example/".to_string(),
+            BrowserSpawnMode::ActiveOnly
+        ))
+    );
+    assert!(manager.consume_bank_toasts().is_empty());
+
+    // A context failure still fails closed without creating a browser and
+    // keeps the already-normalized HTTPS target queued.
+    manager.workspace_cache_hygiene_failure = Some("workspace cache hygiene failed".to_string());
+    assert!(!manager.drain_browser_spawns());
+    assert_eq!(manager.pending_browser_spawns.len(), 1);
+    assert_eq!(
+        manager.pending_browser_spawns.front(),
+        Some(&(
+            tab_id,
+            "https://bank.example/".to_string(),
+            BrowserSpawnMode::ActiveOnly
+        ))
+    );
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.as_str()),
+        Some("https://bank.example/")
+    );
+    assert!(manager.tabs.iter().all(|tab| tab.browser.is_none()));
+    assert!(manager.consume_bank_toasts().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_invalid_spawn_fails_closed_without_requeue_loop_and_dedupes_toast() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let tab_id = add_bank_test_tab(&mut manager);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.url = "http://bank.example/keep".to_string();
+        tab.state = TabState::Active;
+    }
+    manager.pending_navigation_checks.insert(
+        tab_id,
+        super::PendingNavigationCheck {
+            target_url: "http://bank.example/old".to_string(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            attempt: 0,
+        },
+    );
+    manager.queue_browser_spawn(
+        tab_id,
+        "file:///etc/passwd".to_string(),
+        BrowserSpawnMode::ActiveOnly,
+    );
+    assert!(!manager.drain_browser_spawns());
+    assert!(manager.pending_browser_spawns.is_empty());
+    assert!(!manager.pending_navigation_checks.contains_key(&tab_id));
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.as_str()),
+        Some("http://bank.example/keep")
+    );
+
+    // Repeating the same invalid spawn keeps one deduped Banking error toast.
+    manager.queue_browser_spawn(
+        tab_id,
+        "file:///etc/passwd".to_string(),
+        BrowserSpawnMode::ActiveOnly,
+    );
+    assert!(!manager.drain_browser_spawns());
+    assert!(manager.pending_browser_spawns.is_empty());
+    let toasts = manager.consume_bank_toasts();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].0, ToastKind::Error);
+    assert_eq!(toasts[0].1, "Banking");
+    assert!(
+        toasts[0].2.contains("unapproved scheme"),
+        "toast: {:?}",
+        toasts[0].2
+    );
+
+    // Defensive validation inside spawn_browser also fails closed with toast.
+    assert!(!manager.spawn_browser(tab_id, "view-source:http://bank.example/", false));
+    assert!(!manager.pending_navigation_checks.contains_key(&tab_id));
+    let toasts = manager.consume_bank_toasts();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].1, "Banking");
+    assert!(
+        toasts[0].2.contains("view-source"),
+        "toast: {:?}",
+        toasts[0].2
+    );
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.as_str()),
+        Some("http://bank.example/keep")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn non_banking_spawn_urls_are_not_normalized_or_toasted() {
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 1);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 1) {
+        tab.url = "http://normal.example/".to_string();
+        tab.state = TabState::Active;
+    }
+    manager.active_tab_id = Some(1);
+    manager.workspace_cache_hygiene_failure = Some("blocked context".to_string());
+    manager.queue_browser_spawn(
+        1,
+        "http://normal.example/".to_string(),
+        BrowserSpawnMode::ActiveOnly,
+    );
+    assert!(!manager.drain_browser_spawns());
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 1)
+            .map(|tab| tab.url.as_str()),
+        Some("http://normal.example/")
+    );
+    assert!(manager.pending_browser_spawns.is_empty());
+    assert!(manager.pending_navigation_checks.is_empty());
+    assert!(manager.consume_bank_toasts().is_empty());
+    let _ = std::fs::remove_dir_all(&manager.workspace_cache_root);
+}
+
+#[test]
+fn banking_https_attempts_are_removed_on_close_and_shutdown() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let first = add_bank_test_tab(&mut manager);
+    let second = add_bank_test_tab(&mut manager);
+    manager.active_tab_id = Some(second);
+    manager.banking_https_attempts.insert(first, 2);
+    manager.banking_https_attempts.insert(second, 1);
+
+    manager.close_tab(first);
+    assert!(!manager.banking_https_attempts.contains_key(&first));
+    assert_eq!(manager.banking_https_attempts.get(&second), Some(&1));
+
+    manager.close_all_browsers();
+    assert!(manager.banking_https_attempts.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

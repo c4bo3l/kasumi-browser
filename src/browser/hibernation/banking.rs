@@ -991,6 +991,7 @@ impl TabManager {
         self.workspaces
             .retain(|workspace| !Self::is_bank_workspace(workspace.id));
         self.bank_site_permissions.clear();
+        self.banking_https_attempts.clear();
         self.active_tab_by_workspace.remove(&Workspace::BANK_ID);
         self.recently_closed
             .retain(|closed| !Self::is_bank_workspace(closed.workspace_id));
