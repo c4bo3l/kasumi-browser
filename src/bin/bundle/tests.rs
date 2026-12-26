@@ -1030,9 +1030,17 @@ fn connection_safety_probe_docs_and_ci_couple_to_release() {
         "--endpoint",
         "--groups",
         "--cert-error-endpoint",
+        "--cert-error-expect",
+        "--timeout",
         "--record",
         "Negotiated TLS1.3 group:",
         "Peer Temp Key:",
+        "verify error:num=",
+        "-verify_return_error",
+        "-verify_ip",
+        "-verify_hostname",
+        "parse_endpoint",
+        "build_openssl_command",
         "openssl",
     ] {
         assert!(probe.contains(needle), "probe missing {needle:?}");
@@ -1042,6 +1050,15 @@ fn connection_safety_probe_docs_and_ci_couple_to_release() {
         "test_parse_negotiated_group_handles_pqc_and_classical_output",
         "test_cli_failure_records_negotiated_group_and_writes_record",
         "test_probe_certificate_error_requires_connection_and_error",
+        "test_parse_endpoint_handles_ipv6_and_ip_literals",
+        "test_build_openssl_command_verifies_hosts_and_omits_sni_for_ip_literals",
+        "test_cli_forwards_groups_servername_and_timeout_unchanged",
+        "test_timeout_kills_child_and_reports_diagnostic",
+        "test_real_early_close_endpoint_fails_with_diagnostic",
+        "test_local_openssl_fixture_trusted_pqc_passes",
+        "test_local_openssl_fixture_untrusted_pqc_fails",
+        "test_local_openssl_fixture_negative_group_record",
+        "test_local_openssl_fixture_cert_error_expectation",
     ] {
         assert!(tests.contains(needle), "probe tests missing {needle:?}");
     }
@@ -1057,6 +1074,12 @@ fn connection_safety_probe_docs_and_ci_couple_to_release() {
         "Banking",
         "TLS 1.3",
         "Not secure",
+        "--cert-error-expect",
+        "--timeout",
+        "verify error:num=",
+        "Deterministic local fixture tests",
+        "27 tests",
+        "X25519",
     ] {
         assert!(
             docs.contains(needle),

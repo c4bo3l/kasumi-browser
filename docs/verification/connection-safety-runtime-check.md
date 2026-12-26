@@ -12,23 +12,42 @@ Script: `scripts/verify-connection-safety.py`
 
 What it does:
 
+- Parses `HOST[:PORT]` and bracketed IPv6 endpoints (`[::1]` defaults to port
+  443; unbracketed multi-colon IPv6 is rejected as malformed). IP literals are
+  verified with `-verify_ip` and omit SNI unless `--servername` is given;
+  hostnames use `-verify_hostname` and default SNI to the endpoint host.
 - Runs the system `openssl s_client -brief` against a supporting TLS 1.3
   endpoint and reads the negotiated key-exchange group from
   `Negotiated TLS1.3 group:` (or the classical `Peer Temp Key:` line).
-- Passes only when the negotiated group is `X25519MLKEM768`; any other or
-  missing group fails nonzero and prints/records the negotiated group.
+- Passes only when the negotiated group is `X25519MLKEM768`, the handshake
+  completed, and the certificate verified for the requested hostname/IP
+  (`-verify_return_error` plus `-verify_hostname`/`-verify_ip`). Any other or
+  missing group, an untrusted/expired/hostname-mismatched certificate, or a
+  failed handshake fails nonzero and prints/records the negotiated group and
+  certificate error.
 - Optionally probes a certificate-error endpoint and confirms the TLS
-  handshake completes while OpenSSL reports a certificate verification error.
+  handshake completes while OpenSSL reports a certificate verification error
+  (parsed from `Verification error:`, `verify error:num=`, or a nonzero
+  `Verify return code:`). `--cert-error-expect TEXT` matches the observed
+  error case-insensitively as a substring; an unexpected error fails and
+  records the observed error.
 - Supports `--groups` to exercise the negative path deterministically (for
-  example `--groups X25519` against the same endpoint) and `--record` to write
-  the per-platform JSON result.
+  example `--groups X25519` against the same endpoint), `--timeout SECONDS`
+  (default 25) to kill and reap a stalled `s_client` child, and `--record` to
+  write the per-platform JSON result.
+- The record keeps the nested `pqc`/`cert_error` objects and adds top-level
+  `result` (`PASS`/`FAIL`), `endpoints`, `protocol`, `negotiated_group`, and
+  `certificate_error`.
 
 Run it from the repository root:
 
 ```bash
 python3 scripts/verify-connection-safety.py \
   --endpoint cloudflare.com:443 \
-  --cert-error-endpoint self-signed.badssl.com:443
+  --cert-error-endpoint self-signed.badssl.com:443 \
+  --cert-error-expect "self-signed certificate" \
+  --timeout 10 \
+  --record /tmp/connection-safety.json
 
 python3 scripts/verify-connection-safety.py \
   --endpoint cloudflare.com:443 --groups X25519
@@ -48,11 +67,27 @@ python3 scripts/verify-connection-safety.py \
 - Automated unit tests: `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v`
   passed (8 tests).
 
+### Deterministic local fixture tests (v0.26.3)
+
+- Date: 2026-12-26
+- Platform label: `Darwin x86_64` (macOS development host)
+- OpenSSL: `OpenSSL 3.6.5 29 Sep 2026 (Library: OpenSSL 3.6.5 29 Sep 2026)`
+- Command: `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v`
+- Result: **27 tests passed offline** with no external network endpoints.
+  The suite generates ephemeral self-signed certificates with `openssl req`,
+  starts local `openssl s_server` loopback fixtures, trusts them through
+  `SSL_CERT_FILE`, and covers trusted PQC PASS, untrusted and
+  hostname-mismatched PQC FAIL, negative X25519 record, certificate-error
+  expected/unexpected `--cert-error-expect` matching, IPv6/IP-literal parsing
+  and command construction, CLI `--groups`/`--servername` forwarding, timeout
+  child kill/reap, and early-close diagnostics. PQC-group fixtures skip only
+  when the host OpenSSL lacks `X25519MLKEM768` support.
+
 ### Platform disclosure
 
 | Platform | Endpoint PQC result | Certificate-error probe | Status |
 | --- | --- | --- | --- |
-| macOS | Executed: PASS (`X25519MLKEM768`) | Executed: PASS (`self-signed certificate`) | Recorded above |
+| macOS | Executed: PASS (`X25519MLKEM768`) | Executed: PASS (`self-signed certificate`) | Recorded above; deterministic local OpenSSL fixture suite passed (27 tests) |
 | Windows | Not executed in this environment | Not executed in this environment | Unrun / owner-required |
 | Linux | Not executed; Linux support is not available yet (fail-closed launch gate) | Not executed; Linux support is not available yet | Unrun / unavailable |
 
@@ -99,3 +134,15 @@ Record each item as run or unrun; do not claim an unexecuted item as passed.
   and stale-generation/older-sequence rejection. Live CEF URL-bar checks for
   rows 11–13 remain unrun/owner-required and are not claimed as passed from
   source-level unit tests.
+- v0.26.3 hardens the endpoint probe: PQC PASS now requires certificate and
+  hostname/IP verification, IPv6/IP-literal endpoints parse correctly
+  (bracketed IPv6 defaults to 443, IP literals omit SNI), `--cert-error-expect`
+  matches observed certificate errors case-insensitively, `--timeout`
+  kills/reaps stalled children, CLI `--groups`/`--servername` values are
+  forwarded unchanged, and records include top-level
+  `result`/`endpoints`/`protocol`/`negotiated_group`/`certificate_error`.
+  The offline suite now runs 27 tests including deterministic local OpenSSL
+  fixtures (trusted PQC PASS, untrusted/hostname-mismatch FAIL, negative
+  X25519 record, cert-error expected/unexpected, timeout/early-close) without
+  external network endpoints. Live CEF checks remain unrun/owner-required and
+  are not claimed as passed from local fixture or unit tests.

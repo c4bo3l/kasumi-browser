@@ -4,6 +4,30 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.26.3 — Unreleased
+
+### Fixed
+
+- Fixed the connection-safety probe so PQC PASS requires certificate and hostname/IP verification (`-verify_return_error` with `-verify_hostname`/`-verify_ip`); untrusted, expired, or hostname-mismatched endpoints now fail nonzero and record the observed certificate error instead of reporting PQC PASS.
+- Fixed endpoint parsing for bracketed IPv6 and IP-literal endpoints: `[::1]` connects to `[::1]:443`, explicit ports are preserved, unbracketed multi-colon IPv6 fails closed as malformed, and IP literals omit SNI unless `--servername` is supplied.
+- Added `--cert-error-expect` case-insensitive matching for certificate-error probes, `--timeout` with child kill/reap for stalled `s_client` processes, unchanged CLI forwarding of `--groups`/`--servername`, and top-level record fields `result`, `endpoints`, `protocol`, `negotiated_group`, and `certificate_error` alongside the existing nested `pqc`/`cert_error` detail.
+- Added deterministic offline tests using local `openssl req`/`s_server` fixtures for trusted PQC PASS, untrusted and hostname-mismatch FAIL, negative X25519 record, certificate-error expected/unexpected matching, timeout/early-close diagnostics, parser/command construction, and CLI forwarding.
+
+### Changed
+
+- Bumped the package, canonical spec, docs, installer default, and lockfile version from `0.26.2` to `0.26.3`.
+- Synced ROADMAP with story #86 and updated the connection-safety runtime checklist with the hardened probe options, deterministic local fixture evidence, and 27-test count while live CEF checks remain unrun/owner-required.
+
+### Verification
+
+- `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v` (27 tests pass offline)
+- `cargo fmt --all -- --check`
+- `cargo test --all-targets --offline`
+- Live CEF checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`; local OpenSSL fixture tests are deterministic offline evidence only and are not claimed as live CEF runtime verification.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+---
+
 ## v0.26.2 — Unreleased
 
 ### Fixed
