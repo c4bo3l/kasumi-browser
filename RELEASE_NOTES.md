@@ -4,6 +4,27 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.26.5 — Unreleased
+
+### Changed
+
+- PQC launch-switch guard now runs on the actual browser command-line construction path: `build_browser_command_line` inspects every configured switch and value before CEF applies accepted entries, logs `tracing::error!` naming the switch/value and offending match for any PQC-disabling entry, omits rejected entries, and keeps safe siblings.
+- Expanded case-insensitive PQC guard coverage to tokens `postquantum`, `post-quantum`, `post_quantum`, `mlkem`, `ml_kem`, and `kyber`, and to switches `ssl-version-max`, `disable-post-quantum-key-exchange`, and `disable-post-quantum`; `pqc_disabling_entries` keeps its flattened offending-entry output for existing callers.
+- Recorded the narrowed PQC evidence level in `docs/decisions/adr-pqc-evidence-level.md`: host OpenSSL 3.6.5 endpoint probe plus deterministic local OpenSSL fixtures only, with browser CEF/Chromium `X25519MLKEM768` handshake verification explicitly unrun/owner-required and owner sign-off pending (HITL ticket #88).
+- Linked the ADR from `docs/verification/connection-safety-runtime-check.md` and marked browser-side PQC verification unrun/owner-required with the acceptance consequence.
+- Bumped the package, canonical spec, docs, installer default, and lockfile version from `0.26.4` to `0.26.5`.
+- Synced ROADMAP with story #88.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --lib app::flags --offline`
+- `cargo test --all-targets --offline`
+- Construction-path guard tests are source-level evidence only; live CEF/browser PQC checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+---
+
 ## v0.26.4 — Unreleased
 
 ### Added
