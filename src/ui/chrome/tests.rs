@@ -1137,6 +1137,62 @@ fn top_hud_hover_sets_the_native_tooltip() {
     );
 }
 
+fn assert_top_hud_connection_tooltip(status: ConnectionSecurity, expected: &str) {
+    let mut state = ChromeState::default();
+    let ctx = egui::Context::default();
+    let screen = top_hud_screen();
+    let mut active = tab(7, "Example", "https://example.com");
+    active.connection_security = status;
+    state.tabs = vec![active];
+    state.active_tab_id = Some(7);
+    // Center of the URL bar security icon (workspace + nav buttons + URL
+    // field inner margin + half of the 14px icon) in the 1280x800 HUD.
+    let pointer = pos2(
+        RAIL_WIDTH_EXPANDED + 8.0 + 148.0 + 4.0 + 3.0 * (TOP_HUD_BUTTON_SIZE + 4.0) + 15.0,
+        22.0,
+    );
+    let mut actions = Vec::new();
+    // egui needs a hover frame before the tooltip settles.
+    for _ in 0..3 {
+        let _ = run_top_hud_frame(
+            &ctx,
+            screen,
+            vec![egui::Event::PointerMoved(pointer)],
+            &mut state,
+            &mut actions,
+        );
+    }
+    assert_eq!(
+        state.tooltip.as_ref().map(|tooltip| tooltip.text.as_str()),
+        Some(expected)
+    );
+    assert!(
+        actions.is_empty(),
+        "hovering the connection security icon must not emit actions: {actions:?}"
+    );
+}
+
+#[test]
+fn top_hud_hover_shows_https_tls_status_tooltip() {
+    assert_top_hud_connection_tooltip(
+        ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls13,
+            certificate_valid: true,
+        },
+        "HTTPS · TLS 1.3 · certificate valid",
+    );
+}
+
+#[test]
+fn top_hud_hover_shows_http_not_secure_tooltip() {
+    assert_top_hud_connection_tooltip(ConnectionSecurity::Http, "Not secure · HTTP");
+}
+
+#[test]
+fn top_hud_hover_shows_unknown_security_tooltip() {
+    assert_top_hud_connection_tooltip(ConnectionSecurity::Unknown, "Connection security unknown");
+}
+
 #[test]
 fn page_tooltip_anchor_follows_row_and_stays_over_the_page() {
     let rail = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(RAIL_WIDTH_EXPANDED, 800.0));

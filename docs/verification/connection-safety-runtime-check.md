@@ -146,3 +146,14 @@ Record each item as run or unrun; do not claim an unexecuted item as passed.
   X25519 record, cert-error expected/unexpected, timeout/early-close) without
   external network endpoints. Live CEF checks remain unrun/owner-required and
   are not claimed as passed from local fixture or unit tests.
+- v0.26.4 adds source-level regression coverage for the Banking
+  request/certificate handler seams and missing-input CEF callbacks (cancel
+  codes `1`/`0`, `BankingHttpsUpgrade`/`BankingConnectionBlocked`, missing
+  frame treated as main, Banking-only certificate events), `create_tab_client`
+  context-bucket `is_bank` wiring (Bank vs Shared/Isolated/Private), real top
+  HUD hover render tooltips for HTTPS TLS 1.3 valid, HTTP, and Unknown,
+  pending-watchdog HTTPS retargeting, and Banking-only HTTPS frame loads via a
+  test-only frame seam. Existing connection-security mapping and missing-browser
+  status-reset tests are retained. These are unit/render source-level tests
+  only; live CEF and native UI checks in rows 1–13 remain unrun/owner-required
+  and are not claimed as passed.

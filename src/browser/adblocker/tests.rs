@@ -3,15 +3,28 @@ use super::{
     banking_navigation_outcome, certificate_error_event, create_adblock_engine,
     effective_tab_adblock_enabled, filter_list_candidates, filter_list_hash_matches,
     load_filter_list_from_candidates, map_resource_type, read_filter_list_limited, route_open_url,
-    upgrade_http_to_https, BankingNavigationAction, FirstPartyUrl, MAX_FILTER_LIST_BYTES,
-    STARTER_RULES,
+    upgrade_http_to_https, BankingNavigationAction, FirstPartyUrl, TabRequestHandler,
+    MAX_FILTER_LIST_BYTES, STARTER_RULES,
 };
+use crate::events::{BrowserEvent, BrowserEventSender, QueuedBrowserEvent};
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
-use cef::{ResourceType, WindowOpenDisposition};
+use cef::{Errorcode, ImplRequestHandler, ResourceType, WindowOpenDisposition};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
+
+fn handler_test_sender() -> (
+    BrowserEventSender,
+    crossbeam_channel::Receiver<QueuedBrowserEvent>,
+) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    (BrowserEventSender::new(tx, || {}), rx)
+}
+
+fn drain_handler_events(rx: &crossbeam_channel::Receiver<QueuedBrowserEvent>) -> Vec<BrowserEvent> {
+    rx.try_iter().map(|queued| queued.event).collect()
+}
 
 fn assert_banking_block(action: BankingNavigationAction, expected_reason: &str) {
     match action {
@@ -311,6 +324,157 @@ fn upgrade_http_to_https_preserves_path_and_rejects_non_http() {
     assert_eq!(upgrade_http_to_https("https://bank.example/"), None);
     assert_eq!(upgrade_http_to_https("about:blank"), None);
     assert_eq!(upgrade_http_to_https("not a url"), None);
+}
+
+#[test]
+fn tab_request_handler_upgrades_banking_main_frame_http_get() {
+    let (sender, rx) = handler_test_sender();
+    let handler = TabRequestHandler::for_test(21, sender, true);
+    let code =
+        handler.decide_before_browse(Some(true), Some(("GET", "http://bank.example:80/account")));
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrowserEvent::BankingHttpsUpgrade { tab_id, url } => {
+            assert_eq!(*tab_id, 21);
+            assert_eq!(url, "https://bank.example/account");
+        }
+        other => panic!("expected banking upgrade event, got {other:?}"),
+    }
+}
+
+#[test]
+fn tab_request_handler_treats_missing_frame_as_main_frame() {
+    let (sender, rx) = handler_test_sender();
+    let handler = TabRequestHandler::for_test(22, sender, true);
+
+    let code = handler.decide_before_browse(None, Some(("GET", "http://bank.example/login")));
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrowserEvent::BankingHttpsUpgrade { tab_id, url } => {
+            assert_eq!(*tab_id, 22);
+            assert_eq!(url, "https://bank.example/login");
+        }
+        other => panic!("expected banking upgrade event, got {other:?}"),
+    }
+
+    let code = handler.decide_before_browse(None, Some(("POST", "http://bank.example/transfer")));
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrowserEvent::BankingConnectionBlocked {
+            tab_id,
+            url,
+            reason,
+        } => {
+            assert_eq!(*tab_id, 22);
+            assert_eq!(url, "http://bank.example/transfer");
+            assert!(reason.contains("non-GET"), "reason: {reason}");
+        }
+        other => panic!("expected banking blocked event, got {other:?}"),
+    }
+}
+
+#[test]
+fn tab_request_handler_blocks_banking_missing_request() {
+    let (sender, rx) = handler_test_sender();
+    let handler = TabRequestHandler::for_test(23, sender, true);
+    let code = handler.decide_before_browse(Some(true), None);
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrowserEvent::BankingConnectionBlocked {
+            tab_id,
+            url,
+            reason,
+        } => {
+            assert_eq!(*tab_id, 23);
+            assert!(url.is_empty());
+            assert!(reason.contains("missing request"), "reason: {reason}");
+        }
+        other => panic!("expected banking blocked event, got {other:?}"),
+    }
+}
+
+#[test]
+fn tab_request_handler_certificate_error_blocks_only_banking() {
+    let (sender, rx) = handler_test_sender();
+    let bank = TabRequestHandler::for_test(24, sender.clone(), true);
+    let code = bank.decide_certificate_error(
+        Errorcode::CERT_COMMON_NAME_INVALID,
+        Some("https://bank.example/"),
+    );
+    assert_eq!(code, 0);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrowserEvent::BankingConnectionBlocked {
+            tab_id,
+            url,
+            reason,
+        } => {
+            assert_eq!(*tab_id, 24);
+            assert_eq!(url, "https://bank.example/");
+            assert!(reason.contains("insecure connection"), "reason: {reason}");
+        }
+        other => panic!("expected banking blocked event, got {other:?}"),
+    }
+
+    let non_bank = TabRequestHandler::for_test(240, sender, false);
+    let code = non_bank.decide_certificate_error(
+        Errorcode::CERT_COMMON_NAME_INVALID,
+        Some("https://example.com/"),
+    );
+    assert_eq!(code, 0);
+    assert!(
+        drain_handler_events(&rx).is_empty(),
+        "non-Banking certificate errors must not emit Banking events"
+    );
+}
+
+#[test]
+fn tab_request_handler_callbacks_fail_closed_for_missing_cef_inputs() {
+    let (sender, rx) = handler_test_sender();
+    let handler = TabRequestHandler::for_test(25, sender, true);
+
+    let code = handler.on_before_browse(None, None, None, 0, 0);
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrowserEvent::BankingConnectionBlocked {
+            tab_id,
+            url,
+            reason,
+        } => {
+            assert_eq!(*tab_id, 25);
+            assert!(url.is_empty());
+            assert!(reason.contains("missing request"), "reason: {reason}");
+        }
+        other => panic!("expected banking blocked event, got {other:?}"),
+    }
+
+    let code = handler.on_certificate_error(None, Errorcode::CERT_DATE_INVALID, None, None, None);
+    assert_eq!(code, 0);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrowserEvent::BankingConnectionBlocked {
+            tab_id,
+            url,
+            reason,
+        } => {
+            assert_eq!(*tab_id, 25);
+            assert!(url.is_empty());
+            assert!(reason.contains("insecure connection"), "reason: {reason}");
+        }
+        other => panic!("expected banking blocked event, got {other:?}"),
+    }
 }
 
 #[test]

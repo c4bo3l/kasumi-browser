@@ -4,6 +4,33 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.26.4 — Unreleased
+
+### Added
+
+- Added regression tests for the Banking request and certificate handler seams: Bank main-frame plain-HTTP GET returns cancel code `1` with `BankingHttpsUpgrade`, a missing frame is treated as the main frame and fails closed, a missing request returns cancel code `1` with `BankingConnectionBlocked`, certificate errors return code `0` and emit `BankingConnectionBlocked` only for Banking tabs, and missing-input CEF callbacks fail closed.
+- Added a `create_tab_client` context-bucket wiring test asserting the handler `is_bank` flag is true for Bank and false for Shared, Isolated, and Private buckets, retaining the existing connection-security mapping and missing-browser status-reset tests.
+- Added real top HUD render tests for connection-security hover tooltips: HTTPS TLS 1.3 valid (`HTTPS · TLS 1.3 · certificate valid`), plain HTTP (`Not secure · HTTP`), and Unknown (`Connection security unknown`).
+- Added a test-only Banking upgrade frame seam with recorded frame loads to pin pending-navigation watchdog HTTPS retargeting and Banking-only HTTPS frame loads without changing production navigation behavior.
+
+### Changed
+
+- Bumped the package, canonical spec, docs, installer default, and lockfile version from `0.26.3` to `0.26.4`.
+- Synced ROADMAP with story #87 and appended v0.26.4 source-level evidence to the connection-safety runtime checklist while live CEF checks remain unrun/owner-required.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --lib browser::adblocker --offline`
+- `cargo test --lib browser::client --offline`
+- `cargo test --lib browser::hibernation --offline`
+- `cargo test --lib ui::chrome --offline`
+- `cargo test --all-targets --offline`
+- Live CEF checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`; unit/render tests are source-level evidence only.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+---
+
 ## v0.26.3 — Unreleased
 
 ### Fixed
