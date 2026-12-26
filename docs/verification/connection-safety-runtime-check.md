@@ -67,6 +67,11 @@ Record each item as run or unrun; do not claim an unexecuted item as passed.
 | 3 | In the Banking workspace, navigate to a plain `http://` URL. | Original HTTP navigation is cancelled and upgraded to `https://` before credentials can load. | Automated navigation-decision tests pass; live CEF Banking check unrun (owner-required) |
 | 4 | In the Banking workspace, open a site with an invalid certificate. | Navigation is cancelled with a native Banking error toast; no page loads. | Automated certificate-error decision/event tests pass; live CEF Banking check unrun (owner-required) |
 | 5 | Navigate a normal-workspace tab to a site with an invalid certificate. | Existing normal-workspace certificate behavior is unchanged. | Source/unit coverage only; live check unrun (owner-required) |
+| 6 | In the Banking workspace, submit a plain-HTTP POST form. | POST is cancelled before any body leaves with a Banking error toast; no HTTPS upgrade/load and no GET reissue. | Automated classifier/event tests pass; live CEF Banking check unrun (owner-required) |
+| 7 | In the Banking workspace, open `view-source:http://example.com`. | Source fetch is blocked with a Banking error toast; no HTTP upgrade occurs. | Automated classifier tests pass; live CEF Banking check unrun (owner-required) |
+| 8 | In the Banking workspace, trigger four consecutive HTTPS upgrades without an HTTPS commit, then commit HTTPS. | First three attempts load HTTPS; the fourth is ignored with a Banking error toast and no state mutation; attempts reset only on the committed HTTPS `AddressChange`. | Automated tab-manager tests pass; live CEF Banking check unrun (owner-required) |
+| 9 | Spawn a Banking browser for `http://bank.example`, then try an invalid Banking spawn URL. | Plain-HTTP spawn target normalizes to HTTPS before pending check/tab URL/CEF create; invalid spawn fails closed with a log and one deduped Banking error toast and no requeue loop. | Automated spawn-seam tests pass; live CEF Banking check unrun (owner-required) |
+| 10 | In a normal-workspace tab, navigate to plain HTTP, submit a POST, use an unapproved scheme, or send a Banking upgrade event for that tab. | Existing navigation continues with no Banking event, toast, URL, or watchdog mutation. | Automated classification/tab-manager tests pass; live CEF normal-tab check unrun (owner-required) |
 
 ## Evidence notes
 
@@ -77,3 +82,9 @@ Record each item as run or unrun; do not claim an unexecuted item as passed.
 - Live CEF Banking cancellation, the native URL-bar status surface, and
   Windows/Linux runtime probes remain explicitly unrun/owner-required until
   executed and recorded here.
+- v0.26.1 adds automated source-level coverage for missing request/URL and
+  non-GET plain-HTTP blocks, the scheme allowlist and `view-source:` HTTP
+  block, the three-upgrade cap and HTTPS-commit reset, missing browser/main-frame
+  recovery, Banking spawn normalization, invalid-spawn fail-closed handling,
+  and unchanged normal tabs. Live CEF checks for rows 6–10 remain
+  unrun/owner-required and are not claimed as passed from unit tests.

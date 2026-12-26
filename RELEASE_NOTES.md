@@ -4,6 +4,31 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.26.1 — Unreleased
+
+### Fixed
+
+- Fixed the Banking connection gate to fail closed: plain-HTTP main-frame GET navigations are cancelled and upgraded to HTTPS (stripping only `:80`), while non-GET plain-HTTP navigations, missing requests/empty URLs, unapproved or malformed schemes, and `view-source:` over HTTP are blocked with a Banking error toast before credentials can load. Normal-workspace navigation and certificate handling are unchanged.
+- Fixed Banking upgrade state: consecutive upgrades are capped at three per tab; the fourth is ignored with a Banking error toast and no URL/watchdog/tab mutation, and the count resets only on a committed HTTPS `AddressChange` for a live Banking tab. Non-Banking upgrade events are ignored before any mutation.
+- Fixed missing Banking browser/main-frame recovery: unusable handles, Bank tracking, DevTools/tokens/spawn generation, and stale watchdogs are released, hibernated tabs transition to Background (or Active when active), and an HTTPS replacement spawn is queued while counting toward the same cap.
+- Fixed Banking browser spawns so plain-HTTP targets normalize to HTTPS before context acquisition, pending-check/tab-URL updates, and CEF creation; invalid Banking spawns drop the queued entry/pending check and fail closed with a log and one deduped Banking error toast instead of requeueing.
+
+### Changed
+
+- Bumped the package, canonical spec, docs, installer default, and lockfile version from `0.26.0` to `0.26.1`.
+- Synced ROADMAP with the v0.26.0 per-tab ad-block toggle (#81/PR #83), this v0.26.1 Banking connection-gate ticket (#84), and the connection-safety runtime checklist with new POST/view-source/cap/spawn/normal-tab rows marked unrun/owner-required.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --lib browser::adblocker`
+- `cargo test --lib browser::hibernation`
+- `cargo test --all-targets --offline`
+- Live CEF Banking runtime checks (plain HTTP upgrade, HTTP POST block, `view-source:http://` block, upgrade-cap toast, spawn normalization, invalid-certificate cancellation, and unchanged normal-tab navigation) remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`; unit tests are source-level evidence only.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+---
+
 ## v0.26.0 — Unreleased
 
 ### Added

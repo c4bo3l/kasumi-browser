@@ -421,13 +421,13 @@ wrap_resource_request_handler! {
 }
 
 /// Decision for a main-frame navigation observed by the Banking connection
-/// gate. Only plain-HTTP main-frame navigations in the Banking workspace are
-/// upgraded or blocked; every other navigation continues unchanged.
+/// gate. Only Banking main-frame navigations are gated; every other
+/// navigation continues unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BankingNavigationAction {
     Continue,
     Upgrade(String),
-    Block,
+    Block(String),
 }
 
 /// Upgrade a plain-HTTP URL to HTTPS. Returns `None` for non-HTTP or
@@ -445,31 +445,122 @@ pub fn upgrade_http_to_https(raw: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
-/// Resolve the Banking navigation action for a main-frame URL.
+/// Treat an absent CEF frame as the main frame so a missing frame can never
+/// bypass the Banking connection gate.
+pub fn banking_frame_is_main(observed_main_frame: Option<bool>) -> bool {
+    observed_main_frame.unwrap_or(true)
+}
+
+/// Resolve the Banking navigation action for a main-frame request. `request`
+/// carries the CEF HTTP method and URL; `None` models a missing CEF request
+/// and fails closed. Every non-Banking or non-main-frame navigation continues
+/// unchanged without a Banking event.
 pub fn banking_navigation_action(
     is_bank: bool,
     is_main_frame: bool,
-    raw_url: &str,
+    request: Option<(&str, &str)>,
 ) -> BankingNavigationAction {
     if !is_bank || !is_main_frame {
         return BankingNavigationAction::Continue;
     }
+    let Some((method, raw_url)) = request else {
+        return BankingNavigationAction::Block(
+            "Banking blocked a navigation with a missing request".to_string(),
+        );
+    };
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
+        return BankingNavigationAction::Block(
+            "Banking blocked a navigation with an empty URL".to_string(),
+        );
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
         return BankingNavigationAction::Continue;
     }
+    const VIEW_SOURCE_PREFIX: &str = "view-source:";
+    if trimmed
+        .get(..VIEW_SOURCE_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(VIEW_SOURCE_PREFIX))
+    {
+        let inner = trimmed[VIEW_SOURCE_PREFIX.len()..].trim();
+        let Ok(source) = url::Url::parse(inner) else {
+            return BankingNavigationAction::Block(
+                "Banking blocked a malformed view-source navigation".to_string(),
+            );
+        };
+        return match source.scheme() {
+            "https" => BankingNavigationAction::Continue,
+            "http" => BankingNavigationAction::Block(
+                "Banking blocked a plain-HTTP view-source navigation".to_string(),
+            ),
+            _ => BankingNavigationAction::Block(
+                "Banking blocked a view-source navigation to an unapproved scheme".to_string(),
+            ),
+        };
+    }
     match url::Url::parse(trimmed) {
-        Ok(parsed) if parsed.scheme() != "http" => BankingNavigationAction::Continue,
-        Ok(_) => match upgrade_http_to_https(trimmed) {
-            Some(url) => BankingNavigationAction::Upgrade(url),
-            None => BankingNavigationAction::Block,
+        Ok(parsed) => match parsed.scheme() {
+            "http" => {
+                if method.trim() != "GET" {
+                    BankingNavigationAction::Block(
+                        "Banking blocked a non-GET plain-HTTP navigation".to_string(),
+                    )
+                } else {
+                    match upgrade_http_to_https(trimmed) {
+                        Some(url) => BankingNavigationAction::Upgrade(url),
+                        None => BankingNavigationAction::Block(
+                            "Banking blocked a malformed plain-HTTP navigation".to_string(),
+                        ),
+                    }
+                }
+            }
+            "https" => BankingNavigationAction::Continue,
+            "chrome-devtools" | "devtools" => BankingNavigationAction::Continue,
+            scheme => BankingNavigationAction::Block(format!(
+                "Banking blocked a navigation with an unapproved scheme ({scheme})"
+            )),
         },
         Err(_) => {
-            if trimmed.to_ascii_lowercase().starts_with("http://") {
-                BankingNavigationAction::Block
+            if trimmed
+                .get(.."http:".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http:"))
+            {
+                BankingNavigationAction::Block(
+                    "Banking blocked a malformed plain-HTTP navigation".to_string(),
+                )
             } else {
-                BankingNavigationAction::Continue
+                BankingNavigationAction::Block(
+                    "Banking blocked a navigation with a malformed URL".to_string(),
+                )
             }
+        }
+    }
+}
+
+/// Convert the classifier decision into CEF's `on_before_browse` return code
+/// and the optional native event. Normal-tab and non-main-frame requests
+/// return Continue with no event.
+pub fn banking_navigation_outcome(
+    is_bank: bool,
+    is_main_frame: bool,
+    tab_id: u64,
+    request: Option<(&str, &str)>,
+) -> (i32, Option<BrowserEvent>) {
+    match banking_navigation_action(is_bank, is_main_frame, request) {
+        BankingNavigationAction::Continue => (0, None),
+        BankingNavigationAction::Upgrade(url) => {
+            (1, Some(BrowserEvent::BankingHttpsUpgrade { tab_id, url }))
+        }
+        BankingNavigationAction::Block(reason) => {
+            let url = request.map(|(_, url)| url.to_string()).unwrap_or_default();
+            (
+                1,
+                Some(BrowserEvent::BankingConnectionBlocked {
+                    tab_id,
+                    url,
+                    reason,
+                }),
+            )
         }
     }
 }
@@ -516,35 +607,25 @@ wrap_request_handler! {
             _user_gesture: i32,
             _is_redirect: i32,
         ) -> i32 {
-            if !self.is_bank {
-                return 0;
-            }
             // Treat a missing frame as a main-frame navigation so a Banking
             // HTTP request can never bypass the connection gate.
-            let is_main_frame = frame.map_or(true, |frame| frame.is_main() != 0);
-            let url = request
-                .map(|request| CefString::from(&request.url()).to_string())
-                .unwrap_or_default();
-            match banking_navigation_action(self.is_bank, is_main_frame, &url) {
-                BankingNavigationAction::Continue => 0,
-                BankingNavigationAction::Upgrade(upgraded) => {
-                    let _ = self.event_sender.send(BrowserEvent::BankingHttpsUpgrade {
-                        tab_id: self.tab_id,
-                        url: upgraded,
-                    });
-                    1
-                }
-                BankingNavigationAction::Block => {
-                    let _ = self
-                        .event_sender
-                        .send(BrowserEvent::BankingConnectionBlocked {
-                            tab_id: self.tab_id,
-                            url,
-                            reason: "Banking blocked a malformed plain-HTTP navigation".to_string(),
-                        });
-                    1
-                }
+            let is_main_frame =
+                banking_frame_is_main(frame.map(|frame| frame.is_main() != 0));
+            let request_parts = request.map(|request| {
+                (
+                    CefString::from(&request.method()).to_string(),
+                    CefString::from(&request.url()).to_string(),
+                )
+            });
+            let request = request_parts
+                .as_ref()
+                .map(|(method, url)| (method.as_str(), url.as_str()));
+            let (return_code, event) =
+                banking_navigation_outcome(self.is_bank, is_main_frame, self.tab_id, request);
+            if let Some(event) = event {
+                let _ = self.event_sender.send(event);
             }
+            return_code
         }
 
         fn on_certificate_error(
