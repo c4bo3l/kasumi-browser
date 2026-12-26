@@ -23,6 +23,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - `cargo test --lib`
 - `cargo check --all-targets`
 - Live-CEF/runtime checks (real request cancellation in a launched app, real shield click/tooltip rendering, and hibernation wake) are unrun/owner-required and are not claimed as passed; the unit/render tests are source-level evidence only.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
 
 ---
 
