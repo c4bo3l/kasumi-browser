@@ -497,6 +497,11 @@ pub struct Tab {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub blocked_requests: u32,
+    /// This tab's own ad-blocking switch (default on). Shared lock-free with
+    /// the tab's CEF request handler; effective enforcement also requires the
+    /// global `TabManager::adblock_enabled` preference. Runtime-only state that
+    /// survives reloads, navigations, and hibernation wake for the tab.
+    pub adblock_enabled: Arc<AtomicBool>,
     pub connection_security: ConnectionSecurity,
     pub pinned: bool,
     pub state: TabState,
@@ -516,6 +521,10 @@ impl std::fmt::Debug for Tab {
             .field("can_go_back", &self.can_go_back)
             .field("can_go_forward", &self.can_go_forward)
             .field("blocked_requests", &self.blocked_requests)
+            .field(
+                "adblock_enabled",
+                &self.adblock_enabled.load(Ordering::Relaxed),
+            )
             .field("connection_security", &self.connection_security)
             .field("pinned", &self.pinned)
             .field("state", &self.state)
@@ -3288,6 +3297,7 @@ impl TabManager {
                 can_go_back: false,
                 can_go_forward: false,
                 blocked_requests: 0,
+                adblock_enabled: Arc::new(AtomicBool::new(true)),
                 connection_security: ConnectionSecurity::Unknown,
                 pinned: snapshot.is_pinned,
                 state: TabState::Hibernated,
@@ -3756,6 +3766,7 @@ impl TabManager {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            adblock_enabled: Arc::new(AtomicBool::new(true)),
             connection_security: ConnectionSecurity::Unknown,
             pinned,
             state: if make_active {
@@ -3777,6 +3788,27 @@ impl TabManager {
         }
 
         id
+    }
+
+    /// Flip one tab's own ad-blocking switch. The global preference always
+    /// wins: while it is off this is a no-op that leaves the tab's stored
+    /// choice untouched. The choice is runtime tab state only and survives
+    /// reloads, navigations, and hibernation wake for this tab.
+    pub fn toggle_tab_adblock(&mut self, tab_id: u64) -> bool {
+        if !self.adblock_enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        let enabled = !tab.adblock_enabled.load(Ordering::Acquire);
+        tab.adblock_enabled.store(enabled, Ordering::Release);
+        tracing::info!(
+            "Ad blocking for tab {} is now {}",
+            tab_id,
+            if enabled { "enabled" } else { "disabled" }
+        );
+        true
     }
 
     /// Toggle a tab between the compact pinned section and the normal tabs of
@@ -4559,11 +4591,11 @@ impl TabManager {
         // workspace's effective storage mode (or the ephemeral private bucket).
         // Missing contexts fail closed; CEF's persistent global context is
         // never used as a fallback.
-        let Some(workspace_id) = self
+        let Some((workspace_id, tab_adblock_enabled)) = self
             .tabs
             .iter()
             .find(|tab| tab.id == tab_id)
-            .map(|tab| tab.workspace_id)
+            .map(|tab| (tab.workspace_id, Arc::clone(&tab.adblock_enabled)))
         else {
             tracing::error!("Refusing to spawn browser for missing tab {tab_id}");
             self.pending_navigation_checks.remove(&tab_id);
@@ -4625,6 +4657,7 @@ impl TabManager {
             self.event_sender.clone(),
             self.adblock_engine.clone(),
             Arc::clone(&self.adblock_enabled),
+            tab_adblock_enabled,
             top_frame_url,
             self.download_preferences.clone(),
             print_options_receiver,
@@ -6093,8 +6126,15 @@ impl TabManager {
                 self.queue_bank_toast(ToastKind::Error, "Banking", reason);
             }
             BrowserEvent::RequestBlocked { tab_id } => {
+                // Re-check the effective gate when the event is handled so a
+                // stale event queued just before a tab/global toggle does not
+                // increment the count after blocking was switched off.
+                let global_enabled = self.adblock_enabled.load(Ordering::Acquire);
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.blocked_requests += 1;
+                    let tab_enabled = tab.adblock_enabled.load(Ordering::Acquire);
+                    if adblocker::effective_tab_adblock_enabled(global_enabled, tab_enabled) {
+                        tab.blocked_requests += 1;
+                    }
                 }
             }
             BrowserEvent::FindResult {
@@ -7400,6 +7440,9 @@ impl TabManager {
             UiAction::TogglePinTab { tab_id } => {
                 self.toggle_pin_tab(tab_id);
             }
+            UiAction::ToggleTabAdblock { tab_id } => {
+                self.toggle_tab_adblock(tab_id);
+            }
             UiAction::SelectTab { tab_id } => {
                 self.focus_tab(tab_id);
             }
@@ -8035,6 +8078,7 @@ impl TabManager {
                     TabState::Hibernated => TabDisplayState::Hibernated,
                 },
                 blocked_requests: t.blocked_requests,
+                adblock_enabled: t.adblock_enabled.load(Ordering::Acquire),
                 connection_security: t.connection_security,
                 can_go_back: t.can_go_back,
                 can_go_forward: t.can_go_forward,

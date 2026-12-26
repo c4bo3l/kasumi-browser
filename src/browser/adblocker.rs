@@ -330,6 +330,12 @@ pub fn adblock_applies_to(resource_type: &str) -> bool {
     resource_type != "main_frame"
 }
 
+/// Effective ad-blocking gate for one tab: the global preference and the tab's
+/// own switch must both be on. Global-off always wins over a per-tab on.
+pub fn effective_tab_adblock_enabled(global_enabled: bool, tab_enabled: bool) -> bool {
+    global_enabled && tab_enabled
+}
+
 fn map_resource_type(rt: ResourceType) -> &'static str {
     match rt {
         ResourceType::SCRIPT => "script",
@@ -352,6 +358,7 @@ wrap_resource_request_handler! {
         event_sender: BrowserEventSender,
         engine: Arc<Engine>,
         enabled: Arc<AtomicBool>,
+        tab_enabled: Arc<AtomicBool>,
         first_party_url: Arc<FirstPartyUrl>,
     }
 
@@ -363,7 +370,9 @@ wrap_resource_request_handler! {
             request: Option<&mut cef::Request>,
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
-            if !self.enabled.load(Ordering::Acquire) {
+            let global_enabled = self.enabled.load(Ordering::Acquire);
+            let tab_enabled = self.tab_enabled.load(Ordering::Acquire);
+            if !effective_tab_adblock_enabled(global_enabled, tab_enabled) {
                 return ReturnValue::CONTINUE;
             }
 
@@ -603,6 +612,7 @@ pub fn create_tab_request_handler(
     event_sender: BrowserEventSender,
     engine: Arc<Engine>,
     enabled: Arc<AtomicBool>,
+    tab_enabled: Arc<AtomicBool>,
     first_party_url: Arc<FirstPartyUrl>,
     is_bank: bool,
 ) -> RequestHandler {
@@ -611,6 +621,7 @@ pub fn create_tab_request_handler(
         event_sender.clone(),
         engine,
         enabled,
+        tab_enabled,
         first_party_url,
     );
     TabRequestHandler::new(res_handler.into(), event_sender, tab_id, is_bank)

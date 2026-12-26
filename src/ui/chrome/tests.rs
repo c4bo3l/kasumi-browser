@@ -1,5 +1,5 @@
 use egui::{pos2, vec2, Color32};
-use egui_material_icons::icons::ICON_VISIBILITY_OFF;
+use egui_material_icons::icons::{ICON_SHIELD, ICON_VISIBILITY_OFF};
 use std::path::PathBuf;
 
 use super::{
@@ -21,7 +21,7 @@ use super::{
     PermissionPromptKind, PrintDialogState, RailEntry, RailIcon, RailMenuAction, SettingsTab,
     TabDisplayState, TabInfo, ToastKind, TopHudNav, WorkspaceInfo, RAIL_STATUS_HEIGHT,
     RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED, TOOLTIP_HEIGHT_COLLAPSED,
-    TOOLTIP_HEIGHT_EXPANDED, TOOLTIP_MAX_WIDTH,
+    TOOLTIP_HEIGHT_EXPANDED, TOOLTIP_MAX_WIDTH, TOP_HUD_BUTTON_SIZE,
 };
 use crate::config::{
     BrowserPreferences, SearchEngine, Workspace, WorkspaceColor, WorkspaceIcon,
@@ -47,6 +47,7 @@ fn tab(id: u64, title: &str, url: &str) -> TabInfo {
         is_loading: false,
         display_state: TabDisplayState::Background,
         blocked_requests: 0,
+        adblock_enabled: true,
         connection_security: ConnectionSecurity::Unknown,
         can_go_back: false,
         can_go_forward: false,
@@ -783,6 +784,249 @@ fn top_hud_tooltip_anchor_clamps_to_the_left_window_edge() {
 fn blocked_shield_tooltips_the_count_without_a_numeric_badge() {
     assert_eq!(ChromeRenderer::blocked_tooltip(0), "0 ads blocked");
     assert_eq!(ChromeRenderer::blocked_tooltip(7), "7 ads blocked");
+}
+
+#[test]
+fn blocked_shield_helpers_style_disabled_state_and_keep_enabled_counts() {
+    assert_eq!(ChromeRenderer::shield_tooltip(0, true), "0 ads blocked");
+    assert_eq!(ChromeRenderer::shield_tooltip(7, true), "7 ads blocked");
+    assert_eq!(
+        ChromeRenderer::shield_tooltip(0, false),
+        "Ad blocking off for this tab"
+    );
+    assert_eq!(
+        ChromeRenderer::shield_tooltip(7, false),
+        "Ad blocking off for this tab"
+    );
+
+    for palette in [ChromePalette::DARK, ChromePalette::LIGHT] {
+        assert_eq!(
+            ChromeRenderer::shield_color(7, true, &palette),
+            palette.shield_ok
+        );
+        assert_eq!(
+            ChromeRenderer::shield_color(0, true, &palette),
+            palette.text_dim
+        );
+        // Disabled styling takes precedence over the blocked > 0 green style
+        // and differs from the enabled grey style.
+        assert_eq!(
+            ChromeRenderer::shield_color(7, false, &palette),
+            palette.shield_disabled
+        );
+        assert_eq!(
+            ChromeRenderer::shield_color(0, false, &palette),
+            palette.shield_disabled
+        );
+        assert_ne!(palette.shield_disabled, palette.shield_ok);
+        assert_ne!(palette.shield_disabled, palette.text_dim);
+        assert_ne!(palette.shield_disabled, palette.menu_disabled);
+    }
+    assert_ne!(
+        ChromePalette::DARK.shield_disabled,
+        ChromePalette::LIGHT.shield_disabled
+    );
+
+    assert_eq!(
+        ChromeRenderer::shield_toggle_action(Some(7), true),
+        Some(UiAction::ToggleTabAdblock { tab_id: 7 })
+    );
+    assert_eq!(ChromeRenderer::shield_toggle_action(Some(7), false), None);
+    assert_eq!(ChromeRenderer::shield_toggle_action(None, true), None);
+}
+
+fn top_hud_screen() -> egui::Rect {
+    egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))
+}
+
+fn top_hud_shield_center(screen: egui::Rect) -> egui::Pos2 {
+    // Right-to-left HUD order: Settings, RAM, shield; 28px buttons, 4px spacing,
+    // and an 8px right inner margin on the HUD frame.
+    pos2(
+        screen.right()
+            - 8.0
+            - TOP_HUD_BUTTON_SIZE
+            - 4.0
+            - TOP_HUD_BUTTON_SIZE
+            - 4.0
+            - TOP_HUD_BUTTON_SIZE * 0.5,
+        TOP_HUD_HEIGHT * 0.5,
+    )
+}
+
+fn run_top_hud_frame(
+    ctx: &egui::Context,
+    screen: egui::Rect,
+    events: Vec<egui::Event>,
+    state: &mut ChromeState,
+    actions: &mut Vec<UiAction>,
+) -> egui::FullOutput {
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        events,
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(raw, |ui| {
+        ChromeRenderer::build_top_hud(ui.ctx(), state, actions);
+    });
+    output.textures_delta.clear();
+    output
+}
+
+fn collect_glyph_colors(shape: &egui::Shape, glyph: &str, out: &mut Vec<Color32>) {
+    match shape {
+        egui::Shape::Text(text) => {
+            if text.galley.text() == glyph {
+                let section_color = text
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|section| section.format.color);
+                let color = text.override_text_color.unwrap_or_else(|| {
+                    section_color
+                        .filter(|color| *color != Color32::PLACEHOLDER)
+                        .unwrap_or(text.fallback_color)
+                });
+                out.push(color);
+            }
+        }
+        egui::Shape::Vec(shapes) => {
+            for child in shapes {
+                collect_glyph_colors(child, glyph, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn top_hud_shield_tooltip_and_colour_reflect_global_and_tab_state() {
+    let screen = top_hud_screen();
+    let pointer = top_hud_shield_center(screen);
+    for (global_enabled, tab_enabled) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let effective = global_enabled && tab_enabled;
+        let ctx = egui::Context::default();
+        let mut state = ChromeState::default();
+        let mut active = tab(7, "Example", "https://example.com");
+        active.blocked_requests = 7;
+        active.adblock_enabled = tab_enabled;
+        state.tabs = vec![active];
+        state.active_tab_id = Some(7);
+        state.preferences.adblock_enabled = global_enabled;
+        let palette = state.palette();
+        let mut actions = Vec::new();
+        let mut output = None;
+        // egui needs a hover frame before the tooltip settles.
+        for _ in 0..3 {
+            output = Some(run_top_hud_frame(
+                &ctx,
+                screen,
+                vec![egui::Event::PointerMoved(pointer)],
+                &mut state,
+                &mut actions,
+            ));
+        }
+        let label = format!("global={global_enabled} tab={tab_enabled}");
+        assert_eq!(
+            state.tooltip.as_ref().map(|tooltip| tooltip.text.as_str()),
+            Some(if effective {
+                "7 ads blocked"
+            } else {
+                "Ad blocking off for this tab"
+            }),
+            "tooltip for {label}"
+        );
+        let expected_color = if effective {
+            palette.shield_ok
+        } else {
+            palette.shield_disabled
+        };
+        assert_eq!(
+            ChromeRenderer::shield_color(7, effective, &palette),
+            expected_color,
+            "helper colour for {label}"
+        );
+        let shield_glyph: &str = ICON_SHIELD.into();
+        let mut painted = Vec::new();
+        for clipped in &output.expect("rendered frame").shapes {
+            collect_glyph_colors(&clipped.shape, shield_glyph, &mut painted);
+        }
+        assert_eq!(
+            painted,
+            vec![expected_color],
+            "painted shield colour for {label}"
+        );
+        assert!(
+            actions.is_empty(),
+            "hover must not emit actions for {label}"
+        );
+    }
+}
+
+#[test]
+fn top_hud_shield_click_emits_toggle_and_is_suppressed_while_global_adblock_is_off() {
+    let screen = top_hud_screen();
+    let pointer = top_hud_shield_center(screen);
+    for (global_enabled, tab_enabled, expect_action) in [
+        (true, true, true),
+        (true, false, true),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let ctx = egui::Context::default();
+        let mut state = ChromeState::default();
+        let mut active = tab(7, "Example", "https://example.com");
+        active.adblock_enabled = tab_enabled;
+        state.tabs = vec![active];
+        state.active_tab_id = Some(7);
+        state.preferences.adblock_enabled = global_enabled;
+        let mut actions = Vec::new();
+        // Warm up the HUD layout so egui's interaction state knows the
+        // shield's rect, then press and release the primary pointer button
+        // over the shield center.
+        for _ in 0..3 {
+            let _ = run_top_hud_frame(
+                &ctx,
+                screen,
+                vec![egui::Event::PointerMoved(pointer)],
+                &mut state,
+                &mut actions,
+            );
+        }
+        for pressed in [true, false] {
+            let _ = run_top_hud_frame(
+                &ctx,
+                screen,
+                vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::PointerButton {
+                        pos: pointer,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut state,
+                &mut actions,
+            );
+        }
+        let label = format!("global={global_enabled} tab={tab_enabled}");
+        if expect_action {
+            assert_eq!(
+                actions,
+                vec![UiAction::ToggleTabAdblock { tab_id: 7 }],
+                "shield click should toggle for {label}"
+            );
+        } else {
+            assert!(
+                actions.is_empty(),
+                "shield click must be suppressed for {label}: {actions:?}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -33,6 +33,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -115,6 +116,7 @@ fn add_permission_test_tab(manager: &mut TabManager, id: u64) {
         can_go_back: false,
         can_go_forward: false,
         blocked_requests: 0,
+        adblock_enabled: Arc::new(AtomicBool::new(true)),
         connection_security: crate::events::ConnectionSecurity::Unknown,
         pinned: false,
         state: TabState::Active,
@@ -1018,6 +1020,7 @@ fn closed_tab_captures_url_title_and_original_position() {
         can_go_back: true,
         can_go_forward: false,
         blocked_requests: 12,
+        adblock_enabled: Arc::new(AtomicBool::new(true)),
         connection_security: crate::events::ConnectionSecurity::Unknown,
         pinned: true,
         state: TabState::Background {
@@ -1047,6 +1050,7 @@ fn pinned_insertion_indexes_preserve_section_order() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            adblock_enabled: Arc::new(AtomicBool::new(true)),
             connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: true,
             state: TabState::Active,
@@ -1063,6 +1067,7 @@ fn pinned_insertion_indexes_preserve_section_order() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            adblock_enabled: Arc::new(AtomicBool::new(true)),
             connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: true,
             state: TabState::Hibernated,
@@ -1079,6 +1084,7 @@ fn pinned_insertion_indexes_preserve_section_order() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            adblock_enabled: Arc::new(AtomicBool::new(true)),
             connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: false,
             state: TabState::Hibernated,
@@ -1131,6 +1137,7 @@ fn insertion_indexes_respect_workspace_groups() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            adblock_enabled: Arc::new(AtomicBool::new(true)),
             connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: true,
             state: TabState::Hibernated,
@@ -1147,6 +1154,7 @@ fn insertion_indexes_respect_workspace_groups() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            adblock_enabled: Arc::new(AtomicBool::new(true)),
             connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: false,
             state: TabState::Hibernated,
@@ -1163,6 +1171,7 @@ fn insertion_indexes_respect_workspace_groups() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            adblock_enabled: Arc::new(AtomicBool::new(true)),
             connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: true,
             state: TabState::Hibernated,
@@ -1179,6 +1188,7 @@ fn insertion_indexes_respect_workspace_groups() {
             can_go_back: false,
             can_go_forward: false,
             blocked_requests: 0,
+            adblock_enabled: Arc::new(AtomicBool::new(true)),
             connection_security: crate::events::ConnectionSecurity::Unknown,
             pinned: false,
             state: TabState::Hibernated,
@@ -4527,6 +4537,7 @@ fn add_bank_test_tab(manager: &mut TabManager) -> u64 {
         can_go_back: false,
         can_go_forward: false,
         blocked_requests: 0,
+        adblock_enabled: Arc::new(AtomicBool::new(true)),
         connection_security: crate::events::ConnectionSecurity::Unknown,
         pinned: false,
         state: TabState::Active,
@@ -7173,6 +7184,7 @@ fn bookkeep_browser_created_installs_captured_bucket_and_handles_bank_tracking()
         can_go_back: false,
         can_go_forward: false,
         blocked_requests: 0,
+        adblock_enabled: Arc::new(AtomicBool::new(true)),
         connection_security: crate::events::ConnectionSecurity::Unknown,
         pinned: false,
         state: TabState::Active,
@@ -7467,4 +7479,290 @@ fn close_all_browsers_production_path_captures_and_clears_bucket_tracking() {
         "Banking cache cleanup runs from production close_all_browsers"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn tab_adblock_enabled(manager: &TabManager, tab_id: u64) -> bool {
+    manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .map(|tab| tab.adblock_enabled.load(Ordering::Acquire))
+        .unwrap_or_else(|| panic!("missing tab {tab_id}"))
+}
+
+fn tab_blocked_requests(manager: &TabManager, tab_id: u64) -> u32 {
+    manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .map(|tab| tab.blocked_requests)
+        .unwrap_or_else(|| panic!("missing tab {tab_id}"))
+}
+
+fn effective_tab_adblock(manager: &TabManager, tab_id: u64) -> bool {
+    crate::browser::adblocker::effective_tab_adblock_enabled(
+        manager.adblock_enabled.load(Ordering::Acquire),
+        tab_adblock_enabled(manager, tab_id),
+    )
+}
+
+#[test]
+fn per_tab_adblock_starts_enabled_for_new_restored_and_duplicated_tabs() {
+    let (mut manager, _db_rx, active_id) = test_manager_with_storage();
+    assert!(tab_adblock_enabled(&manager, active_id));
+
+    let background_id = manager.create_tab(Some("https://background.example".to_string()), false);
+    assert!(tab_adblock_enabled(&manager, background_id));
+
+    // Duplicating a disabled tab still creates a fresh enabled tab.
+    manager.handle_ui_action(UiAction::ToggleTabAdblock { tab_id: active_id });
+    assert!(!tab_adblock_enabled(&manager, active_id));
+    let ids_before: Vec<u64> = manager.tabs.iter().map(|tab| tab.id).collect();
+    manager.handle_ui_action(UiAction::DuplicateTab { tab_id: active_id });
+    let duplicate_id = manager
+        .tabs
+        .iter()
+        .find(|tab| !ids_before.contains(&tab.id))
+        .map(|tab| tab.id)
+        .expect("duplicate tab");
+    assert!(tab_adblock_enabled(&manager, duplicate_id));
+    assert!(!tab_adblock_enabled(&manager, active_id));
+
+    // Restored session tabs start enabled.
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut restored_manager = TabManager::new(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        test_workspace_cache_root(),
+        &BrowserPreferences::default(),
+        vec![Workspace::default_workspace()],
+        vec![],
+    );
+    restored_manager.restore_session(vec![
+        SessionTabSnapshot {
+            workspace_id: Workspace::DEFAULT_ID,
+            url: "https://restored-one.example".to_string(),
+            title: "Restored One".to_string(),
+            is_active: true,
+            is_hibernated: true,
+            is_pinned: false,
+        },
+        SessionTabSnapshot {
+            workspace_id: Workspace::DEFAULT_ID,
+            url: "https://restored-two.example".to_string(),
+            title: "Restored Two".to_string(),
+            is_active: false,
+            is_hibernated: true,
+            is_pinned: false,
+        },
+    ]);
+    assert_eq!(restored_manager.tabs.len(), 2);
+    assert!(restored_manager
+        .tabs
+        .iter()
+        .all(|tab| tab.adblock_enabled.load(Ordering::Acquire)));
+}
+
+#[test]
+fn toggle_tab_adblock_is_isolated_per_tab_and_projected_to_chrome_state() {
+    let (mut manager, _db_rx, tab_a) = test_manager_with_storage();
+    let tab_b = manager.create_tab(Some("https://sibling.example".to_string()), false);
+    assert!(tab_adblock_enabled(&manager, tab_a));
+    assert!(tab_adblock_enabled(&manager, tab_b));
+
+    manager.handle_ui_action(UiAction::ToggleTabAdblock { tab_id: tab_a });
+    assert!(!tab_adblock_enabled(&manager, tab_a));
+    assert!(tab_adblock_enabled(&manager, tab_b));
+    assert!(!effective_tab_adblock(&manager, tab_a));
+    assert!(effective_tab_adblock(&manager, tab_b));
+
+    let mut chrome = ChromeState::default();
+    manager.update_chrome_state(&mut chrome);
+    assert_eq!(
+        chrome
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_a)
+            .map(|tab| tab.adblock_enabled),
+        Some(false)
+    );
+    assert_eq!(
+        chrome
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_b)
+            .map(|tab| tab.adblock_enabled),
+        Some(true)
+    );
+
+    // Clicking again re-enables only the target tab.
+    manager.handle_ui_action(UiAction::ToggleTabAdblock { tab_id: tab_a });
+    assert!(tab_adblock_enabled(&manager, tab_a));
+    assert!(tab_adblock_enabled(&manager, tab_b));
+    assert!(effective_tab_adblock(&manager, tab_a));
+    let mut chrome = ChromeState::default();
+    manager.update_chrome_state(&mut chrome);
+    assert_eq!(
+        chrome
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_a)
+            .map(|tab| tab.adblock_enabled),
+        Some(true)
+    );
+}
+
+#[test]
+fn global_adblock_off_makes_toggle_a_noop_and_preserves_tab_flags() {
+    let (mut manager, _db_rx, tab_a) = test_manager_with_storage();
+    let tab_b = manager.create_tab(Some("https://sibling.example".to_string()), false);
+    manager.handle_ui_action(UiAction::ToggleTabAdblock { tab_id: tab_a });
+    assert!(!tab_adblock_enabled(&manager, tab_a));
+    assert!(tab_adblock_enabled(&manager, tab_b));
+
+    let global_off = BrowserPreferences {
+        adblock_enabled: false,
+        ..BrowserPreferences::default()
+    };
+    manager.apply_preferences(&global_off);
+    assert!(!manager.adblock_enabled.load(Ordering::Acquire));
+    assert!(!tab_adblock_enabled(&manager, tab_a));
+    assert!(tab_adblock_enabled(&manager, tab_b));
+
+    // Global off wins for every tab; toggles are no-ops leaving flags untouched.
+    manager.handle_ui_action(UiAction::ToggleTabAdblock { tab_id: tab_a });
+    manager.handle_ui_action(UiAction::ToggleTabAdblock { tab_id: tab_b });
+    assert!(!tab_adblock_enabled(&manager, tab_a));
+    assert!(tab_adblock_enabled(&manager, tab_b));
+    assert!(!effective_tab_adblock(&manager, tab_a));
+    assert!(!effective_tab_adblock(&manager, tab_b));
+}
+
+#[test]
+fn global_adblock_restore_enforces_enabled_tabs_and_keeps_disabled_tab_off() {
+    let (mut manager, _db_rx, tab_a) = test_manager_with_storage();
+    let tab_b = manager.create_tab(Some("https://sibling.example".to_string()), false);
+    manager.handle_ui_action(UiAction::ToggleTabAdblock { tab_id: tab_a });
+    assert!(!tab_adblock_enabled(&manager, tab_a));
+
+    let mut prefs = BrowserPreferences::default();
+    prefs.adblock_enabled = false;
+    manager.apply_preferences(&prefs);
+    assert!(!tab_adblock_enabled(&manager, tab_a));
+    assert!(tab_adblock_enabled(&manager, tab_b));
+
+    prefs.adblock_enabled = true;
+    manager.apply_preferences(&prefs);
+    assert!(!tab_adblock_enabled(&manager, tab_a));
+    assert!(tab_adblock_enabled(&manager, tab_b));
+    assert!(!effective_tab_adblock(&manager, tab_a));
+    assert!(effective_tab_adblock(&manager, tab_b));
+}
+
+#[test]
+fn tab_adblock_choice_survives_hibernation_and_wake() {
+    let (mut manager, _db_rx, active_id) = test_manager_with_storage();
+    let tab_id = manager.create_background_tab("https://disabled.example".to_string());
+    assert_eq!(manager.active_tab_id, Some(active_id));
+    manager.handle_ui_action(UiAction::ToggleTabAdblock { tab_id });
+    assert!(!tab_adblock_enabled(&manager, tab_id));
+    let flag = Arc::clone(
+        &manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .expect("tab")
+            .adblock_enabled,
+    );
+    assert!(!flag.load(Ordering::Acquire));
+
+    assert!(manager.hibernate_tab(tab_id));
+    let hibernated = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("tab");
+    assert_eq!(hibernated.state, TabState::Hibernated);
+    assert!(!hibernated.adblock_enabled.load(Ordering::Acquire));
+    assert!(Arc::ptr_eq(&flag, &hibernated.adblock_enabled));
+
+    manager.focus_tab(tab_id);
+    let awake = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("tab");
+    assert_eq!(awake.state, TabState::Active);
+    assert!(!awake.adblock_enabled.load(Ordering::Acquire));
+    assert!(Arc::ptr_eq(&flag, &awake.adblock_enabled));
+
+    // Reload and navigation keep the same per-tab choice and Arc.
+    manager.handle_ui_action(UiAction::Reload {
+        tab_id,
+        ignore_cache: false,
+    });
+    assert!(!tab_adblock_enabled(&manager, tab_id));
+    manager.handle_ui_action(UiAction::Navigate {
+        tab_id,
+        url: "https://navigated.example/".to_string(),
+    });
+    assert!(!tab_adblock_enabled(&manager, tab_id));
+    let navigated = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("tab");
+    assert!(Arc::ptr_eq(&flag, &navigated.adblock_enabled));
+
+    // Sibling tabs keep their own enabled default.
+    assert!(tab_adblock_enabled(&manager, active_id));
+}
+
+#[test]
+fn request_blocked_count_freezes_while_tab_or_global_adblock_is_off() {
+    let (mut manager, _db_rx, tab_a) = test_manager_with_storage();
+    let tab_b = manager.create_tab(Some("https://sibling.example".to_string()), false);
+
+    // Disable tab A, then queue stale RequestBlocked events before pumping.
+    manager.handle_ui_action(UiAction::ToggleTabAdblock { tab_id: tab_a });
+    manager
+        .event_sender
+        .send(BrowserEvent::RequestBlocked { tab_id: tab_a })
+        .expect("send stale event");
+    manager
+        .event_sender
+        .send(BrowserEvent::RequestBlocked { tab_id: tab_b })
+        .expect("send sibling event");
+    assert!(manager.pump_events());
+    assert_eq!(tab_blocked_requests(&manager, tab_a), 0);
+    assert_eq!(tab_blocked_requests(&manager, tab_b), 1);
+
+    // Global off freezes the enabled tab too.
+    let mut prefs = BrowserPreferences::default();
+    prefs.adblock_enabled = false;
+    manager.apply_preferences(&prefs);
+    manager.handle_browser_event(BrowserEvent::RequestBlocked { tab_id: tab_b });
+    assert_eq!(tab_blocked_requests(&manager, tab_b), 1);
+
+    // Global on resumes counting; the disabled tab stays frozen.
+    prefs.adblock_enabled = true;
+    manager.apply_preferences(&prefs);
+    manager.handle_browser_event(BrowserEvent::RequestBlocked { tab_id: tab_a });
+    assert_eq!(tab_blocked_requests(&manager, tab_a), 0);
+    manager.handle_browser_event(BrowserEvent::RequestBlocked { tab_id: tab_b });
+    assert_eq!(tab_blocked_requests(&manager, tab_b), 2);
+
+    // Re-enabling the tab resumes counting for it.
+    manager.handle_ui_action(UiAction::ToggleTabAdblock { tab_id: tab_a });
+    manager.handle_browser_event(BrowserEvent::RequestBlocked { tab_id: tab_a });
+    assert_eq!(tab_blocked_requests(&manager, tab_a), 1);
 }

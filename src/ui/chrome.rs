@@ -67,6 +67,9 @@ pub struct ChromePalette {
     pub brand: Color32,
     pub section_label: Color32,
     pub shield_ok: Color32,
+    /// Distinct colour for the blocked-ads shield while ad blocking is off for
+    /// the active tab (per-tab switch off or the global preference off).
+    pub shield_disabled: Color32,
     pub scrim: Color32,
     pub palette_bg: Color32,
     pub palette_border: Color32,
@@ -99,6 +102,7 @@ impl ChromePalette {
         brand: Color32::from_rgb(150, 185, 235),
         section_label: Color32::from_rgb(125, 130, 140),
         shield_ok: Color32::from_rgb(80, 200, 120),
+        shield_disabled: Color32::from_rgb(214, 116, 91),
         scrim: Color32::from_rgba_premultiplied(0, 0, 0, 150),
         palette_bg: Color32::from_rgb(30, 32, 38),
         palette_border: Color32::from_rgb(72, 88, 116),
@@ -130,6 +134,7 @@ impl ChromePalette {
         brand: Color32::from_rgb(36, 92, 158),
         section_label: Color32::from_rgb(107, 114, 128),
         shield_ok: Color32::from_rgb(31, 138, 76),
+        shield_disabled: Color32::from_rgb(183, 68, 49),
         scrim: Color32::from_rgba_premultiplied(4, 5, 10, 60),
         palette_bg: Color32::from_rgb(255, 255, 255),
         palette_border: Color32::from_rgb(183, 193, 207),
@@ -867,6 +872,9 @@ pub struct TabInfo {
     pub is_loading: bool,
     pub display_state: TabDisplayState,
     pub blocked_requests: u32,
+    /// This tab's own ad-blocking switch (runtime-only, default on). The
+    /// effective state also requires `ChromeState::preferences.adblock_enabled`.
+    pub adblock_enabled: bool,
     pub connection_security: ConnectionSecurity,
     pub can_go_back: bool,
     pub can_go_forward: bool,
@@ -3194,6 +3202,41 @@ impl ChromeRenderer {
         format!("{blocked} ads blocked")
     }
 
+    /// Colour for the top HUD blocked-ads shield. A disabled shield takes
+    /// precedence over the enabled green/grey blocked-count styling.
+    pub fn shield_color(blocked: u32, effective_enabled: bool, palette: &ChromePalette) -> Color32 {
+        if !effective_enabled {
+            palette.shield_disabled
+        } else if blocked > 0 {
+            palette.shield_ok
+        } else {
+            palette.text_dim
+        }
+    }
+
+    /// Tooltip for the top HUD blocked-ads shield. When ad blocking is
+    /// effectively off, explain the disabled state instead of the count.
+    pub fn shield_tooltip(blocked: u32, effective_enabled: bool) -> String {
+        if effective_enabled {
+            Self::blocked_tooltip(blocked)
+        } else {
+            "Ad blocking off for this tab".to_string()
+        }
+    }
+
+    /// Map a shield click to the per-tab toggle action. Global ad blocking off
+    /// always wins, so a click while it is off is suppressed and leaves every
+    /// tab's per-tab switch untouched.
+    pub fn shield_toggle_action(
+        active_tab_id: Option<u64>,
+        global_adblock_enabled: bool,
+    ) -> Option<UiAction> {
+        if !global_adblock_enabled {
+            return None;
+        }
+        active_tab_id.map(|tab_id| UiAction::ToggleTabAdblock { tab_id })
+    }
+
     /// Tooltip describing the active page's HTTPS and TLS connection status.
     pub fn connection_security_tooltip(status: ConnectionSecurity) -> String {
         match status {
@@ -3364,6 +3407,10 @@ impl ChromeRenderer {
         let can_go_forward = active_tab.is_some_and(|tab| tab.can_go_forward);
         let has_active = active_tab.is_some();
         let blocked = active_tab.map_or(0, |tab| tab.blocked_requests);
+        // Global off always wins; with no active tab keep the enabled
+        // presentation so the shield still reports the global state.
+        let effective_adblock_enabled =
+            state.preferences.adblock_enabled && active_tab.is_none_or(|tab| tab.adblock_enabled);
         let ram_mb = state.ram_mb;
         let download_badge = download_rail_badge(&state.downloads);
         let workspace = state.active_workspace().cloned();
@@ -3555,13 +3602,10 @@ impl ChromeRenderer {
 
                                 let (shield_rect, shield_response) = ui.allocate_exact_size(
                                     vec2(TOP_HUD_BUTTON_SIZE, TOP_HUD_BUTTON_SIZE),
-                                    Sense::hover(),
+                                    Sense::click(),
                                 );
-                                let shield_color = if blocked > 0 {
-                                    palette.shield_ok
-                                } else {
-                                    palette.text_dim
-                                };
+                                let shield_color =
+                                    Self::shield_color(blocked, effective_adblock_enabled, palette);
                                 paint_rail_icon(
                                     ui,
                                     egui::Rect::from_center_size(
@@ -3571,12 +3615,20 @@ impl ChromeRenderer {
                                     RailIcon::Shield,
                                     shield_color,
                                 );
+                                if shield_response.clicked() {
+                                    if let Some(action) = Self::shield_toggle_action(
+                                        active_tab_id,
+                                        state.preferences.adblock_enabled,
+                                    ) {
+                                        actions.push(action);
+                                    }
+                                }
                                 Self::set_hud_tooltip(
                                     ctx,
                                     screen,
                                     state,
                                     &shield_response,
-                                    Self::blocked_tooltip(blocked),
+                                    Self::shield_tooltip(blocked, effective_adblock_enabled),
                                 );
 
                                 let hibernate =
