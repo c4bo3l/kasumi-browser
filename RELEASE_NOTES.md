@@ -4,6 +4,28 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.26.0 — Unreleased
+
+### Added
+
+- Added a per-tab ad-blocking toggle from the top HUD shield icon: clicking the shield flips only the active tab's runtime switch (default on for new, restored, and duplicated tabs) and shows a distinct disabled shield colour with the tooltip `Ad blocking off for this tab` while off. The global Ad blocking preference, Settings controls, filter loading/matching, and enabled-tab shield styling/tooltip stay unchanged.
+
+### Changed
+
+- The adblock request handler now enforces `global && tab` per tab: a disabled tab continues matching requests without cancelling or counting them while sibling tabs stay enforced, stale queued blocked-request events are ignored after a toggle, shield clicks while the global preference is off are no-ops that leave per-tab state untouched, and the per-tab choice survives reloads, navigations, and hibernation wake without being persisted to SQLite.
+- Bumped the package, canonical spec, docs, installer default, and lockfile version from `0.25.0` to `0.26.0`.
+
+### Verification
+
+- `cargo test --lib browser::adblocker`
+- `cargo test --lib browser::hibernation`
+- `cargo test --lib ui::chrome`
+- `cargo test --lib`
+- `cargo check --all-targets`
+- Live-CEF/runtime checks (real request cancellation in a launched app, real shield click/tooltip rendering, and hibernation wake) are unrun/owner-required and are not claimed as passed; the unit/render tests are source-level evidence only.
+
+---
+
 ## v0.25.0 — Unreleased
 
 ### Added

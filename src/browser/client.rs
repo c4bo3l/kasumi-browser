@@ -1735,6 +1735,7 @@ pub fn create_tab_client(
     event_sender: BrowserEventSender,
     adblock_engine: std::sync::Arc<adblock::Engine>,
     adblock_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tab_adblock_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     first_party_url: std::sync::Arc<super::adblocker::FirstPartyUrl>,
     download_preferences: SharedDownloadPreferences,
     print_options_receiver: Receiver<PrintOptions>,
@@ -1771,6 +1772,7 @@ pub fn create_tab_client(
         event_sender,
         adblock_engine,
         adblock_enabled,
+        tab_adblock_enabled,
         first_party_url,
         matches!(context_bucket, ContextBucket::Bank),
     );

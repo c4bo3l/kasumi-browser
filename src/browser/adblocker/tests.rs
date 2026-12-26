@@ -1,8 +1,9 @@
 use super::{
     adblock_applies_to, banking_navigation_action, certificate_error_event, create_adblock_engine,
-    filter_list_candidates, filter_list_hash_matches, load_filter_list_from_candidates,
-    map_resource_type, read_filter_list_limited, route_open_url, upgrade_http_to_https,
-    BankingNavigationAction, FirstPartyUrl, MAX_FILTER_LIST_BYTES, STARTER_RULES,
+    effective_tab_adblock_enabled, filter_list_candidates, filter_list_hash_matches,
+    load_filter_list_from_candidates, map_resource_type, read_filter_list_limited, route_open_url,
+    upgrade_http_to_https, BankingNavigationAction, FirstPartyUrl, MAX_FILTER_LIST_BYTES,
+    STARTER_RULES,
 };
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
@@ -10,6 +11,17 @@ use cef::{ResourceType, WindowOpenDisposition};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
+
+#[test]
+fn effective_tab_adblock_gate_requires_global_and_tab_enabled() {
+    // Global on + tab on -> the request handler enforces matching rules.
+    assert!(effective_tab_adblock_enabled(true, true));
+    // Global on + tab off -> the request handler continues without blocking.
+    assert!(!effective_tab_adblock_enabled(true, false));
+    // Global off always wins over a per-tab on, and stays off when both are off.
+    assert!(!effective_tab_adblock_enabled(false, true));
+    assert!(!effective_tab_adblock_enabled(false, false));
+}
 
 #[test]
 fn resource_types_map_to_adblock_names() {

@@ -1586,6 +1586,11 @@ pub enum UiAction {
     TogglePinTab {
         tab_id: u64,
     },
+    /// Flip one tab's own ad-blocking switch. Runtime tab state only; the
+    /// handler ignores this while the global ad blocking preference is off.
+    ToggleTabAdblock {
+        tab_id: u64,
+    },
     SelectTab {
         tab_id: u64,
     },
