@@ -990,6 +990,11 @@ pub struct TabManager {
     // drops an older title.
     address_event_sequences: HashMap<u64, u64>,
     title_event_sequences: HashMap<u64, u64>,
+    status_event_sequences: HashMap<u64, u64>,
+    // Generation of the currently installed CEF browser per tab. Set on a
+    // `BrowserCreated` install and cleared on close, hibernate, rehome, or
+    // spawn invalidation so status events from old generations are discarded.
+    tab_browser_generations: HashMap<u64, u64>,
     // Lazy CEF request contexts keyed by storage bucket. Created only on the
     // UI thread; live browsers keep their actual context across preference
     // changes and are recreated only when a tab changes buckets.
@@ -1514,6 +1519,8 @@ impl TabManager {
             tab_bridge_tokens: HashMap::new(),
             address_event_sequences: HashMap::new(),
             title_event_sequences: HashMap::new(),
+            status_event_sequences: HashMap::new(),
+            tab_browser_generations: HashMap::new(),
             workspace_contexts: ContextCache::new(),
             tab_context_buckets: HashMap::new(),
             pending_workspace_context_cleanups: Vec::new(),
@@ -3615,6 +3622,7 @@ impl TabManager {
             };
         }
         self.tab_active_spawn_generation.remove(&tab_id);
+        self.tab_browser_generations.insert(tab_id, generation);
         if captured_bucket == ContextBucket::Bank {
             self.track_bank_main_browser(tab_id, browser_id);
             self.bank_tracking_since.insert(browser_id, Instant::now());
@@ -3710,6 +3718,7 @@ impl TabManager {
             }
             tab.devtools.reset_closed();
             tab.devtools.pending_create = None;
+            tab.connection_security = ConnectionSecurity::Unknown;
             if let Some(browser) = tab.browser.take() {
                 let browser_id = browser.identifier();
                 if let Some(host) = browser.host() {
@@ -3725,6 +3734,8 @@ impl TabManager {
             }
         }
         self.tab_active_spawn_generation.clear();
+        self.tab_browser_generations.clear();
+        self.status_event_sequences.clear();
         self.pending_browser_spawns.clear();
         if has_bank {
             // Banking is discarded like Incognito on exit; its context/cache
@@ -3925,6 +3936,7 @@ impl TabManager {
             // it (and DevTools) and respawn it in the destination context if it
             // is active; background tabs wake lazily in the new bucket.
             self.invalidate_tab_spawn(tab_id);
+            self.tab_browser_generations.remove(&tab_id);
             self.tab_bridge_tokens.remove(&tab_id);
             self.discard_media_permissions_for_tab(tab_id);
             self.release_print_resources_for_tab(tab_id);
@@ -3950,6 +3962,8 @@ impl TabManager {
             }
             tab.blocked_requests = 0;
             tab.is_loading = false;
+            tab.connection_security = ConnectionSecurity::Unknown;
+            self.status_event_sequences.remove(&tab_id);
             if was_active {
                 tab.state = TabState::Active;
             } else {
@@ -4043,6 +4057,10 @@ impl TabManager {
             let hib = tab.state == TabState::Hibernated;
             let has_b = tab.browser.is_some();
             tab.state = TabState::Active;
+            if hib || !has_b {
+                tab.connection_security = ConnectionSecurity::Unknown;
+                self.status_event_sequences.remove(&id);
+            }
             (tab.url.clone(), hib, has_b)
         };
 
@@ -4053,6 +4071,7 @@ impl TabManager {
             if is_hibernated || !self.tab_active_spawn_generation.contains_key(&id) {
                 self.invalidate_tab_spawn(id);
             }
+            self.tab_browser_generations.remove(&id);
             // The actual CEF call is deferred to `tick()` so it never runs inside
             // a winit window event callback (see `pending_browser_spawns`).
             self.queue_browser_spawn(id, target_url, BrowserSpawnMode::ActiveOnly);
@@ -4085,12 +4104,14 @@ impl TabManager {
             self.active_tab_by_workspace.remove(&tab.workspace_id);
         }
         self.invalidate_tab_spawn(id);
+        self.tab_browser_generations.remove(&id);
         self.pending_find_on_wake.remove(&id);
         self.banking_https_attempts.remove(&id);
         self.display_picker_last_enumeration.remove(&id);
         self.tab_bridge_tokens.remove(&id);
         self.address_event_sequences.remove(&id);
         self.title_event_sequences.remove(&id);
+        self.status_event_sequences.remove(&id);
         self.find_owners.remove(&id);
         self.find_auth.remove(&id);
         self.find_results.remove(&id);
@@ -4199,6 +4220,7 @@ impl TabManager {
         }
 
         self.invalidate_tab_spawn(id);
+        self.tab_browser_generations.remove(&id);
         self.tab_bridge_tokens.remove(&id);
         let close_bucket = self.tab_context_buckets.remove(&id);
         self.discard_media_permissions_for_tab(id);
@@ -4231,6 +4253,8 @@ impl TabManager {
             tab.state = TabState::Hibernated;
             tab.blocked_requests = 0;
             tab.is_loading = false;
+            tab.connection_security = ConnectionSecurity::Unknown;
+            self.status_event_sequences.remove(&id);
             self.release_print_resources_for_tab(id);
             self.sync_session();
             true
@@ -4523,6 +4547,8 @@ impl TabManager {
         // HTTPS replacement spawn. Recovery counts toward the same attempt cap.
         let close_bucket = self.tab_context_buckets.remove(&tab_id);
         self.invalidate_tab_spawn(tab_id);
+        self.tab_browser_generations.remove(&tab_id);
+        self.status_event_sequences.remove(&tab_id);
         self.tab_bridge_tokens.remove(&tab_id);
         self.discard_media_permissions_for_tab(tab_id);
         self.release_print_resources_for_tab(tab_id);
@@ -4557,6 +4583,7 @@ impl TabManager {
                     }
                 }
             }
+            tab.connection_security = ConnectionSecurity::Unknown;
             tab.url = accepted_url.clone();
             if active {
                 tab.state = TabState::Active;
@@ -4800,6 +4827,12 @@ impl TabManager {
             self.pending_navigation_checks.remove(&tab_id);
             return false;
         };
+        // A new browser lifecycle always starts Unknown until that generation
+        // reports its visible entry status.
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.connection_security = ConnectionSecurity::Unknown;
+        }
+        self.tab_browser_generations.remove(&tab_id);
         let bucket = self.context_bucket_for_workspace(workspace_id);
         let mut normalized_banking_url: Option<String> = None;
         if bucket == ContextBucket::Bank {
@@ -6338,7 +6371,30 @@ impl TabManager {
                 tab_id: _,
                 progress: _,
             } => {}
-            BrowserEvent::ConnectionStatusChange { tab_id, status } => {
+            BrowserEvent::ConnectionStatusChange {
+                tab_id,
+                status,
+                generation,
+                sequence,
+            } => {
+                // Accept status only from the currently installed browser
+                // generation or the active pending spawn generation.
+                let installed = self.tab_browser_generations.get(&tab_id).copied();
+                let pending = self.tab_active_spawn_generation.get(&tab_id).copied();
+                if installed != Some(generation) && pending != Some(generation) {
+                    return;
+                }
+                if sequence != 0 {
+                    let last = self
+                        .status_event_sequences
+                        .get(&tab_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if sequence < last {
+                        return;
+                    }
+                    self.status_event_sequences.insert(tab_id, sequence);
+                }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.connection_security = status;
                 }
@@ -6554,6 +6610,9 @@ impl TabManager {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if browser_identity_matches(current_id, browser_id) {
                         tab.browser = None;
+                        tab.connection_security = ConnectionSecurity::Unknown;
+                        self.tab_browser_generations.remove(&tab_id);
+                        self.status_event_sequences.remove(&tab_id);
                         self.tab_context_buckets.remove(&tab_id);
                         self.tab_bridge_tokens.remove(&tab_id);
                         if let Some(devtools_browser) = tab.devtools.docked_browser.take() {

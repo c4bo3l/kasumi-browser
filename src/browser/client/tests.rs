@@ -2,15 +2,16 @@ use super::download_target_path;
 use super::media_permissions_for_prompt_types;
 use super::new_tab_disposition;
 use super::{
-    bridge_token_matches, console_source_matches_main, desktop_capture_frame_allowed,
-    handle_internal_console_message, rotate_load_bridge_token, validate_popup_url,
+    bridge_token_matches, connection_security_for_entry, console_source_matches_main,
+    desktop_capture_frame_allowed, handle_internal_console_message, main_frame_or_missing,
+    rotate_load_bridge_token, validate_popup_url,
 };
 use super::{
     browser_shortcut, browser_shortcut_from_char, trusted_notification_origin, ConsoleRateLimiter,
     CONSOLE_EVENTS_PER_SECOND,
 };
 use crate::events::{BrowserEvent, BrowserEventSender};
-use crate::events::{BrowserShortcut, MediaAccessPermissions};
+use crate::events::{BrowserShortcut, ConnectionSecurity, MediaAccessPermissions, TlsVersion};
 use cef::{PermissionRequestTypes, WindowOpenDisposition};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -627,4 +628,104 @@ fn internal_console_handler_dispatches_notification_and_display_payloads_only_wi
         rx.try_recv().is_err(),
         "mismatched payload must not emit events"
     );
+}
+
+#[test]
+fn connection_security_maps_https_tls_versions_and_certificate_errors() {
+    assert_eq!(
+        connection_security_for_entry("https://example.com/", Some((TlsVersion::Tls13, true))),
+        ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls13,
+            certificate_valid: true,
+        }
+    );
+    assert_eq!(
+        connection_security_for_entry("https://example.com/", Some((TlsVersion::Tls12, true))),
+        ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls12,
+            certificate_valid: true,
+        }
+    );
+    assert_eq!(
+        connection_security_for_entry("https://example.com/", Some((TlsVersion::Tls13, false))),
+        ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls13,
+            certificate_valid: false,
+        }
+    );
+}
+
+#[test]
+fn connection_security_maps_http_non_http_and_missing_ssl() {
+    assert_eq!(
+        connection_security_for_entry("http://example.com/", Some((TlsVersion::Unknown, false))),
+        ConnectionSecurity::Http
+    );
+    assert_eq!(
+        connection_security_for_entry("http://example.com/", None),
+        ConnectionSecurity::Http
+    );
+    assert_eq!(
+        connection_security_for_entry("https://example.com/", None),
+        ConnectionSecurity::Unknown
+    );
+    for non_http in [
+        "about:blank",
+        "file:///tmp/page.html",
+        "chrome-devtools://devtools/inspector.html",
+        "not a url",
+        "",
+    ] {
+        assert_eq!(
+            connection_security_for_entry(non_http, Some((TlsVersion::Tls13, true))),
+            ConnectionSecurity::Unknown,
+            "{non_http}"
+        );
+    }
+}
+
+#[test]
+fn missing_frame_is_treated_as_main_for_status_resets() {
+    assert!(main_frame_or_missing(None));
+    assert!(main_frame_or_missing(Some(true)));
+    assert!(!main_frame_or_missing(Some(false)));
+}
+
+#[test]
+fn navigation_start_and_load_failure_resets_emit_unknown_for_generation() {
+    let (sender, rx) = console_sender();
+    super::send_connection_status_reset(5, 12, &sender);
+    let drained = sender.drain_coalesced_page_events();
+    assert_eq!(drained.len(), 1);
+    match &drained[0].event {
+        BrowserEvent::ConnectionStatusChange {
+            tab_id,
+            status,
+            generation,
+            ..
+        } => {
+            assert_eq!(*tab_id, 5);
+            assert_eq!(*status, ConnectionSecurity::Unknown);
+            assert_eq!(*generation, 12);
+        }
+        other => panic!("expected reset status event, got {other:?}"),
+    }
+    // A load end with no browser/visible entry also resets to Unknown.
+    super::send_connection_status(6, 13, &sender, None);
+    let drained = sender.drain_coalesced_page_events();
+    assert_eq!(drained.len(), 1);
+    match &drained[0].event {
+        BrowserEvent::ConnectionStatusChange {
+            tab_id,
+            status,
+            generation,
+            ..
+        } => {
+            assert_eq!(*tab_id, 6);
+            assert_eq!(*status, ConnectionSecurity::Unknown);
+            assert_eq!(*generation, 13);
+        }
+        other => panic!("expected fallback unknown status event, got {other:?}"),
+    }
+    assert!(rx.try_recv().is_err());
 }

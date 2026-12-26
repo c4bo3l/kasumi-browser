@@ -30,6 +30,33 @@ const PAGE_EVENTS_PER_SECOND: u64 = 24;
 /// Rich find payloads legitimately exceed ordinary console message caps.
 const MAX_FIND_MESSAGE_BYTES: usize = MAX_PAYLOAD_BYTES + 64;
 
+/// Map a navigation entry's URL and optional SSL summary to native chrome
+/// connection security. Pure so unit tests can cover every mapping case:
+/// HTTP is `Http`; HTTPS requires an SSL summary, otherwise `Unknown`;
+/// absent/unparseable/non-HTTP URLs are `Unknown`.
+fn connection_security_for_entry(url: &str, ssl: Option<(TlsVersion, bool)>) -> ConnectionSecurity {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return ConnectionSecurity::Unknown;
+    };
+    match parsed.scheme() {
+        "http" => ConnectionSecurity::Http,
+        "https" => match ssl {
+            Some((tls_version, certificate_valid)) => ConnectionSecurity::Https {
+                tls_version,
+                certificate_valid,
+            },
+            None => ConnectionSecurity::Unknown,
+        },
+        _ => ConnectionSecurity::Unknown,
+    }
+}
+
+/// CEF may omit the frame on load callbacks; a missing frame is treated as the
+/// main frame so status resets still fail closed to `Unknown`.
+fn main_frame_or_missing(is_main: Option<bool>) -> bool {
+    is_main.unwrap_or(true)
+}
+
 /// Read the active page's HTTPS/TLS connection status from CEF's visible
 /// navigation entry. Called only from UI-thread CEF callbacks with a borrowed
 /// browser handle; returns `Unknown` when the entry or SSL status is absent.
@@ -44,39 +71,42 @@ fn connection_security_from_browser(browser: Option<&mut Browser>) -> Connection
         return ConnectionSecurity::Unknown;
     };
     let url = CefString::from(&entry.url()).to_string();
-    let Ok(parsed) = url::Url::parse(&url) else {
-        return ConnectionSecurity::Unknown;
-    };
-    match parsed.scheme() {
-        "http" => ConnectionSecurity::Http,
-        "https" => {
-            let Some(ssl) = entry.sslstatus() else {
-                return ConnectionSecurity::Unknown;
-            };
-            let tls_version = match ssl.sslversion() {
-                SslVersion::TLS1_3 => TlsVersion::Tls13,
-                SslVersion::TLS1_2 => TlsVersion::Tls12,
-                SslVersion::UNKNOWN => TlsVersion::Unknown,
-                _ => TlsVersion::Other,
-            };
-            let certificate_valid =
-                is_cert_status_error(ssl.cert_status()) == 0 && ssl.is_secure_connection() != 0;
-            ConnectionSecurity::Https {
-                tls_version,
-                certificate_valid,
-            }
-        }
-        _ => ConnectionSecurity::Unknown,
-    }
+    let ssl = entry.sslstatus().map(|ssl| {
+        let tls_version = match ssl.sslversion() {
+            SslVersion::TLS1_3 => TlsVersion::Tls13,
+            SslVersion::TLS1_2 => TlsVersion::Tls12,
+            SslVersion::UNKNOWN => TlsVersion::Unknown,
+            _ => TlsVersion::Other,
+        };
+        let certificate_valid =
+            is_cert_status_error(ssl.cert_status()) == 0 && ssl.is_secure_connection() != 0;
+        (tls_version, certificate_valid)
+    });
+    connection_security_for_entry(&url, ssl)
 }
 
 fn send_connection_status(
     tab_id: u64,
+    generation: u64,
     event_sender: &BrowserEventSender,
     browser: Option<&mut Browser>,
 ) {
     let status = connection_security_from_browser(browser);
-    let _ = event_sender.send(BrowserEvent::ConnectionStatusChange { tab_id, status });
+    let _ = event_sender.send(BrowserEvent::ConnectionStatusChange {
+        tab_id,
+        status,
+        generation,
+        sequence: 0,
+    });
+}
+
+fn send_connection_status_reset(tab_id: u64, generation: u64, event_sender: &BrowserEventSender) {
+    let _ = event_sender.send(BrowserEvent::ConnectionStatusChange {
+        tab_id,
+        status: ConnectionSecurity::Unknown,
+        generation,
+        sequence: 0,
+    });
 }
 
 /// Per-window token cap stored in one atomic so CEF's UI thread never takes a
@@ -949,12 +979,26 @@ wrap_permission_handler! {
 wrap_load_handler! {
     pub struct TabLoadHandler {
         tab_id: u64,
+        generation: u64,
         find_owner: u64,
         bridge_token: Arc<AtomicU64>,
         event_sender: BrowserEventSender,
     }
 
     impl LoadHandler {
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            let is_main = main_frame_or_missing(frame.map(|frame| frame.is_main() != 0));
+            if !is_main {
+                return;
+            }
+            send_connection_status_reset(self.tab_id, self.generation, &self.event_sender);
+        }
+
         fn on_loading_state_change(
             &self,
             _browser: Option<&mut Browser>,
@@ -984,12 +1028,13 @@ wrap_load_handler! {
             _http_status_code: i32,
         ) {
             let Some(frame) = frame else {
+                send_connection_status_reset(self.tab_id, self.generation, &self.event_sender);
                 return;
             };
             if frame.is_main() == 0 {
                 return;
             }
-            send_connection_status(self.tab_id, &self.event_sender, browser);
+            send_connection_status(self.tab_id, self.generation, &self.event_sender, browser);
             let url = CefStringUtf16::from(&frame.url()).to_string();
             tracing::info!(
                 "CEF main-frame load ended for tab {}: {} (status {})",
@@ -1034,6 +1079,28 @@ wrap_load_handler! {
             let find_shim = find_shim_script(self.find_owner, load_token);
             frame.execute_java_script(Some(&CefString::from(find_shim.as_str())), None, 0);
         }
+
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            error_text: Option<&CefString>,
+            failed_url: Option<&CefString>,
+        ) {
+            let is_main = main_frame_or_missing(frame.map(|frame| frame.is_main() != 0));
+            if !is_main {
+                return;
+            }
+            tracing::info!(
+                "CEF main-frame load error for tab {}: {:?} {:?} {:?}",
+                self.tab_id,
+                error_code,
+                error_text.map(|text| text.to_string()),
+                failed_url.map(|url| url.to_string())
+            );
+            send_connection_status_reset(self.tab_id, self.generation, &self.event_sender);
+        }
     }
 }
 
@@ -1070,6 +1137,7 @@ wrap_find_handler! {
 wrap_display_handler! {
     pub struct TabDisplayHandler {
         tab_id: u64,
+        generation: u64,
         event_sender: BrowserEventSender,
         bridge_token: Arc<AtomicU64>,
         console_limiter: Arc<ConsoleRateLimiter>,
@@ -1083,20 +1151,23 @@ wrap_display_handler! {
             frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
-            if let (Some(frame), Some(url)) = (frame, url) {
-                if frame.is_main() != 0 {
-                    // Address changes are never rate-limited or dropped; the
-                    // sender coalesces the latest value per tab. Truncation is
-                    // on a UTF-8 character boundary so multibyte URLs never panic.
-                    let url_text = truncate_utf8_bytes(&url.to_string(), 4096);
-                    let _ = self.event_sender.send(BrowserEvent::AddressChange {
-                        tab_id: self.tab_id,
-                        url: url_text,
-                        sequence: 0,
-                    });
-                    send_connection_status(self.tab_id, &self.event_sender, browser);
-                }
+            let is_main = main_frame_or_missing(frame.map(|frame| frame.is_main() != 0));
+            if !is_main {
+                return;
             }
+            let Some(url) = url else {
+                return;
+            };
+            // Address changes are never rate-limited or dropped; the
+            // sender coalesces the latest value per tab. Truncation is
+            // on a UTF-8 character boundary so multibyte URLs never panic.
+            let url_text = truncate_utf8_bytes(&url.to_string(), 4096);
+            let _ = self.event_sender.send(BrowserEvent::AddressChange {
+                tab_id: self.tab_id,
+                url: url_text,
+                sequence: 0,
+            });
+            send_connection_status(self.tab_id, self.generation, &self.event_sender, browser);
         }
 
         fn on_title_change(
@@ -1744,12 +1815,14 @@ pub fn create_tab_client(
         TabLifeSpanHandler::new(tab_id, generation, context_bucket, event_sender.clone());
     let load_handler = TabLoadHandler::new(
         tab_id,
+        generation,
         find_owner,
         Arc::clone(&bridge_token),
         event_sender.clone(),
     );
     let display_handler = TabDisplayHandler::new(
         tab_id,
+        generation,
         event_sender.clone(),
         bridge_token,
         Arc::new(ConsoleRateLimiter::new()),

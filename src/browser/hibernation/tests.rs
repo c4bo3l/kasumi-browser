@@ -164,13 +164,19 @@ fn pump_events_reports_whether_any_event_was_handled() {
 fn connection_status_change_event_updates_tab_and_chrome_state() {
     let mut manager = permission_test_manager();
     add_permission_test_tab(&mut manager, 9);
+    manager.tab_browser_generations.insert(9, 4);
     let status = crate::events::ConnectionSecurity::Https {
         tls_version: crate::events::TlsVersion::Tls13,
         certificate_valid: true,
     };
     manager
         .event_sender
-        .send(BrowserEvent::ConnectionStatusChange { tab_id: 9, status })
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status,
+            generation: 4,
+            sequence: 0,
+        })
         .expect("send status");
     assert!(manager.pump_events());
     assert_eq!(
@@ -190,6 +196,366 @@ fn connection_status_change_event_updates_tab_and_chrome_state() {
             .find(|tab| tab.id == 9)
             .map(|tab| tab.connection_security),
         Some(status)
+    );
+}
+
+#[test]
+fn stale_connection_status_generation_and_sequence_are_discarded() {
+    use crate::events::ConnectionSecurity;
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 9);
+    manager.tab_browser_generations.insert(9, 4);
+    // Unknown generation before any installed status is discarded.
+    manager
+        .event_sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status: ConnectionSecurity::Http,
+            generation: 3,
+            sequence: 0,
+        })
+        .expect("send stale generation status");
+    assert!(manager.pump_events());
+    assert_eq!(
+        manager.tabs[0].connection_security,
+        ConnectionSecurity::Unknown
+    );
+
+    let https = ConnectionSecurity::Https {
+        tls_version: crate::events::TlsVersion::Tls13,
+        certificate_valid: true,
+    };
+    manager
+        .event_sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status: https,
+            generation: 4,
+            sequence: 0,
+        })
+        .expect("send current generation status");
+    assert!(manager.pump_events());
+    assert_eq!(manager.tabs[0].connection_security, https);
+
+    // An older sender sequence for the same generation is discarded.
+    manager.handle_browser_event(BrowserEvent::ConnectionStatusChange {
+        tab_id: 9,
+        status: ConnectionSecurity::Http,
+        generation: 4,
+        sequence: 1,
+    });
+    assert_eq!(manager.tabs[0].connection_security, https);
+    // An older browser generation is discarded even with a higher sequence.
+    manager.handle_browser_event(BrowserEvent::ConnectionStatusChange {
+        tab_id: 9,
+        status: ConnectionSecurity::Http,
+        generation: 3,
+        sequence: 999,
+    });
+    assert_eq!(manager.tabs[0].connection_security, https);
+    // Current generation with a newer sequence is accepted.
+    manager.handle_browser_event(BrowserEvent::ConnectionStatusChange {
+        tab_id: 9,
+        status: ConnectionSecurity::Http,
+        generation: 4,
+        sequence: 999,
+    });
+    assert_eq!(
+        manager.tabs[0].connection_security,
+        ConnectionSecurity::Http
+    );
+
+    // A status is also accepted from the active pending spawn generation
+    // before BrowserCreated installs that generation.
+    add_permission_test_tab(&mut manager, 10);
+    manager.tab_active_spawn_generation.insert(10, 7);
+    manager
+        .event_sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 10,
+            status: https,
+            generation: 7,
+            sequence: 0,
+        })
+        .expect("send pending generation status");
+    assert!(manager.pump_events());
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 10)
+            .map(|tab| tab.connection_security),
+        Some(https)
+    );
+}
+
+#[test]
+fn rapid_status_events_keep_latest_current_generation_with_page_fields() {
+    use crate::events::ConnectionSecurity;
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 9);
+    manager.tab_browser_generations.insert(9, 4);
+    let https = ConnectionSecurity::Https {
+        tls_version: crate::events::TlsVersion::Tls12,
+        certificate_valid: true,
+    };
+    for event in [
+        BrowserEvent::TitleChange {
+            tab_id: 9,
+            title: "Final Title".to_string(),
+            sequence: 0,
+        },
+        BrowserEvent::AddressChange {
+            tab_id: 9,
+            url: "https://final.example/".to_string(),
+            sequence: 0,
+        },
+        BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status: ConnectionSecurity::Http,
+            generation: 3,
+            sequence: 0,
+        },
+        BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status: https,
+            generation: 4,
+            sequence: 0,
+        },
+        BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status: ConnectionSecurity::Http,
+            generation: 4,
+            sequence: 0,
+        },
+    ] {
+        manager.event_sender.send(event).expect("send event");
+    }
+    assert!(manager.pump_events());
+    let tab = manager.tabs.iter().find(|tab| tab.id == 9).expect("tab");
+    assert_eq!(tab.title, "Final Title");
+    assert_eq!(tab.url, "https://final.example/");
+    assert_eq!(tab.connection_security, ConnectionSecurity::Http);
+}
+
+#[test]
+fn connection_status_resets_and_stale_generation_discarded_on_hibernate_and_wake() {
+    use crate::events::ConnectionSecurity;
+    let https = ConnectionSecurity::Https {
+        tls_version: crate::events::TlsVersion::Tls13,
+        certificate_valid: true,
+    };
+    let mut manager = permission_test_manager();
+    add_permission_test_tab(&mut manager, 9);
+    manager.tabs[0].state = TabState::Background {
+        since: Instant::now(),
+    };
+    manager.tabs[0].connection_security = https;
+    manager.tab_browser_generations.insert(9, 4);
+    assert!(manager.hibernate_tab(9));
+    assert_eq!(manager.tabs[0].state, TabState::Hibernated);
+    assert_eq!(
+        manager.tabs[0].connection_security,
+        ConnectionSecurity::Unknown
+    );
+    assert!(!manager.tab_browser_generations.contains_key(&9));
+    assert!(!manager.status_event_sequences.contains_key(&9));
+    // Late status from the hibernated browser generation is discarded.
+    manager
+        .event_sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status: https,
+            generation: 4,
+            sequence: 0,
+        })
+        .expect("send stale after hibernate");
+    assert!(manager.pump_events());
+    assert_eq!(
+        manager.tabs[0].connection_security,
+        ConnectionSecurity::Unknown
+    );
+
+    // A hibernated tab with stale stored state wakes showing Unknown until
+    // the new browser generation reports its own status.
+    manager.tabs[0].connection_security = https;
+    manager.tab_browser_generations.insert(9, 4);
+    manager.focus_tab(9);
+    assert_eq!(manager.tabs[0].state, TabState::Active);
+    assert_eq!(
+        manager.tabs[0].connection_security,
+        ConnectionSecurity::Unknown
+    );
+    assert!(!manager.tab_browser_generations.contains_key(&9));
+    manager
+        .event_sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status: https,
+            generation: 4,
+            sequence: 0,
+        })
+        .expect("send stale after wake");
+    assert!(manager.pump_events());
+    assert_eq!(
+        manager.tabs[0].connection_security,
+        ConnectionSecurity::Unknown
+    );
+}
+
+#[test]
+fn spawn_browser_resets_connection_status_and_discards_old_generation() {
+    use crate::events::ConnectionSecurity;
+    let root = test_workspace_cache_root();
+    std::fs::write(root.join("shared"), b"blocked").expect("seed shared blocker");
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut manager = TabManager::new(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        root.clone(),
+        &BrowserPreferences::default(),
+        vec![Workspace::default_workspace()],
+        vec![],
+    );
+    add_permission_test_tab(&mut manager, 1);
+    let https = ConnectionSecurity::Https {
+        tls_version: crate::events::TlsVersion::Tls13,
+        certificate_valid: true,
+    };
+    manager.tabs[0].connection_security = https;
+    manager.tab_browser_generations.insert(1, 4);
+    assert!(!manager.spawn_browser(1, "https://example.com", false));
+    assert_eq!(
+        manager.tabs[0].connection_security,
+        ConnectionSecurity::Unknown
+    );
+    assert!(!manager.tab_browser_generations.contains_key(&1));
+    manager
+        .event_sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 1,
+            status: https,
+            generation: 4,
+            sequence: 0,
+        })
+        .expect("send stale after spawn reset");
+    assert!(manager.pump_events());
+    assert_eq!(
+        manager.tabs[0].connection_security,
+        ConnectionSecurity::Unknown
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn workspace_rehome_resets_status_only_when_bucket_changes() {
+    use crate::events::ConnectionSecurity;
+    let mut manager = permission_test_manager();
+    manager.workspaces.push(Workspace {
+        id: 2,
+        name: "Work".to_string(),
+        icon: WorkspaceIcon::Code,
+        color: WorkspaceColor::Green,
+        storage_mode: Some(WorkspaceStorageMode::Isolated),
+        is_default: false,
+        is_active: false,
+    });
+    manager.workspaces.push(Workspace {
+        id: 3,
+        name: "Shared Work".to_string(),
+        icon: WorkspaceIcon::Code,
+        color: WorkspaceColor::Blue,
+        storage_mode: Some(WorkspaceStorageMode::Shared),
+        is_default: false,
+        is_active: false,
+    });
+    manager
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    manager
+        .workspace_storage_overrides
+        .insert(3, WorkspaceStorageMode::Shared);
+    let https = ConnectionSecurity::Https {
+        tls_version: crate::events::TlsVersion::Tls13,
+        certificate_valid: true,
+    };
+
+    add_permission_test_tab(&mut manager, 1);
+    manager.tabs[0].connection_security = https;
+    manager.tab_browser_generations.insert(1, 4);
+    manager.tab_context_buckets.insert(1, ContextBucket::Shared);
+    manager.move_tab_to_workspace(1, 2);
+    let rehomed = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == 1)
+        .expect("rehomed tab");
+    assert_eq!(rehomed.connection_security, ConnectionSecurity::Unknown);
+    assert!(!manager.tab_browser_generations.contains_key(&1));
+    manager
+        .event_sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 1,
+            status: https,
+            generation: 4,
+            sequence: 0,
+        })
+        .expect("send stale after rehome");
+    assert!(manager.pump_events());
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 1)
+            .map(|tab| tab.connection_security),
+        Some(ConnectionSecurity::Unknown)
+    );
+
+    add_permission_test_tab(&mut manager, 2);
+    manager
+        .tabs
+        .iter_mut()
+        .find(|tab| tab.id == 2)
+        .expect("tab 2")
+        .connection_security = https;
+    manager.tab_browser_generations.insert(2, 9);
+    manager.tab_context_buckets.insert(2, ContextBucket::Shared);
+    manager.move_tab_to_workspace(2, 3);
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 2)
+            .map(|tab| tab.connection_security),
+        Some(https)
+    );
+    assert_eq!(manager.tab_browser_generations.get(&2), Some(&9));
+    manager
+        .event_sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 2,
+            status: ConnectionSecurity::Http,
+            generation: 9,
+            sequence: 0,
+        })
+        .expect("send live status after shared move");
+    assert!(manager.pump_events());
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 2)
+            .map(|tab| tab.connection_security),
+        Some(ConnectionSecurity::Http)
     );
 }
 
@@ -478,12 +844,18 @@ fn banking_https_upgrade_recovers_missing_browser_and_hibernated_state() {
     if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
         tab.url = "http://bank.example/".to_string();
         tab.state = TabState::Hibernated;
+        tab.connection_security = crate::events::ConnectionSecurity::Https {
+            tls_version: crate::events::TlsVersion::Tls13,
+            certificate_valid: true,
+        };
         tab.devtools.docked = true;
         tab.devtools.windowed = true;
         tab.devtools.detach_after_close = true;
         tab.devtools.pending_create = Some((super::DevToolsMode::Docked, Instant::now()));
     }
     manager.active_tab_id = None;
+    manager.tab_browser_generations.insert(tab_id, 77);
+    manager.status_event_sequences.insert(tab_id, 50);
     manager.track_bank_main_browser(tab_id, 901);
     manager.track_bank_devtools_browser(tab_id, 902);
     manager.bank_spawn_tabs.insert(tab_id);
@@ -508,6 +880,12 @@ fn banking_https_upgrade_recovers_missing_browser_and_hibernated_state() {
         .expect("bank tab");
     assert_eq!(tab.url, "https://bank.example/");
     assert!(matches!(tab.state, TabState::Background { .. }));
+    assert_eq!(
+        tab.connection_security,
+        crate::events::ConnectionSecurity::Unknown
+    );
+    assert!(!manager.tab_browser_generations.contains_key(&tab_id));
+    assert!(!manager.status_event_sequences.contains_key(&tab_id));
     assert!(!tab.devtools.docked);
     assert!(!tab.devtools.windowed);
     assert!(!tab.devtools.detach_after_close);
@@ -537,7 +915,13 @@ fn banking_https_upgrade_recovers_missing_browser_and_hibernated_state() {
     manager.active_tab_id = Some(tab_id);
     if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
         tab.state = TabState::Hibernated;
+        tab.connection_security = crate::events::ConnectionSecurity::Https {
+            tls_version: crate::events::TlsVersion::Tls13,
+            certificate_valid: true,
+        };
     }
+    manager.tab_browser_generations.insert(tab_id, 78);
+    manager.status_event_sequences.insert(tab_id, 51);
     send_banking_upgrade(&mut manager, tab_id, "https://bank.example/active");
     let tab = manager
         .tabs
@@ -545,6 +929,12 @@ fn banking_https_upgrade_recovers_missing_browser_and_hibernated_state() {
         .find(|tab| tab.id == tab_id)
         .expect("bank tab");
     assert_eq!(tab.state, TabState::Active);
+    assert_eq!(
+        tab.connection_security,
+        crate::events::ConnectionSecurity::Unknown
+    );
+    assert!(!manager.tab_browser_generations.contains_key(&tab_id));
+    assert!(!manager.status_event_sequences.contains_key(&tab_id));
     assert_eq!(manager.banking_https_attempts.get(&tab_id), Some(&2));
     assert_eq!(manager.pending_browser_spawns.len(), 1);
     assert_eq!(
@@ -7850,6 +8240,7 @@ fn bookkeep_browser_created_installs_captured_bucket_and_handles_bank_tracking()
     assert_eq!(manager.pending_browser_creates, 0);
     assert!(manager.pending_browser_create_info.is_empty());
     assert!(!manager.tab_active_spawn_generation.contains_key(&tab_id));
+    assert_eq!(manager.tab_browser_generations.get(&tab_id), Some(&7));
     assert_eq!(
         manager.tab_context_buckets.get(&tab_id),
         Some(&ContextBucket::Isolated(2))
@@ -7881,6 +8272,7 @@ fn bookkeep_browser_created_installs_captured_bucket_and_handles_bank_tracking()
     );
     assert_eq!(manager.bank_pending_creates, 0);
     assert!(!manager.bank_spawn_tabs.contains(&bank_tab));
+    assert_eq!(manager.tab_browser_generations.get(&bank_tab), Some(&8));
     assert_eq!(manager.bank_main_browsers.get(&bank_tab), Some(&901));
     assert!(manager.bank_live_browsers.contains(&901));
     assert!(manager.bank_tracking_since.contains_key(&901));
