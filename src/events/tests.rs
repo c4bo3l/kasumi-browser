@@ -265,6 +265,12 @@ fn address_and_title_events_are_not_droppable_or_rate_limited() {
             tab_id: 1,
             urls: vec!["https://example.com/favicon.ico".to_string()],
         },
+        BrowserEvent::ConnectionStatusChange {
+            tab_id: 1,
+            status: super::ConnectionSecurity::Http,
+            generation: 1,
+            sequence: 0,
+        },
     ] {
         assert!(cosmetic.is_droppable_page_event());
     }
@@ -549,4 +555,235 @@ fn coalescing_cap_tracks_distinct_tab_union_across_kinds() {
     assert_eq!(rx.len(), 1);
     let drained = sender.drain_coalesced_page_events();
     assert_eq!(drained.len(), 2 * super::MAX_COALESCED_PAGE_TABS);
+}
+
+#[test]
+fn coalesced_drain_orders_latest_status_with_address_and_title() {
+    use super::{ConnectionSecurity, TlsVersion};
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let sender = BrowserEventSender::new(tx, || {});
+    sender
+        .send(BrowserEvent::TitleChange {
+            tab_id: 7,
+            title: "Initial".to_string(),
+            sequence: 0,
+        })
+        .expect("queue title");
+    sender
+        .send(BrowserEvent::AddressChange {
+            tab_id: 7,
+            url: "https://example.com/".to_string(),
+            sequence: 0,
+        })
+        .expect("queue address");
+    sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 7,
+            status: ConnectionSecurity::Http,
+            generation: 1,
+            sequence: 0,
+        })
+        .expect("queue old generation status");
+    let https_13 = ConnectionSecurity::Https {
+        tls_version: TlsVersion::Tls13,
+        certificate_valid: true,
+    };
+    sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 7,
+            status: https_13,
+            generation: 1,
+            sequence: 0,
+        })
+        .expect("queue latest gen1 status");
+    let https_12 = ConnectionSecurity::Https {
+        tls_version: TlsVersion::Tls12,
+        certificate_valid: true,
+    };
+    sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 7,
+            status: https_12,
+            generation: 2,
+            sequence: 0,
+        })
+        .expect("queue gen2 status");
+    // An older generation arriving later must not overwrite the newer one.
+    sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: 7,
+            status: ConnectionSecurity::Http,
+            generation: 1,
+            sequence: 0,
+        })
+        .expect("stale gen1 status is discarded");
+    let drained = sender.drain_coalesced_page_events();
+    assert_eq!(drained.len(), 3);
+    assert!(matches!(
+        &drained[0].event,
+        BrowserEvent::TitleChange { tab_id: 7, title, .. } if title == "Initial"
+    ));
+    assert!(matches!(
+        &drained[1].event,
+        BrowserEvent::AddressChange { tab_id: 7, url, .. } if url == "https://example.com/"
+    ));
+    match &drained[2].event {
+        BrowserEvent::ConnectionStatusChange {
+            tab_id,
+            status,
+            generation,
+            ..
+        } => {
+            assert_eq!(*tab_id, 7);
+            assert_eq!(*status, https_12);
+            assert_eq!(*generation, 2);
+        }
+        other => panic!("expected latest connection status, got {other:?}"),
+    }
+    assert!(drained[0].sequence < drained[1].sequence);
+    assert!(drained[1].sequence < drained[2].sequence);
+}
+
+#[test]
+fn status_coalescing_prefers_newer_generation_then_sequence() {
+    use super::ConnectionSecurity;
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let sender = BrowserEventSender::new(tx, || {});
+    sender
+        .coalesce_or_return(BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status: ConnectionSecurity::Http,
+            generation: 2,
+            sequence: 5,
+        })
+        .expect("insert gen2 seq5");
+    sender
+        .coalesce_or_return(BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status: ConnectionSecurity::Https {
+                tls_version: super::TlsVersion::Tls13,
+                certificate_valid: true,
+            },
+            generation: 1,
+            sequence: 99,
+        })
+        .expect("older generation accepted as stale");
+    sender
+        .coalesce_or_return(BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status: ConnectionSecurity::Http,
+            generation: 2,
+            sequence: 4,
+        })
+        .expect("older sequence accepted as stale");
+    let mut drained = sender.drain_coalesced_page_events();
+    assert_eq!(drained.len(), 1);
+    assert!(matches!(
+        &drained[0].event,
+        BrowserEvent::ConnectionStatusChange {
+            status: ConnectionSecurity::Http,
+            generation: 2,
+            sequence: 5,
+            ..
+        }
+    ));
+    // A newer sequence within the same generation replaces it.
+    sender
+        .coalesce_or_return(BrowserEvent::ConnectionStatusChange {
+            tab_id: 9,
+            status: ConnectionSecurity::Https {
+                tls_version: super::TlsVersion::Tls12,
+                certificate_valid: false,
+            },
+            generation: 2,
+            sequence: 6,
+        })
+        .expect("newer sequence replaces");
+    drained = sender.drain_coalesced_page_events();
+    assert_eq!(drained.len(), 1);
+    assert!(matches!(
+        &drained[0].event,
+        BrowserEvent::ConnectionStatusChange {
+            status: ConnectionSecurity::Https {
+                tls_version: super::TlsVersion::Tls12,
+                certificate_valid: false,
+            },
+            generation: 2,
+            sequence: 6,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn status_overflow_uses_bounded_channel_and_drops_at_backlog_cap() {
+    use super::ConnectionSecurity;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let sender = BrowserEventSender::new(tx, || {});
+    let max_tabs = super::MAX_COALESCED_PAGE_TABS as u64;
+    for tab_id in 0..max_tabs {
+        sender
+            .send(BrowserEvent::ConnectionStatusChange {
+                tab_id,
+                status: ConnectionSecurity::Http,
+                generation: 1,
+                sequence: 0,
+            })
+            .expect("coalesce status");
+    }
+    assert_eq!(sender.coalesced_len(), super::MAX_COALESCED_PAGE_TABS);
+    assert!(rx.is_empty());
+    // A new distinct tab beyond the coalescing bound falls back to the
+    // bounded channel instead of growing the coalescing map.
+    sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: max_tabs,
+            status: ConnectionSecurity::Http,
+            generation: 1,
+            sequence: 0,
+        })
+        .expect("overflow status sent through channel");
+    assert_eq!(rx.len(), 1);
+    assert!(matches!(
+        rx.try_recv().map(|queued| queued.event),
+        Ok(BrowserEvent::ConnectionStatusChange { tab_id, .. }) if tab_id == max_tabs
+    ));
+    // Fill the channel backlog to its cap; further overflow status events are
+    // dropped instead of growing the queue without bound.
+    let cap = 4096usize;
+    for index in 0..cap {
+        sender
+            .send(BrowserEvent::RequestBlocked {
+                tab_id: index as u64,
+            })
+            .expect("fill channel");
+    }
+    assert_eq!(rx.len(), cap);
+    sender
+        .send(BrowserEvent::ConnectionStatusChange {
+            tab_id: max_tabs + 1,
+            status: ConnectionSecurity::Http,
+            generation: 1,
+            sequence: 0,
+        })
+        .expect("drop overflow status at cap");
+    assert_eq!(rx.len(), cap);
+    assert_eq!(
+        sender.drain_coalesced_page_events().len(),
+        super::MAX_COALESCED_PAGE_TABS
+    );
+}
+
+#[test]
+fn connection_status_debug_includes_generation_and_sequence() {
+    let event = BrowserEvent::ConnectionStatusChange {
+        tab_id: 3,
+        status: super::ConnectionSecurity::Http,
+        generation: 8,
+        sequence: 12,
+    };
+    let debug = format!("{event:?}");
+    assert!(debug.contains("ConnectionStatusChange"));
+    assert!(debug.contains("generation: 8"));
+    assert!(debug.contains("sequence: 12"));
 }

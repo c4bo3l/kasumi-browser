@@ -609,10 +609,14 @@ pub enum BrowserEvent {
         progress: f64,
     },
     /// Updated HTTPS/TLS status for the active page, derived from CEF's
-    /// visible navigation entry SSL status.
+    /// visible navigation entry SSL status. `generation` identifies the
+    /// browser instance that reported the status; `sequence` is the
+    /// sender-assigned ordering sequence.
     ConnectionStatusChange {
         tab_id: u64,
         status: ConnectionSecurity,
+        generation: u64,
+        sequence: u64,
     },
     /// A Banking plain-HTTP main-frame navigation was cancelled so the main
     /// UI thread can upgrade it to HTTPS before credentials can load.
@@ -985,10 +989,17 @@ impl std::fmt::Debug for BrowserEvent {
                 .field("tab_id", tab_id)
                 .field("progress", progress)
                 .finish(),
-            Self::ConnectionStatusChange { tab_id, status } => f
+            Self::ConnectionStatusChange {
+                tab_id,
+                status,
+                generation,
+                sequence,
+            } => f
                 .debug_struct("ConnectionStatusChange")
                 .field("tab_id", tab_id)
                 .field("status", status)
+                .field("generation", generation)
+                .field("sequence", sequence)
                 .finish(),
             Self::BankingHttpsUpgrade { tab_id, url } => f
                 .debug_struct("BankingHttpsUpgrade")
@@ -1296,6 +1307,10 @@ impl BrowserEvent {
             Self::LoadingProgressChange { .. }
                 | Self::RequestBlocked { .. }
                 | Self::FaviconUrlChanged { .. }
+                // Connection status normally coalesces into the latest value
+                // per tab; it only reaches the channel when the coalescing tab
+                // union is full, where the bounded backlog caps it.
+                | Self::ConnectionStatusChange { .. }
         )
     }
 }
@@ -1329,8 +1344,10 @@ pub(crate) const MAX_COALESCED_PAGE_TABS: usize = 4096;
 struct CoalescedPageUpdates {
     titles: HashMap<u64, (u64, String)>,
     addresses: HashMap<u64, (u64, String)>,
-    /// Distinct tab ids across both maps so the cap bounds the union of tabs
-    /// rather than allowing `2 * MAX_COALESCED_PAGE_TABS` distinct tabs.
+    /// Latest connection status per tab: `(generation, sequence, status)`.
+    statuses: HashMap<u64, (u64, u64, ConnectionSecurity)>,
+    /// Distinct tab ids across all maps so the cap bounds the union of tabs
+    /// rather than allowing `3 * MAX_COALESCED_PAGE_TABS` distinct tabs.
     tabs: std::collections::HashSet<u64>,
 }
 
@@ -1340,7 +1357,10 @@ impl CoalescedPageUpdates {
     }
 
     fn total_entries(&self) -> usize {
-        self.titles.len().saturating_add(self.addresses.len())
+        self.titles
+            .len()
+            .saturating_add(self.addresses.len())
+            .saturating_add(self.statuses.len())
     }
 
     fn has_tab(&self, tab_id: u64) -> bool {
@@ -1461,6 +1481,37 @@ impl BrowserEventSender {
                 state.addresses.insert(tab_id, (sequence, url));
                 Ok(())
             }
+            BrowserEvent::ConnectionStatusChange {
+                tab_id,
+                status,
+                generation,
+                sequence,
+            } => {
+                if let Some((stored_generation, stored_sequence, _)) = state.statuses.get(&tab_id) {
+                    // Generation takes precedence over sender sequence: an
+                    // older browser generation never overwrites a newer one,
+                    // and an older sequence cannot overwrite a newer entry for
+                    // the same generation.
+                    if generation < *stored_generation
+                        || (generation == *stored_generation && sequence < *stored_sequence)
+                    {
+                        return Ok(());
+                    }
+                } else if !state.has_tab(tab_id) && state.tracked_tabs() >= MAX_COALESCED_PAGE_TABS
+                {
+                    return Err(BrowserEvent::ConnectionStatusChange {
+                        tab_id,
+                        status,
+                        generation,
+                        sequence,
+                    });
+                }
+                state.tabs.insert(tab_id);
+                state
+                    .statuses
+                    .insert(tab_id, (generation, sequence, status));
+                Ok(())
+            }
             other => Err(other),
         }
     }
@@ -1496,12 +1547,32 @@ impl BrowserEventSender {
                     Err(event) => self.send_through_channel(event, sequence),
                 }
             }
+            BrowserEvent::ConnectionStatusChange {
+                tab_id,
+                status,
+                generation,
+                ..
+            } => {
+                let event = BrowserEvent::ConnectionStatusChange {
+                    tab_id,
+                    status,
+                    generation,
+                    sequence,
+                };
+                match self.coalesce_or_return(event) {
+                    Ok(()) => {
+                        (self.wake)();
+                        Ok(())
+                    }
+                    Err(event) => self.send_through_channel(event, sequence),
+                }
+            }
             other => self.send_through_channel(other, sequence),
         }
     }
 
-    /// Drain coalesced latest-value address/title updates as one
-    /// sequence-ordered stream across both kinds. Called by the UI
+    /// Drain coalesced latest-value address/title/status updates as one
+    /// sequence-ordered stream across all kinds. Called by the UI
     /// pump/tick on the main thread.
     pub fn drain_coalesced_page_events(&self) -> Vec<QueuedBrowserEvent> {
         let mut state = match self.coalesced.lock() {
@@ -1529,6 +1600,17 @@ impl BrowserEventSender {
                 },
             });
         }
+        for (tab_id, (generation, sequence, status)) in state.statuses.drain() {
+            events.push(QueuedBrowserEvent {
+                sequence,
+                event: BrowserEvent::ConnectionStatusChange {
+                    tab_id,
+                    status,
+                    generation,
+                    sequence,
+                },
+            });
+        }
         state.clear_tabs();
         events.sort_by(|left, right| {
             left.sequence.cmp(&right.sequence).then_with(|| {
@@ -1540,7 +1622,7 @@ impl BrowserEventSender {
         events
     }
 
-    /// Number of currently buffered coalesced (address + title) entries.
+    /// Number of currently buffered coalesced (address + title + status) entries.
     pub fn coalesced_len(&self) -> usize {
         match self.coalesced.lock() {
             Ok(guard) => guard.total_entries(),
@@ -1552,7 +1634,9 @@ impl BrowserEventSender {
 impl BrowserEvent {
     fn matching_tab_id(&self) -> u64 {
         match self {
-            Self::TitleChange { tab_id, .. } | Self::AddressChange { tab_id, .. } => *tab_id,
+            Self::TitleChange { tab_id, .. }
+            | Self::AddressChange { tab_id, .. }
+            | Self::ConnectionStatusChange { tab_id, .. } => *tab_id,
             _ => 0,
         }
     }

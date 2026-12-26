@@ -72,6 +72,9 @@ Record each item as run or unrun; do not claim an unexecuted item as passed.
 | 8 | In the Banking workspace, trigger four consecutive HTTPS upgrades without an HTTPS commit, then commit HTTPS. | First three attempts load HTTPS; the fourth is ignored with a Banking error toast and no state mutation; attempts reset only on the committed HTTPS `AddressChange`. | Automated tab-manager tests pass; live CEF Banking check unrun (owner-required) |
 | 9 | Spawn a Banking browser for `http://bank.example`, then try an invalid Banking spawn URL. | Plain-HTTP spawn target normalizes to HTTPS before pending check/tab URL/CEF create; invalid spawn fails closed with a log and one deduped Banking error toast and no requeue loop. | Automated spawn-seam tests pass; live CEF Banking check unrun (owner-required) |
 | 10 | In a normal-workspace tab, navigate to plain HTTP, submit a POST, use an unapproved scheme, or send a Banking upgrade event for that tab. | Existing navigation continues with no Banking event, toast, URL, or watchdog mutation. | Automated classification/tab-manager tests pass; live CEF normal-tab check unrun (owner-required) |
+| 11 | Navigate an HTTPS tab to another URL, then to a failing URL or a non-HTTP page, and inspect the URL bar during and after each navigation. | Lock/certificate state resets to Unknown on main-frame navigation start and failed/non-HTTP load end; no stale lock from the previous page appears. | Automated source-level mapping/reset/event tests pass; live CEF URL-bar check unrun (owner-required) |
+| 12 | Hibernate an HTTPS tab, wake it, and inspect the URL bar; also move a live HTTPS tab between Shared and Isolated workspaces. | Hibernated/woken and rehomed tabs show Unknown until the new browser generation reports status; old-generation status events are discarded; Shared-to-Shared moves keep live status. | Automated tab-manager source-level tests pass; live CEF hibernate/wake/rehome check unrun (owner-required) |
+| 13 | Trigger rapid status/page updates and a full coalesced backlog, then inspect the tab status and queue bounds. | Latest current-generation status survives in sender sequence order; stale generation/older sequence updates are discarded; overflow falls back to the bounded channel or drops at the cap. | Automated source-level coalescing/backlog tests pass; live CEF check unrun (owner-required) |
 
 ## Evidence notes
 
@@ -88,3 +91,11 @@ Record each item as run or unrun; do not claim an unexecuted item as passed.
   recovery, Banking spawn normalization, invalid-spawn fail-closed handling,
   and unchanged normal tabs. Live CEF checks for rows 6–10 remain
   unrun/owner-required and are not claimed as passed from unit tests.
+- v0.26.2 adds automated source-level coverage for rows 11–13: pure
+  CEF-entry mapping (TLS 1.3/1.2, certificate error, HTTP, non-HTTP, missing
+  SSL/unparseable URL), main-frame load-start/load-error Unknown resets with
+  missing frame treated as main, hibernation/wake/spawn/workspace-rehome
+  resets, generation/sequence-aware status coalescing and bounded fallback,
+  and stale-generation/older-sequence rejection. Live CEF URL-bar checks for
+  rows 11–13 remain unrun/owner-required and are not claimed as passed from
+  source-level unit tests.

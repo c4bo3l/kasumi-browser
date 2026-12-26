@@ -4,6 +4,31 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.26.2 — Unreleased
+
+### Fixed
+
+- Fixed stale connection lock/certificate state surviving lifecycle transitions: status resets to Unknown on main-frame navigation start, main-frame load errors, non-HTTP/failed load end, hibernate, wake/focus spawn, browser spawn, and workspace rehome across storage buckets; shared-bucket moves keep the live status.
+- Fixed connection status event races: `ConnectionStatusChange` now carries browser `generation` and sender `sequence`, coalesces the latest status per tab in the shared bounded page-update union with generation-first then sequence precedence, drains in merged address/title/status sequence order, and caps channel-fallback overflow at the backlog bound. `TabManager` tracks the installed browser generation and accepted status sequences, discarding stale generations, older sequences, and pending-spawn/installed mismatches.
+- Extracted the pure `connection_security_for_entry` mapping helper (HTTPS + TLS version/cert validity, HTTP, unknown/unparseable/non-HTTP/missing SSL -> Unknown) with main-frame load-start/load-error resets treating a missing frame as main.
+
+### Changed
+
+- Bumped the package, canonical spec, docs, installer default, and lockfile version from `0.26.1` to `0.26.2`.
+- Synced ROADMAP with story #85 and updated the connection-safety runtime checklist with navigation-start/failure and hibernation/wake status rows marked automated source-level pass while live CEF checks remain unrun/owner-required.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --lib events`
+- `cargo test --lib browser::client`
+- `cargo test --lib browser::hibernation`
+- `cargo test --all-targets --offline`
+- Live CEF URL-bar checks (HTTPS, HTTP, failed navigation, hibernated/woken tab, stale lock across navigation/rehome) remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`; unit tests are source-level evidence only.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+---
+
 ## v0.26.1 — Unreleased
 
 ### Fixed
