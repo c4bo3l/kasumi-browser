@@ -607,10 +607,7 @@ wrap_request_handler! {
             _user_gesture: i32,
             _is_redirect: i32,
         ) -> i32 {
-            // Treat a missing frame as a main-frame navigation so a Banking
-            // HTTP request can never bypass the connection gate.
-            let is_main_frame =
-                banking_frame_is_main(frame.map(|frame| frame.is_main() != 0));
+            let frame_is_main = frame.map(|frame| frame.is_main() != 0);
             let request_parts = request.map(|request| {
                 (
                     CefString::from(&request.method()).to_string(),
@@ -620,12 +617,7 @@ wrap_request_handler! {
             let request = request_parts
                 .as_ref()
                 .map(|(method, url)| (method.as_str(), url.as_str()));
-            let (return_code, event) =
-                banking_navigation_outcome(self.is_bank, is_main_frame, self.tab_id, request);
-            if let Some(event) = event {
-                let _ = self.event_sender.send(event);
-            }
-            return_code
+            self.decide_before_browse(frame_is_main, request)
         }
 
         fn on_certificate_error(
@@ -636,14 +628,10 @@ wrap_request_handler! {
             _ssl_info: Option<&mut Sslinfo>,
             _callback: Option<&mut Callback>,
         ) -> i32 {
-            let url = request_url.map(|url| url.to_string()).unwrap_or_default();
-            let reason = format!("Banking blocked an insecure connection ({cert_error:?})");
-            if let Some(event) = certificate_error_event(self.is_bank, self.tab_id, &url, &reason) {
-                let _ = self.event_sender.send(event);
-            }
+            let request_url = request_url.map(|url| url.to_string());
             // Returning 0 cancels the request immediately, preserving CEF's
             // default certificate handling outside Banking as well.
-            0
+            self.decide_certificate_error(cert_error, request_url.as_deref())
         }
 
         fn on_open_urlfrom_tab(
@@ -688,6 +676,78 @@ wrap_request_handler! {
     }
 }
 
+impl TabRequestHandler {
+    /// Decide and emit the Banking navigation outcome from extracted CEF
+    /// inputs. A missing frame is treated as the main frame so a Banking HTTP
+    /// request can never bypass the connection gate.
+    fn decide_before_browse(
+        &self,
+        frame_is_main: Option<bool>,
+        request: Option<(&str, &str)>,
+    ) -> i32 {
+        let is_main_frame = banking_frame_is_main(frame_is_main);
+        let (return_code, event) =
+            banking_navigation_outcome(self.is_bank, is_main_frame, self.tab_id, request);
+        if let Some(event) = event {
+            let _ = self.event_sender.send(event);
+        }
+        return_code
+    }
+
+    /// Decide and emit the Banking certificate-error outcome from extracted
+    /// CEF inputs.
+    fn decide_certificate_error(&self, cert_error: Errorcode, request_url: Option<&str>) -> i32 {
+        let url = request_url.unwrap_or_default();
+        let reason = format!("Banking blocked an insecure connection ({cert_error:?})");
+        if let Some(event) = certificate_error_event(self.is_bank, self.tab_id, url, &reason) {
+            let _ = self.event_sender.send(event);
+        }
+        // Returning 0 cancels the request immediately, preserving CEF's
+        // default certificate handling outside Banking as well.
+        0
+    }
+}
+
+#[cfg(test)]
+impl TabRequestHandler {
+    /// Test-only constructor with a null `cef_object` so handler seams and
+    /// missing-input fail-closed behavior can be exercised without live CEF.
+    fn for_test(tab_id: u64, event_sender: BrowserEventSender, is_bank: bool) -> Self {
+        let engine = Arc::new(Engine::new_with_filter_set(FilterSet::default()));
+        let resource_request_handler = TabResourceRequestHandler::new(
+            tab_id,
+            event_sender.clone(),
+            engine,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            FirstPartyUrl::new("https://example.test/"),
+        );
+        Self {
+            resource_request_handler,
+            event_sender,
+            tab_id,
+            is_bank,
+            cef_object: std::ptr::null_mut(),
+        }
+    }
+}
+
+#[cfg(test)]
+fn request_handler_bank_flag_recorder() -> &'static Mutex<Vec<(u64, bool)>> {
+    static RECORDER: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+    &RECORDER
+}
+
+#[cfg(test)]
+pub(crate) fn take_created_request_handler_bank_flag(tab_id: u64) -> Option<bool> {
+    let mut recorder = match request_handler_bank_flag_recorder().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let index = recorder.iter().rposition(|(id, _)| *id == tab_id)?;
+    Some(recorder.remove(index).1)
+}
+
 pub fn create_tab_request_handler(
     tab_id: u64,
     event_sender: BrowserEventSender,
@@ -697,6 +757,14 @@ pub fn create_tab_request_handler(
     first_party_url: Arc<FirstPartyUrl>,
     is_bank: bool,
 ) -> RequestHandler {
+    #[cfg(test)]
+    {
+        let mut recorder = match request_handler_bank_flag_recorder().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        recorder.push((tab_id, is_bank));
+    }
     let res_handler = TabResourceRequestHandler::new(
         tab_id,
         event_sender.clone(),

@@ -1038,6 +1038,12 @@ pub struct TabManager {
     // Incremented only for accepted Banking upgrades; reset on a committed
     // HTTPS AddressChange and removed on close, shutdown, or Bank removal.
     banking_https_attempts: HashMap<u64, u32>,
+    // Test-only live main-frame seam and recorded HTTPS frame loads for the
+    // Banking upgrade path when no CEF browser can be constructed.
+    #[cfg(test)]
+    banking_upgrade_frame_seam: HashSet<u64>,
+    #[cfg(test)]
+    banking_upgrade_frame_loads: Vec<(u64, String)>,
     // Normal space to restore on the next launch when the user leaves the
     // incognito space visible. Private state is never persisted.
     last_normal_workspace_id: u64,
@@ -1559,6 +1565,10 @@ impl TabManager {
             bank_site_permissions: BTreeMap::new(),
             bank_toasts: VecDeque::new(),
             banking_https_attempts: HashMap::new(),
+            #[cfg(test)]
+            banking_upgrade_frame_seam: HashSet::new(),
+            #[cfg(test)]
+            banking_upgrade_frame_loads: Vec::new(),
             last_normal_workspace_id: active_workspace_id,
             private_download_ids: HashSet::new(),
             private_tab_ids: HashSet::new(),
@@ -4468,20 +4478,47 @@ impl TabManager {
         }
     }
 
+    /// Load the accepted HTTPS URL into the tab's live main frame, or record
+    /// the load through the test-only frame seam when no CEF browser exists.
+    fn load_banking_upgrade_url(&mut self, tab_id: u64, accepted_url: &str) -> bool {
+        #[cfg(test)]
+        if self.banking_upgrade_frame_seam.contains(&tab_id) {
+            self.banking_upgrade_frame_loads
+                .push((tab_id, accepted_url.to_string()));
+            return true;
+        }
+        let frame = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.browser.as_ref())
+            .and_then(|browser| browser.main_frame());
+        if let Some(frame) = frame {
+            let cef_url = CefString::from(accepted_url);
+            frame.load_url(Some(&cef_url));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Load the HTTPS replacement for a Banking plain-HTTP navigation that
     /// the request handler cancelled on the UI thread.
     fn handle_banking_https_upgrade(&mut self, tab_id: u64, url: &str) {
         // Guard first: non-Banking events must not mutate any tab state,
         // attempts, watchdogs, top-frame URLs, spawns, or toasts.
+        #[cfg(test)]
+        let frame_seam_live = self.banking_upgrade_frame_seam.contains(&tab_id);
         let Some((is_bank, has_live_frame)) =
             self.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| {
-                (
-                    Self::is_bank_workspace(tab.workspace_id),
-                    tab.browser
-                        .as_ref()
-                        .and_then(|browser| browser.main_frame())
-                        .is_some(),
-                )
+                let has_live_frame = tab
+                    .browser
+                    .as_ref()
+                    .and_then(|browser| browser.main_frame())
+                    .is_some();
+                #[cfg(test)]
+                let has_live_frame = has_live_frame || frame_seam_live;
+                (Self::is_bank_workspace(tab.workspace_id), has_live_frame)
             })
         else {
             return;
@@ -4526,15 +4563,7 @@ impl TabManager {
             if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
                 tab.url = accepted_url.clone();
             }
-            let frame = self
-                .tabs
-                .iter()
-                .find(|tab| tab.id == tab_id)
-                .and_then(|tab| tab.browser.as_ref())
-                .and_then(|browser| browser.main_frame());
-            if let Some(frame) = frame {
-                let cef_url = CefString::from(accepted_url.as_str());
-                frame.load_url(Some(&cef_url));
+            if self.load_banking_upgrade_url(tab_id, &accepted_url) {
                 tracing::info!(
                     "Banking upgraded plain-HTTP navigation for tab {tab_id} to {accepted_url}"
                 );

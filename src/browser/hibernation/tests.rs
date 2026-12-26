@@ -746,6 +746,125 @@ fn banking_https_upgrade_caps_at_three_attempts_and_resets_on_https_commit() {
 }
 
 #[test]
+fn banking_https_upgrade_retargets_pending_check_and_records_frame_load() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let tab_id = add_bank_test_tab(&mut manager);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.url = "http://bank.example/start".to_string();
+    }
+    let first_party = crate::browser::adblocker::FirstPartyUrl::new("http://bank.example/start");
+    manager
+        .top_frame_urls
+        .insert(tab_id, Arc::clone(&first_party));
+    manager.banking_upgrade_frame_seam.insert(tab_id);
+    manager.pending_navigation_checks.insert(
+        tab_id,
+        super::PendingNavigationCheck {
+            target_url: "http://bank.example/start".to_string(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            attempt: 0,
+        },
+    );
+
+    send_banking_upgrade(&mut manager, tab_id, "https://bank.example/start");
+
+    assert_eq!(
+        manager
+            .pending_navigation_checks
+            .get(&tab_id)
+            .map(|check| check.target_url.as_str()),
+        Some("https://bank.example/start")
+    );
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.as_str()),
+        Some("https://bank.example/start")
+    );
+    assert_eq!(first_party.snapshot(), "https://bank.example/start");
+    assert_eq!(manager.banking_https_attempts.get(&tab_id), Some(&1));
+    assert_eq!(
+        manager.banking_upgrade_frame_loads,
+        vec![(tab_id, "https://bank.example/start".to_string())]
+    );
+    assert!(manager.pending_browser_spawns.is_empty());
+    assert!(manager.consume_bank_toasts().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn banking_https_upgrade_loads_frame_seam_only_for_banking_tabs() {
+    let root = test_workspace_cache_root();
+    let mut manager = bank_test_manager(root.clone());
+    let bank_id = add_bank_test_tab(&mut manager);
+    add_permission_test_tab(&mut manager, 42);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 42) {
+        tab.url = "http://normal.example/old".to_string();
+    }
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == bank_id) {
+        tab.url = "http://bank.example/pay".to_string();
+    }
+    let normal_first_party =
+        crate::browser::adblocker::FirstPartyUrl::new("http://normal.example/old");
+    manager
+        .top_frame_urls
+        .insert(42, Arc::clone(&normal_first_party));
+    manager.pending_navigation_checks.insert(
+        42,
+        super::PendingNavigationCheck {
+            target_url: "http://normal.example/old".to_string(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            attempt: 0,
+        },
+    );
+    manager.banking_upgrade_frame_seam.insert(bank_id);
+    manager.banking_upgrade_frame_seam.insert(42);
+
+    send_banking_upgrade(&mut manager, 42, "https://normal.example/new");
+
+    assert!(manager.banking_upgrade_frame_loads.is_empty());
+    assert_eq!(normal_first_party.snapshot(), "http://normal.example/old");
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 42)
+            .map(|tab| tab.url.as_str()),
+        Some("http://normal.example/old")
+    );
+    assert_eq!(
+        manager
+            .pending_navigation_checks
+            .get(&42)
+            .map(|check| check.target_url.as_str()),
+        Some("http://normal.example/old")
+    );
+    assert!(!manager.banking_https_attempts.contains_key(&42));
+
+    send_banking_upgrade(&mut manager, bank_id, "https://bank.example/pay");
+
+    assert_eq!(
+        manager.banking_upgrade_frame_loads,
+        vec![(bank_id, "https://bank.example/pay".to_string())]
+    );
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == bank_id)
+            .map(|tab| tab.url.as_str()),
+        Some("https://bank.example/pay")
+    );
+    assert_eq!(manager.banking_https_attempts.get(&bank_id), Some(&1));
+    assert!(manager.pending_browser_spawns.is_empty());
+    assert!(manager.consume_bank_toasts().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn banking_upgrade_events_ignore_non_banking_tabs_and_invalid_targets() {
     let mut manager = permission_test_manager();
     add_permission_test_tab(&mut manager, 1);

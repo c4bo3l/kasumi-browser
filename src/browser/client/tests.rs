@@ -729,3 +729,49 @@ fn navigation_start_and_load_failure_resets_emit_unknown_for_generation() {
     }
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn create_tab_client_wires_banking_flag_from_context_bucket() {
+    let engine = crate::browser::adblocker::create_adblock_engine();
+    let first_party = crate::browser::adblocker::FirstPartyUrl::new("https://example.test/");
+    let download_preferences = super::SharedDownloadPreferences::from_preferences(
+        &crate::config::BrowserPreferences::default(),
+    );
+    let (event_sender, _event_rx) = console_sender();
+    let (print_sender, print_receiver) = crossbeam_channel::unbounded();
+    let adblock_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let tab_adblock_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let bridge_token = std::sync::Arc::new(AtomicU64::new(1));
+    let cases = [
+        (900_001, crate::workspace::ContextBucket::Bank, true),
+        (900_002, crate::workspace::ContextBucket::Shared, false),
+        (
+            900_003,
+            crate::workspace::ContextBucket::Isolated(42),
+            false,
+        ),
+        (900_004, crate::workspace::ContextBucket::Private, false),
+    ];
+    for (tab_id, bucket, expected_is_bank) in cases {
+        let _client = super::create_tab_client(
+            tab_id,
+            1,
+            tab_id,
+            std::sync::Arc::clone(&bridge_token),
+            bucket,
+            event_sender.clone(),
+            std::sync::Arc::clone(&engine),
+            std::sync::Arc::clone(&adblock_enabled),
+            std::sync::Arc::clone(&tab_adblock_enabled),
+            std::sync::Arc::clone(&first_party),
+            download_preferences.clone(),
+            print_receiver.clone(),
+        );
+        assert_eq!(
+            crate::browser::adblocker::take_created_request_handler_bank_flag(tab_id),
+            Some(expected_is_bank),
+            "create_tab_client must derive is_bank from {bucket:?}"
+        );
+    }
+    drop(print_sender);
+}
