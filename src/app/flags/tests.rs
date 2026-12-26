@@ -1,8 +1,12 @@
 use super::{
-    apply_sandbox_settings, apply_windows_settings, is_helper_process_args,
-    is_main_browser_process, pqc_disabling_entries, BROWSER_SWITCHES, BROWSER_VALUE_SWITCHES,
+    apply_sandbox_settings, apply_windows_settings, build_browser_command_line,
+    is_helper_process_args, is_main_browser_process, pqc_disabling_entries, BROWSER_SWITCHES,
+    BROWSER_VALUE_SWITCHES, PQC_DISABLING_SWITCHES, PQC_DISABLING_TOKENS,
 };
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::io::Write;
+use std::sync::Once;
 
 const FORBIDDEN_SANDBOX_SWITCHES: &[&str] =
     &["no-sandbox", "disable-gpu-sandbox", "in-process-gpu"];
@@ -181,6 +185,293 @@ fn pqc_guard_rejects_disabling_switches_values_and_features() {
         &[("disable-features", "Translate,OptimizationHints")]
     )
     .is_empty());
+}
+
+fn mixed_case_variants(value: &str) -> Vec<String> {
+    vec![
+        value.to_string(),
+        value.to_ascii_uppercase(),
+        value
+            .chars()
+            .enumerate()
+            .map(|(index, ch)| {
+                if index % 2 == 0 {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                }
+            })
+            .collect(),
+    ]
+}
+
+#[test]
+fn pqc_guard_covers_all_six_required_tokens_case_insensitively() {
+    let required = [
+        "postquantum",
+        "post-quantum",
+        "post_quantum",
+        "mlkem",
+        "ml_kem",
+        "kyber",
+    ];
+    for token in required {
+        assert!(
+            PQC_DISABLING_TOKENS.contains(&token),
+            "missing PQC-disabling token: {token}"
+        );
+    }
+    assert_eq!(PQC_DISABLING_TOKENS.len(), required.len());
+
+    for token in required {
+        for variant in mixed_case_variants(token) {
+            let plain_switch = format!("disable-{variant}-exchange");
+            let plain_line = build_browser_command_line(&[plain_switch.as_str()], &[]);
+            assert!(
+                plain_line.plain.is_empty(),
+                "plain token accepted: {variant}"
+            );
+            assert_eq!(plain_line.rejected, vec![plain_switch.clone()]);
+
+            let value = format!("Use{variant}KeyExchange");
+            let valued_line =
+                build_browser_command_line(&[], &[("some-feature-switch", value.as_str())]);
+            assert!(
+                valued_line.valued.is_empty(),
+                "value token accepted: {variant}"
+            );
+            assert_eq!(
+                valued_line.rejected,
+                vec![format!("some-feature-switch={value}")]
+            );
+
+            let features = format!("Translate,{variant}Feature");
+            let feature_line =
+                build_browser_command_line(&[], &[("disable-features", features.as_str())]);
+            assert!(
+                feature_line.valued.is_empty(),
+                "feature token accepted: {variant}"
+            );
+            assert_eq!(
+                feature_line.rejected,
+                vec![format!("disable-features={features}")]
+            );
+
+            let enable_line =
+                build_browser_command_line(&[], &[("enable-features", variant.as_str())]);
+            assert!(
+                enable_line.valued.is_empty(),
+                "enable feature accepted: {variant}"
+            );
+            assert_eq!(
+                enable_line.rejected,
+                vec![format!("enable-features={variant}")]
+            );
+        }
+    }
+}
+
+#[test]
+fn pqc_guard_rejects_disabling_switch_names_case_insensitively() {
+    for required in [
+        "ssl-version-max",
+        "disable-post-quantum-key-exchange",
+        "disable-post-quantum",
+    ] {
+        assert!(
+            PQC_DISABLING_SWITCHES.contains(&required),
+            "missing PQC-disabling switch: {required}"
+        );
+    }
+
+    for switch in PQC_DISABLING_SWITCHES {
+        for variant in mixed_case_variants(switch) {
+            let plain_line = build_browser_command_line(&[variant.as_str()], &[]);
+            assert!(
+                plain_line.plain.is_empty(),
+                "plain switch accepted: {variant}"
+            );
+            assert_eq!(plain_line.rejected, vec![variant.clone()]);
+
+            let valued_line = build_browser_command_line(&[], &[(variant.as_str(), "tls1.2")]);
+            assert!(
+                valued_line.valued.is_empty(),
+                "valued switch accepted: {variant}"
+            );
+            assert_eq!(valued_line.rejected, vec![format!("{variant}=tls1.2")]);
+
+            assert_eq!(
+                pqc_disabling_entries(&[variant.as_str()], &[]),
+                vec![variant.clone()]
+            );
+            assert_eq!(
+                pqc_disabling_entries(&[], &[(variant.as_str(), "tls1.2")]),
+                vec![variant.clone()]
+            );
+        }
+    }
+}
+
+#[test]
+fn shipped_command_line_construction_accepts_every_configured_entry() {
+    let line = build_browser_command_line(BROWSER_SWITCHES, BROWSER_VALUE_SWITCHES);
+    assert!(
+        line.rejected.is_empty(),
+        "shipped entries rejected by PQC guard: {:?}",
+        line.rejected
+    );
+    for switch in BROWSER_SWITCHES {
+        assert!(
+            line.plain.contains(&(*switch).to_string()),
+            "shipped switch missing from constructed command line: {switch}"
+        );
+    }
+    for (switch, value) in BROWSER_VALUE_SWITCHES {
+        assert!(
+            line.valued
+                .contains(&((*switch).to_string(), (*value).to_string())),
+            "shipped valued switch missing from constructed command line: {switch}={value}"
+        );
+    }
+    let accepted_plain: Vec<&str> = line.plain.iter().map(String::as_str).collect();
+    let accepted_valued: Vec<(&str, &str)> = line
+        .valued
+        .iter()
+        .map(|(switch, value)| (switch.as_str(), value.as_str()))
+        .collect();
+    assert!(
+        pqc_disabling_entries(&accepted_plain, &accepted_valued).is_empty(),
+        "constructed shipped command line must not contain a PQC-disabling entry"
+    );
+}
+
+#[test]
+fn command_line_construction_rejects_disabling_entries_and_keeps_safe_siblings() {
+    let line = build_browser_command_line(
+        &[
+            "process-per-site",
+            "disable-post-quantum",
+            "disable-background-networking",
+        ],
+        &[
+            ("renderer-process-limit", "6"),
+            ("ssl-version-max", "tls1.2"),
+            ("disable-features", "Translate,PostQuantumKyber,MediaRouter"),
+            ("enable-features", "UseMLKEM"),
+            ("blink-settings", "decodedImageCacheLimitMB=32"),
+        ],
+    );
+
+    assert_eq!(
+        line.plain,
+        vec![
+            "process-per-site".to_string(),
+            "disable-background-networking".to_string()
+        ]
+    );
+    assert_eq!(
+        line.valued,
+        vec![
+            ("renderer-process-limit".to_string(), "6".to_string()),
+            (
+                "blink-settings".to_string(),
+                "decodedImageCacheLimitMB=32".to_string()
+            ),
+        ]
+    );
+    assert_eq!(
+        line.rejected,
+        vec![
+            "disable-post-quantum".to_string(),
+            "ssl-version-max=tls1.2".to_string(),
+            "disable-features=Translate,PostQuantumKyber,MediaRouter".to_string(),
+            "enable-features=UseMLKEM".to_string(),
+        ]
+    );
+}
+
+thread_local! {
+    static CAPTURED_ERRORS: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+struct ThreadLocalErrorWriter;
+
+impl Write for ThreadLocalErrorWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        CAPTURED_ERRORS.with(|slot| {
+            if let Some(buffer) = slot.borrow_mut().as_mut() {
+                buffer.extend_from_slice(buf);
+            }
+        });
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadLocalErrorWriter {
+    type Writer = ThreadLocalErrorWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        ThreadLocalErrorWriter
+    }
+}
+
+fn install_global_error_capture() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(ThreadLocalErrorWriter)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::ERROR)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
+}
+
+#[test]
+fn command_line_construction_logs_an_error_for_rejected_entries() {
+    // Install one global error-capturing subscriber so tracing's callsite
+    // interest cache is not raced by parallel tests sharing this call site;
+    // only the current thread's buffer receives events.
+    install_global_error_capture();
+    CAPTURED_ERRORS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+
+    let line = build_browser_command_line(
+        &["process-per-site"],
+        &[
+            ("ssl-version-max", "tls1.2"),
+            ("disable-features", "StopMLKEM"),
+        ],
+    );
+
+    assert_eq!(line.plain, vec!["process-per-site".to_string()]);
+    assert!(line.valued.is_empty());
+    assert_eq!(line.rejected.len(), 2);
+
+    let output = CAPTURED_ERRORS
+        .with(|slot| slot.borrow_mut().take())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default();
+    assert!(
+        output.contains("ERROR"),
+        "missing error level in log: {output}"
+    );
+    assert!(
+        output.contains("ssl-version-max"),
+        "missing switch in log: {output}"
+    );
+    assert!(output.contains("tls1.2"), "missing value in log: {output}");
+    assert!(
+        output.contains("StopMLKEM"),
+        "missing feature in log: {output}"
+    );
+    assert!(
+        output.contains("disables hybrid post-quantum key exchange"),
+        "missing rejection reason in log: {output}"
+    );
 }
 
 #[test]

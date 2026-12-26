@@ -113,10 +113,18 @@ Record each item as run or unrun; do not claim an unexecuted item as passed.
 
 ## Evidence notes
 
-- The endpoint probe verifies endpoint negotiation with the host OpenSSL
-  client; it does not inspect CEF's internal TLS stack. Chromium's hybrid
-  post-quantum key exchange stays enabled by default, and the flags tests
-  guard against any PQC-disabling switch, value, or feature.
+- The evidence-level decision is recorded in
+  [ADR: host OpenSSL endpoint probe is the recorded PQC evidence level](../decisions/adr-pqc-evidence-level.md).
+  The endpoint probe verifies endpoint negotiation with the host OpenSSL
+  client (host OpenSSL 3.6.5) and deterministic local OpenSSL fixtures; it
+  does not inspect CEF's internal TLS stack. Browser-side CEF/Chromium PQC
+  verification (a real browser handshake observing `X25519MLKEM768`) is
+  unrun and owner-required and is not claimed from host OpenSSL or fixture
+  evidence. Chromium's hybrid post-quantum key exchange stays enabled by
+  default, and the PQC launch-switch guard now runs while Kasumi constructs
+  its browser command line: every configured switch and value is inspected
+  before CEF applies accepted entries, and disabling entries are rejected
+  with a logged `tracing::error!` and omitted.
 - Live CEF Banking cancellation, the native URL-bar status surface, and
   Windows/Linux runtime probes remain explicitly unrun/owner-required until
   executed and recorded here.
@@ -156,4 +164,18 @@ Record each item as run or unrun; do not claim an unexecuted item as passed.
   test-only frame seam. Existing connection-security mapping and missing-browser
   status-reset tests are retained. These are unit/render source-level tests
   only; live CEF and native UI checks in rows 1–13 remain unrun/owner-required
+  and are not claimed as passed.
+- v0.26.5 records the narrowed PQC evidence level in
+  [ADR: host OpenSSL endpoint probe is the recorded PQC evidence level](../decisions/adr-pqc-evidence-level.md):
+  host OpenSSL 3.6.5 endpoint probe plus deterministic local OpenSSL fixtures
+  only, with browser CEF/Chromium `X25519MLKEM768` handshake verification
+  explicitly unrun/owner-required (owner HITL sign-off pending). The PQC guard
+  now runs on the actual command-line construction path
+  (`build_browser_command_line` before CEF applies entries), covers
+  `postquantum`/`post-quantum`/`post_quantum`/`mlkem`/`ml_kem`/`kyber`
+  tokens and `ssl-version-max`/`disable-post-quantum-key-exchange`/
+  `disable-post-quantum` switches case-insensitively, logs
+  `tracing::error!` for rejected entries, and omits them while keeping safe
+  siblings. Construction-path regression tests are source-level evidence
+  only; live CEF/browser PQC and native UI checks remain unrun/owner-required
   and are not claimed as passed.

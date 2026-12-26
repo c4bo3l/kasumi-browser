@@ -35,14 +35,49 @@ pub const BROWSER_VALUE_SWITCHES: &[(&str, &str)] = &[
 
 /// Tokens and switches that would disable Chromium's hybrid post-quantum TLS
 /// key exchange (X25519MLKEM768). Kasumi must never ship any of them.
-#[cfg_attr(not(test), allow(dead_code))]
-pub const PQC_DISABLING_TOKENS: &[&str] = &["postquantum", "post-quantum", "mlkem", "kyber"];
-#[cfg_attr(not(test), allow(dead_code))]
+pub const PQC_DISABLING_TOKENS: &[&str] = &[
+    "postquantum",
+    "post-quantum",
+    "post_quantum",
+    "mlkem",
+    "ml_kem",
+    "kyber",
+];
 pub const PQC_DISABLING_SWITCHES: &[&str] = &[
     "disable-post-quantum-key-exchange",
     "disable-post-quantum",
     "ssl-version-max",
 ];
+
+/// Return the offending token or switch for a candidate entered on the
+/// browser command line, matching tokens as case-insensitive substrings and
+/// switches as case-insensitive whole names.
+pub fn pqc_disabling_match(candidate: &str) -> Option<&'static str> {
+    let lower = candidate.to_ascii_lowercase();
+    if let Some(token) = PQC_DISABLING_TOKENS
+        .iter()
+        .find(|token| lower.contains(**token))
+    {
+        return Some(token);
+    }
+    PQC_DISABLING_SWITCHES
+        .iter()
+        .find(|switch| lower == **switch)
+        .copied()
+}
+
+/// Candidate strings inspected for one configured command-line entry. Feature
+/// list switches are split so each feature name is checked independently.
+fn inspected_candidates<'a>(switch: &'a str, value: &'a str) -> Vec<&'a str> {
+    let switch_lower = switch.to_ascii_lowercase();
+    let mut candidates = vec![switch];
+    if switch_lower == "disable-features" || switch_lower == "enable-features" {
+        candidates.extend(value.split(',').map(str::trim));
+    } else {
+        candidates.push(value);
+    }
+    candidates
+}
 
 /// Return every configured switch, value, or disabled feature that would
 /// disable hybrid post-quantum key exchange. Empty means PQC defaults are
@@ -50,30 +85,80 @@ pub const PQC_DISABLING_SWITCHES: &[&str] = &[
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn pqc_disabling_entries(plain: &[&str], valued: &[(&str, &str)]) -> Vec<String> {
     let mut found = Vec::new();
-    let mut inspect = |candidate: &str| {
-        let lower = candidate.to_ascii_lowercase();
-        if PQC_DISABLING_TOKENS
-            .iter()
-            .any(|token| lower.contains(token))
-            || PQC_DISABLING_SWITCHES.iter().any(|switch| lower == *switch)
-        {
-            found.push(candidate.to_string());
-        }
-    };
     for switch in plain {
-        inspect(switch);
+        if pqc_disabling_match(switch).is_some() {
+            found.push((*switch).to_string());
+        }
     }
     for (switch, value) in valued {
-        inspect(switch);
-        if *switch == "disable-features" || *switch == "enable-features" {
+        let switch_lower = switch.to_ascii_lowercase();
+        if pqc_disabling_match(switch).is_some() {
+            found.push((*switch).to_string());
+        }
+        if switch_lower == "disable-features" || switch_lower == "enable-features" {
             for feature in value.split(',') {
-                inspect(feature.trim());
+                let feature = feature.trim();
+                if pqc_disabling_match(feature).is_some() {
+                    found.push(feature.to_string());
+                }
             }
-        } else {
-            inspect(value);
+        } else if pqc_disabling_match(value).is_some() {
+            found.push((*value).to_string());
         }
     }
     found
+}
+
+/// Accepted switches returned by [`build_browser_command_line`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserCommandLine {
+    /// Accepted switches without values.
+    pub plain: Vec<String>,
+    /// Accepted switches with values.
+    pub valued: Vec<(String, String)>,
+    /// Configured entries rejected by the PQC guard, formatted as the switch
+    /// name or `switch=value`.
+    pub rejected: Vec<String>,
+}
+
+/// Inspect every configured switch and value with the PQC guard before CEF
+/// receives it. Any entry that disables hybrid post-quantum key exchange is
+/// logged with `tracing::error!` and omitted from the accepted command line.
+pub fn build_browser_command_line(plain: &[&str], valued: &[(&str, &str)]) -> BrowserCommandLine {
+    let mut line = BrowserCommandLine::default();
+    for switch in plain {
+        if let Some(matched) = pqc_disabling_match(switch) {
+            tracing::error!(
+                switch = %switch,
+                offending = %matched,
+                "rejecting browser switch that disables hybrid post-quantum key exchange"
+            );
+            line.rejected.push((*switch).to_string());
+        } else {
+            line.plain.push((*switch).to_string());
+        }
+    }
+    for (switch, value) in valued {
+        let offending = inspected_candidates(switch, value)
+            .into_iter()
+            .find_map(|candidate| {
+                pqc_disabling_match(candidate).map(|matched| (candidate, matched))
+            });
+        if let Some((candidate, matched)) = offending {
+            tracing::error!(
+                switch = %switch,
+                value = %value,
+                offending = %candidate,
+                matched = %matched,
+                "rejecting browser switch value that disables hybrid post-quantum key exchange"
+            );
+            line.rejected.push(format!("{switch}={value}"));
+        } else {
+            line.valued
+                .push(((*switch).to_string(), (*value).to_string()));
+        }
+    }
+    line
 }
 
 /// CEF passes `None` or an empty string for the main browser process. Renderer,
@@ -122,16 +207,20 @@ pub fn apply_windows_settings(settings: &mut Settings) {
 }
 
 /// Injects memory-saving, process-consolidation, and telemetry-removal switches
-/// into the Chromium command line for the main browser process.
+/// into the Chromium command line for the main browser process. Every
+/// configured switch and value passes through the PQC guard first; rejected
+/// entries are logged and never applied to CEF.
 pub fn configure_command_line(command_line: &mut CommandLine) {
-    for switch in BROWSER_SWITCHES {
-        command_line.append_switch(Some(&CefString::from(*switch)));
+    let line = build_browser_command_line(BROWSER_SWITCHES, BROWSER_VALUE_SWITCHES);
+
+    for switch in &line.plain {
+        command_line.append_switch(Some(&CefString::from(switch.as_str())));
     }
 
-    for (switch, value) in BROWSER_VALUE_SWITCHES {
+    for (switch, value) in &line.valued {
         command_line.append_switch_with_value(
-            Some(&CefString::from(*switch)),
-            Some(&CefString::from(*value)),
+            Some(&CefString::from(switch.as_str())),
+            Some(&CefString::from(value.as_str())),
         );
     }
 }
