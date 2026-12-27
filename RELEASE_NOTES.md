@@ -4,11 +4,34 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.26.7 — Unreleased
+
+### Added
+
+- Added a `connection_safety_docs_evidence_level_matches_release` coupling test asserting that checklist rows 1–13 label helper/source-level tests only and mark live CEF verification unrun (owner-required), that README/RELEASE_NOTES/ROADMAP share one evidence vocabulary, TLS 1.3/1.2 tooltip limit, main-frame/subframe Banking scope, and [connection-safety threat model](docs/connection-safety-threat-model.md) link, and that the package version stays current. These are source-string coupling checks only, not runtime verification.
+
+### Changed
+
+- Reconciled connection-safety documentation wording across the [connection-safety runtime checklist](docs/verification/connection-safety-runtime-check.md), `README.md`, `RELEASE_NOTES.md`, and `ROADMAP.md` to one evidence vocabulary: helper/source-level tests only, executed macOS host OpenSSL probe/local fixtures, and live CEF/native-UI runtime checks unrun/owner-required.
+- Narrowed README and v0.25.0 release-note TLS claims to the displayed TLS 1.3 or TLS 1.2 states (other versions show generic TLS), stated the main-frame-only Banking connection gate with subframe/mixed-content handling everywhere, and linked the [connection-safety threat model](docs/connection-safety-threat-model.md) from each public connection-safety document.
+- Bumped `docs/connection-safety-threat-model.md` applies-to version, package, canonical spec, docs, installer default, and lockfile version from `0.26.6` to `0.26.7`; synced ROADMAP with story #90 and corrected prior story-plan coverage claims.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --bin bundle connection_safety --offline`
+- `cargo test --all-targets --offline`
+- `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v` (27 tests pass; unchanged probe sanity)
+- Documentation/release-coupling change only; no browser, CEF, navigation, TLS, log output, redaction, test-outcome, or requirement behavior changed. Helper/source-level tests and executed macOS host OpenSSL evidence are not browser runtime verification; live CEF/native-UI Banking and URL-bar checks, browser CEF/Chromium PQC handshake, and Windows/Linux probes remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+---
+
 ## v0.26.6 — Unreleased
 
 ### Added
 
-- Added `docs/connection-safety-threat-model.md`, consolidating trust boundaries (browser/CEF TLS stack, host OpenSSL probe, Banking profile, OS trust store), PQC evidence scope, Banking connection gate scope, probe limits, logging exposure, unrun owner-required checks, evidence rules, and a security review record with security-owner sign-off explicitly pending/owner-required.
+- Added the [connection-safety threat model](docs/connection-safety-threat-model.md), consolidating trust boundaries (browser/CEF TLS stack, host OpenSSL probe, Banking profile, OS trust store), PQC evidence scope, Banking connection gate scope, probe limits, logging exposure, unrun owner-required checks, evidence rules, and a security review record with security-owner sign-off explicitly pending/owner-required.
 - Linked the threat model from `README.md` and `docs/verification/connection-safety-runtime-check.md`, and appended a v0.26.6 evidence note keeping live CEF, browser PQC, native UI, and Windows/Linux runtime checks explicitly unrun/owner-required.
 - Added release-coupling test assertions pinning the threat-model links, required sections and markers, and version/roadmap consistency.
 
@@ -23,7 +46,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - `cargo test --bin bundle connection_safety --offline`
 - `cargo test --all-targets --offline`
 - `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v`
-- Documentation/release-coupling change only; no browser, CEF, navigation, TLS, log output, or redaction behavior changed. Live CEF/browser PQC checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`.
+- Documentation/release-coupling change only; no browser, CEF, navigation, TLS, log output, or redaction behavior changed. This is source-level documentation evidence only, not browser runtime verification; live CEF/browser PQC, native UI, and Windows/Linux checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`.
 - Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
 
 ---
@@ -44,7 +67,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - `cargo fmt --all -- --check`
 - `cargo test --lib app::flags --offline`
 - `cargo test --all-targets --offline`
-- Construction-path guard tests are source-level evidence only; live CEF/browser PQC checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`.
+- Construction-path guard tests are source-level evidence only; live CEF/browser PQC checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`. Trust boundaries, probe limits, logging exposure, and unrun checks are recorded in the [connection-safety threat model](docs/connection-safety-threat-model.md).
 - Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
 
 ---
@@ -71,7 +94,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - `cargo test --lib browser::hibernation --offline`
 - `cargo test --lib ui::chrome --offline`
 - `cargo test --all-targets --offline`
-- Live CEF checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`; unit/render tests are source-level evidence only.
+- Live CEF checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`; unit/render tests are source-level evidence only. Trust boundaries, probe limits, logging exposure, and unrun checks are recorded in the [connection-safety threat model](docs/connection-safety-threat-model.md).
 - Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
 
 ---
@@ -95,7 +118,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v` (27 tests pass offline)
 - `cargo fmt --all -- --check`
 - `cargo test --all-targets --offline`
-- Live CEF checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`; local OpenSSL fixture tests are deterministic offline evidence only and are not claimed as live CEF runtime verification.
+- The probe and deterministic local fixture evidence observe host `OpenSSL 3.6.5` on macOS only, not CEF/Chromium; live CEF/browser PQC checks and live UI checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`, and local OpenSSL fixture tests are not claimed as live CEF runtime verification. Trust boundaries, probe limits, logging exposure, and unrun checks are recorded in the [connection-safety threat model](docs/connection-safety-threat-model.md).
 - Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
 
 ---
@@ -104,9 +127,9 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ### Fixed
 
-- Fixed stale connection lock/certificate state surviving lifecycle transitions: status resets to Unknown on main-frame navigation start, main-frame load errors, non-HTTP/failed load end, hibernate, wake/focus spawn, browser spawn, and workspace rehome across storage buckets; shared-bucket moves keep the live status.
-- Fixed connection status event races: `ConnectionStatusChange` now carries browser `generation` and sender `sequence`, coalesces the latest status per tab in the shared bounded page-update union with generation-first then sequence precedence, drains in merged address/title/status sequence order, and caps channel-fallback overflow at the backlog bound. `TabManager` tracks the installed browser generation and accepted status sequences, discarding stale generations, older sequences, and pending-spawn/installed mismatches.
-- Extracted the pure `connection_security_for_entry` mapping helper (HTTPS + TLS version/cert validity, HTTP, unknown/unparseable/non-HTTP/missing SSL -> Unknown) with main-frame load-start/load-error resets treating a missing frame as main.
+- Fixed stale connection lock/certificate state surviving lifecycle transitions: status resets to Unknown on main-frame navigation start, main-frame load errors, non-HTTP/failed load end, hibernate, wake/focus spawn, browser spawn, and workspace rehome across storage buckets; shared-bucket moves keep the live status. (Helper/source-level tests only; live CEF URL-bar verification unrun/owner-required.)
+- Fixed connection status event races: `ConnectionStatusChange` now carries browser `generation` and sender `sequence`, coalesces the latest status per tab in the shared bounded page-update union with generation-first then sequence precedence, drains in merged address/title/status sequence order, and caps channel-fallback overflow at the backlog bound. `TabManager` tracks the installed browser generation and accepted status sequences, discarding stale generations, older sequences, and pending-spawn/installed mismatches. (Helper/source-level tests only; live CEF URL-bar verification unrun/owner-required.)
+- Extracted the pure `connection_security_for_entry` mapping helper (HTTPS + TLS version/cert validity, HTTP, unknown/unparseable/non-HTTP/missing SSL -> Unknown) with main-frame load-start/load-error resets treating a missing frame as main. (Helper/source-level tests only; live CEF URL-bar verification unrun/owner-required.)
 
 ### Changed
 
@@ -120,7 +143,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - `cargo test --lib browser::client`
 - `cargo test --lib browser::hibernation`
 - `cargo test --all-targets --offline`
-- Live CEF URL-bar checks (HTTPS, HTTP, failed navigation, hibernated/woken tab, stale lock across navigation/rehome) remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`; unit tests are source-level evidence only.
+- Live CEF URL-bar checks (HTTPS, HTTP, failed navigation, hibernated/woken tab, stale lock across navigation/rehome) remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`; unit tests are source-level evidence only. Trust boundaries, probe limits, logging exposure, and unrun checks are recorded in the [connection-safety threat model](docs/connection-safety-threat-model.md).
 - Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
 
 ---
@@ -129,10 +152,10 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ### Fixed
 
-- Fixed the Banking connection gate to fail closed: plain-HTTP main-frame GET navigations are cancelled and upgraded to HTTPS (stripping only `:80`), while non-GET plain-HTTP navigations, missing requests/empty URLs, unapproved or malformed schemes, and `view-source:` over HTTP are blocked with a Banking error toast before credentials can load. Normal-workspace navigation and certificate handling are unchanged.
-- Fixed Banking upgrade state: consecutive upgrades are capped at three per tab; the fourth is ignored with a Banking error toast and no URL/watchdog/tab mutation, and the count resets only on a committed HTTPS `AddressChange` for a live Banking tab. Non-Banking upgrade events are ignored before any mutation.
-- Fixed missing Banking browser/main-frame recovery: unusable handles, Bank tracking, DevTools/tokens/spawn generation, and stale watchdogs are released, hibernated tabs transition to Background (or Active when active), and an HTTPS replacement spawn is queued while counting toward the same cap.
-- Fixed Banking browser spawns so plain-HTTP targets normalize to HTTPS before context acquisition, pending-check/tab-URL updates, and CEF creation; invalid Banking spawns drop the queued entry/pending check and fail closed with a log and one deduped Banking error toast instead of requeueing.
+- Fixed the Banking connection gate to fail closed: plain-HTTP main-frame GET navigations are cancelled and upgraded to HTTPS (stripping only `:80`), while non-GET plain-HTTP navigations, missing requests/empty URLs, unapproved or malformed schemes, and `view-source:` over HTTP are blocked with a Banking error toast before credentials can load. Normal-workspace navigation and certificate handling are unchanged. (Helper/source-level tests only; live CEF Banking verification unrun/owner-required.)
+- Fixed Banking upgrade state: consecutive upgrades are capped at three per tab; the fourth is ignored with a Banking error toast and no URL/watchdog/tab mutation, and the count resets only on a committed HTTPS `AddressChange` for a live Banking tab. Non-Banking upgrade events are ignored before any mutation. (Helper/source-level tests only; live CEF Banking verification unrun/owner-required.)
+- Fixed missing Banking browser/main-frame recovery: unusable handles, Bank tracking, DevTools/tokens/spawn generation, and stale watchdogs are released, hibernated tabs transition to Background (or Active when active), and an HTTPS replacement spawn is queued while counting toward the same cap. (Helper/source-level tests only; live CEF Banking verification unrun/owner-required.)
+- Fixed Banking browser spawns so plain-HTTP targets normalize to HTTPS before context acquisition, pending-check/tab-URL updates, and CEF creation; invalid Banking spawns drop the queued entry/pending check and fail closed with a log and one deduped Banking error toast instead of requeueing. (Helper/source-level tests only; live CEF Banking verification unrun/owner-required.)
 
 ### Changed
 
@@ -145,7 +168,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - `cargo test --lib browser::adblocker`
 - `cargo test --lib browser::hibernation`
 - `cargo test --all-targets --offline`
-- Live CEF Banking runtime checks (plain HTTP upgrade, HTTP POST block, `view-source:http://` block, upgrade-cap toast, spawn normalization, invalid-certificate cancellation, and unchanged normal-tab navigation) remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`; unit tests are source-level evidence only.
+- Live CEF Banking runtime checks (plain HTTP upgrade, HTTP POST block, `view-source:http://` block, upgrade-cap toast, spawn normalization, invalid-certificate cancellation, and unchanged normal-tab navigation) remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`; unit tests are source-level evidence only. Trust boundaries, probe limits, logging exposure, and unrun checks are recorded in the [connection-safety threat model](docs/connection-safety-threat-model.md).
 - Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
 
 ---
@@ -177,14 +200,14 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ### Added
 
-- Added native HTTPS/TLS status to the top HUD URL bar: HTTPS pages show a lock icon with a tooltip naming the TLS version and certificate validity, while plain HTTP shows a lock-open icon and `Not secure · HTTP`.
-- Added Banking connection gating: main-frame plain-HTTP navigations are cancelled and upgraded to HTTPS before credentials can load, and Banking certificate errors cancel navigation with a native error toast; normal-workspace certificate handling stays unchanged.
-- Added `scripts/verify-connection-safety.py` and its unit tests for endpoint PQC X25519MLKEM768 verification (failing and recording any other negotiated group), the negative endpoint path, and certificate-error endpoint probing, wired into PR CI.
+- Added native HTTPS/TLS status to the top HUD URL bar: HTTPS pages show a lock icon with a tooltip naming the displayed TLS 1.3 or TLS 1.2 version (other versions show generic TLS) and certificate validity, while plain HTTP shows a lock-open icon and `Not secure · HTTP`.
+- Added Banking connection gating: main-frame plain-HTTP navigations are cancelled and upgraded to HTTPS before credentials can load, and Banking certificate errors cancel navigation with a native error toast; normal-workspace certificate handling stays unchanged. The Banking connection gate covers main-frame navigations only: subframe navigations and subresources are not gated by it, Chromium's normal mixed-content handling applies, and native chrome does not surface mixed-content state.
+- Added `scripts/verify-connection-safety.py` and its unit tests for endpoint PQC X25519MLKEM768 verification (failing and recording any other negotiated group), the negative endpoint path, and certificate-error endpoint probing, wired into PR CI; these observe host OpenSSL only, not CEF/Chromium.
 - Added `docs/verification/connection-safety-runtime-check.md` with run instructions, the recorded macOS endpoint results, platform disclosure (Windows/Linux unrun), and the manual Banking connection checklist.
 
 ### Changed
 
-- Guarded Kasumi's launch switches, values, and features against any PQC-disabling token or switch (post-quantum, MLKEM, Kyber, `ssl-version-max`), keeping Chromium's hybrid post-quantum key exchange enabled by default.
+- Guarded Kasumi's launch switches, values, and features against any PQC-disabling token or switch (post-quantum, MLKEM, Kyber, `ssl-version-max`), keeping Chromium's hybrid post-quantum key exchange enabled by default; coverage is helper/source-level tests only, and the browser CEF/Chromium PQC handshake remains unrun/owner-required.
 - Bumped the package, canonical spec, docs, installer default, and lockfile version from `0.24.4` to `0.25.0`.
 
 ### Verification
@@ -194,7 +217,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v`
 - `python3 scripts/verify-connection-safety.py --endpoint cloudflare.com:443 --cert-error-endpoint self-signed.badssl.com:443` (macOS: PASS, X25519MLKEM768, self-signed certificate error)
 - `python3 scripts/verify-connection-safety.py --endpoint cloudflare.com:443 --groups X25519` (expected failure, recorded negotiated group X25519)
-- Live Banking HTTP-upgrade/certificate-error UI checks and Windows runtime probes remain unrun/owner-required and are recorded in `docs/verification/connection-safety-runtime-check.md`.
+- Evidence level matches the [connection-safety runtime checklist](docs/verification/connection-safety-runtime-check.md): at v0.25.0, helper/source-level tests plus the executed macOS host OpenSSL endpoint probe only (the recorded 8-test suite); the deterministic local OpenSSL fixture suite was added in v0.26.3. Host OpenSSL evidence observes only the host OpenSSL stack and does not verify CEF/Chromium behavior; live CEF/native-UI Banking and URL-bar checks, browser CEF/Chromium PQC handshake, and Windows/Linux probes remain unrun/owner-required. Trust boundaries, probe limits, logging exposure, and unrun checks are recorded in the [connection-safety threat model](docs/connection-safety-threat-model.md).
 - Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
 
 ---
