@@ -90,9 +90,17 @@ python3 scripts/verify-connection-safety.py \
 
 | Platform | Endpoint PQC result | Certificate-error probe | Status |
 | --- | --- | --- | --- |
-| macOS | Executed: PASS (`X25519MLKEM768`) | Executed: PASS (`self-signed certificate`) | Recorded above; deterministic local OpenSSL fixture suite passed (27 tests) |
+| macOS | Executed: PASS (`X25519MLKEM768`) | Executed: PASS (`self-signed certificate`) | Recorded above; deterministic local OpenSSL fixture suite passed (27 tests); owner manual runtime checklist rows 1–13 PASS (macOS v0.26.8, 2026-12-27) |
 | Windows | Not executed in this environment | Not executed in this environment | Unrun / owner-required |
 | Linux | Not executed; Linux support is not available yet (fail-closed launch gate) | Not executed; Linux support is not available yet | Unrun / unavailable |
+
+### Owner manual runtime check (macOS, v0.26.8)
+
+- Date: 2026-12-27
+- Platform: macOS
+- App version: Kasumi Browser v0.26.8
+- Command: Interactive launch of the built macOS app; the owner manually exercised checklist rows 1–13 against live pages (the exact terminal launch command was not separately reported).
+- Result: **PASS** — the owner reported "macos, v0.26.8, 1-13 all good", meaning every checklist row 1–13 was observed matching the expected behavior below.
 
 ## Manual connection-safety checklist
 
@@ -100,23 +108,23 @@ Record each item as run or unrun; do not claim an unexecuted item as passed.
 
 The Banking connection gate covers main-frame navigations only: subframe navigations and subresources are not gated by it, Chromium's normal mixed-content handling applies, and native chrome does not surface mixed-content state (see the [connection-safety threat model](../connection-safety-threat-model.md)).
 
-All status cells below record helper/source-level tests only (unit, render, handler-seam, or source-string coupling tests) and leave live CEF verification unrun (owner-required). None of these rows is recorded as a passed live runtime check.
+Rows 1–13 are recorded as PASS from the owner-executed macOS v0.26.8 runtime check on 2026-12-27; the helper/source-level tests listed for each row remain source-level evidence only. Browser CEF/Chromium PQC handshake verification, Windows/Linux probes, and any unrun items elsewhere in this document remain explicitly unrun/owner-required and are not claimed as passed.
 
 | # | Check | Expected | Status |
 | --- | --- | --- | --- |
-| 1 | Open an HTTPS page with TLS 1.3 and inspect the URL bar security icon/tooltip. | Lock icon and tooltip name HTTPS and displayed TLS 1.3 (or TLS 1.2; other versions show generic TLS) with certificate valid. | Helper/source-level tests only: chrome tooltip and top HUD render tests pass; live CEF verification unrun (owner-required) |
-| 2 | Open a plain HTTP page and inspect the URL bar security icon/tooltip. | Lock-open icon and tooltip show `Not secure · HTTP`. | Helper/source-level tests only: chrome tooltip and top HUD render tests pass; live CEF verification unrun (owner-required) |
-| 3 | In the Banking workspace, navigate to a plain `http://` URL. | Original HTTP navigation is cancelled and upgraded to `https://` before credentials can load. | Helper/source-level tests + CEF handler-seam tests only: Banking navigation-decision and handler-seam tests pass; live CEF verification unrun (owner-required) |
-| 4 | In the Banking workspace, open a site with an invalid certificate. | Navigation is cancelled with a native Banking error toast; no page loads. | Helper/source-level tests + CEF handler-seam tests only: certificate-error decision/event and handler-seam tests pass; live CEF verification unrun (owner-required) |
-| 5 | Navigate a normal-workspace tab to a site with an invalid certificate. | Existing normal-workspace certificate behavior is unchanged. | Helper/source-level tests only: source/unit coverage; live CEF verification unrun (owner-required) |
-| 6 | In the Banking workspace, submit a plain-HTTP POST form. | POST is cancelled before any body leaves with a Banking error toast; no HTTPS upgrade/load and no GET reissue. | Helper/source-level tests + CEF handler-seam tests only: classifier/event and handler-seam tests pass; live CEF verification unrun (owner-required) |
-| 7 | In the Banking workspace, open `view-source:http://example.com`. | Source fetch is blocked with a Banking error toast; no HTTP upgrade occurs. | Helper/source-level tests + CEF handler-seam tests only: classifier and handler-seam tests pass; live CEF verification unrun (owner-required) |
-| 8 | In the Banking workspace, trigger four consecutive HTTPS upgrades without an HTTPS commit, then commit HTTPS. | First three attempts load HTTPS; the fourth is ignored with a Banking error toast and no state mutation; attempts reset only on the committed HTTPS `AddressChange`. | Helper/source-level tests only: tab-manager and frame-seam tests pass; live CEF verification unrun (owner-required) |
-| 9 | Spawn a Banking browser for `http://bank.example`, then try an invalid Banking spawn URL. | Plain-HTTP spawn target normalizes to HTTPS before pending check/tab URL/CEF create; invalid spawn fails closed with a log and one deduped Banking error toast and no requeue loop. | Helper/source-level tests only: spawn-seam tests pass; live CEF verification unrun (owner-required) |
-| 10 | In a normal-workspace tab, navigate to plain HTTP, submit a POST, use an unapproved scheme, or send a Banking upgrade event for that tab. | Existing navigation continues with no Banking event, toast, URL, or watchdog mutation. | Helper/source-level tests + CEF handler-seam tests only: classification/tab-manager and handler-seam tests pass; live CEF verification unrun (owner-required) |
-| 11 | Navigate an HTTPS tab to another URL, then to a failing URL or a non-HTTP page, and inspect the URL bar during and after each navigation. | Lock/certificate state resets to Unknown on main-frame navigation start and failed/non-HTTP load end; no stale lock from the previous page appears. | Helper/source-level tests only: source-level mapping/reset/event tests pass; live CEF verification unrun (owner-required) |
-| 12 | Hibernate an HTTPS tab, wake it, and inspect the URL bar; also move a live HTTPS tab between Shared and Isolated workspaces. | Hibernated/woken and rehomed tabs show Unknown until the new browser generation reports status; old-generation status events are discarded; Shared-to-Shared moves keep live status. | Helper/source-level tests only: tab-manager source-level tests pass; live CEF verification unrun (owner-required) |
-| 13 | Trigger rapid status/page updates and a full coalesced backlog, then inspect the tab status and queue bounds. | Latest current-generation status survives in sender sequence order; stale generation/older sequence updates are discarded; overflow falls back to the bounded channel or drops at the cap. | Helper/source-level tests only: source-level coalescing/backlog tests pass; live CEF verification unrun (owner-required) |
+| 1 | Open an HTTPS page with TLS 1.3 and inspect the URL bar security icon/tooltip. | Lock icon and tooltip name HTTPS and displayed TLS 1.3 (or TLS 1.2; other versions show generic TLS) with certificate valid. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests: chrome tooltip and top HUD render tests pass |
+| 2 | Open a plain HTTP page and inspect the URL bar security icon/tooltip. | Lock-open icon and tooltip show `Not secure · HTTP`. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests: chrome tooltip and top HUD render tests pass |
+| 3 | In the Banking workspace, navigate to a plain `http://` URL. | Original HTTP navigation is cancelled and upgraded to `https://` before credentials can load. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests + CEF handler-seam tests: Banking navigation-decision and handler-seam tests pass |
+| 4 | In the Banking workspace, open a site with an invalid certificate. | Navigation is cancelled with a native Banking error toast; no page loads. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests + CEF handler-seam tests: certificate-error decision/event and handler-seam tests pass |
+| 5 | Navigate a normal-workspace tab to a site with an invalid certificate. | Existing normal-workspace certificate behavior is unchanged. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests: source/unit coverage |
+| 6 | In the Banking workspace, submit a plain-HTTP POST form. | POST is cancelled before any body leaves with a Banking error toast; no HTTPS upgrade/load and no GET reissue. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests + CEF handler-seam tests: classifier/event and handler-seam tests pass |
+| 7 | In the Banking workspace, open `view-source:http://example.com`. | Source fetch is blocked with a Banking error toast; no HTTP upgrade occurs. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests + CEF handler-seam tests: classifier and handler-seam tests pass |
+| 8 | In the Banking workspace, trigger four consecutive HTTPS upgrades without an HTTPS commit, then commit HTTPS. | First three attempts load HTTPS; the fourth is ignored with a Banking error toast and no state mutation; attempts reset only on the committed HTTPS `AddressChange`. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests: tab-manager and frame-seam tests pass |
+| 9 | Spawn a Banking browser for `http://bank.example`, then try an invalid Banking spawn URL. | Plain-HTTP spawn target normalizes to HTTPS before pending check/tab URL/CEF create; invalid spawn fails closed with a log and one deduped Banking error toast and no requeue loop. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests: spawn-seam tests pass |
+| 10 | In a normal-workspace tab, navigate to plain HTTP, submit a POST, use an unapproved scheme, or send a Banking upgrade event for that tab. | Existing navigation continues with no Banking event, toast, URL, or watchdog mutation. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests + CEF handler-seam tests: classification/tab-manager and handler-seam tests pass |
+| 11 | Navigate an HTTPS tab to another URL, then to a failing URL or a non-HTTP page, and inspect the URL bar during and after each navigation. | Lock/certificate state resets to Unknown on main-frame navigation start and failed/non-HTTP load end; no stale lock from the previous page appears. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests: source-level mapping/reset/event tests pass |
+| 12 | Hibernate an HTTPS tab, wake it, and inspect the URL bar; also move a live HTTPS tab between Shared and Isolated workspaces. | Hibernated/woken and rehomed tabs show Unknown until the new browser generation reports status; old-generation status events are discarded; Shared-to-Shared moves keep live status. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests: tab-manager source-level tests pass |
+| 13 | Trigger rapid status/page updates and a full coalesced backlog, then inspect the tab status and queue bounds. | Latest current-generation status survives in sender sequence order; stale generation/older sequence updates are discarded; overflow falls back to the bounded channel or drops at the cap. | Owner manual check PASS (macOS v0.26.8, 2026-12-27); helper/source-level tests: source-level coalescing/backlog tests pass |
 
 ## Evidence notes
 
@@ -213,3 +221,10 @@ All status cells below record helper/source-level tests only (unit, render, hand
   behavior, runtime evidence, requirement, or test outcome changed, and live
   CEF, browser PQC, native UI, and Windows/Linux runtime checks remain
   unrun/owner-required.
+- v0.26.9 records the owner-executed macOS v0.26.8 runtime check for manual
+  checklist rows 1–13 (2026-12-27, PASS; the owner reported all thirteen rows
+  matched expected behavior). This is owner-observed runtime evidence for those
+  rows only; browser CEF/Chromium `X25519MLKEM768` handshake verification,
+  Windows/Linux probes, and security-owner/closure sign-offs remain explicitly
+  unrun/owner-required, and helper/source-level tests are not reclassified as
+  runtime evidence.

@@ -1197,7 +1197,7 @@ fn connection_safety_threat_model_docs_and_links_couple_to_release() {
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
     assert!(roadmap.contains(
-        "**Latest:** Download manager row ETA text now matches the rest of the row in v0.26.8"
+        "**Latest:** v0.26.9 records the owner-executed macOS v0.26.8 connection-safety manual runtime check for checklist rows 1–13"
     ));
     assert!(
         roadmap.contains("| Story [#89](https://github.com/c4bo3l/kasumi-browser/issues/89) done")
@@ -1241,16 +1241,16 @@ fn connection_safety_docs_evidence_level_matches_release() {
             .find(|line| line.starts_with(&prefix))
             .unwrap_or_else(|| panic!("checklist missing row {row}"));
         assert!(
-            line.contains("Helper/source-level tests"),
+            line.contains("Owner manual check PASS (macOS v0.26.8, 2026-12-27)"),
+            "checklist row {row} must record the owner macOS v0.26.8 runtime check: {line}"
+        );
+        assert!(
+            line.contains("helper/source-level tests"),
             "checklist row {row} must label helper/source-level tests: {line}"
         );
         assert!(
-            line.contains("live CEF verification unrun (owner-required)"),
-            "checklist row {row} must mark live CEF verification unrun (owner-required): {line}"
-        );
-        assert!(
-            line.contains("live CEF") && line.contains("unrun"),
-            "checklist row {row} must contain live CEF and unrun markers"
+            !line.contains("live CEF verification unrun (owner-required)"),
+            "checklist row {row} must not still claim unrun after owner runtime check: {line}"
         );
         assert!(
             !line.contains("Automated "),

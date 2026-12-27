@@ -1,6 +1,6 @@
 # Connection-safety threat model
 
-Applies to Kasumi Browser v0.26.8. This document consolidates trust boundaries,
+Applies to Kasumi Browser v0.26.9. This document consolidates trust boundaries,
 evidence scope, probe limits, log exposure, unrun runtime checks, and the
 security review record for connection safety: native HTTPS/TLS status, the
 Banking connection gate, Chromium hybrid post-quantum key exchange
@@ -229,16 +229,6 @@ as passed:
 - **Browser CEF/Chromium PQC handshake** observing `X25519MLKEM768` — unrun /
   owner-required; ADR owner HITL sign-off pending (ticket #88). Do not infer it
   from the host OpenSSL probe or fixtures.
-- **Live CEF Banking checks** (checklist rows 3-10): plain-HTTP GET upgrade,
-  certificate-error cancel and toast, normal-workspace certificate behavior,
-  plain-HTTP POST block, `view-source:` HTTP block, three-upgrade cap and
-  committed-HTTPS reset, spawn normalization and invalid-spawn fail-closed
-  handling, and unchanged normal tabs — unrun / owner-required; supporting
-  tests are automated source-level tests only.
-- **Live native URL-bar and status checks** (checklist rows 1, 2, 11, 12, 13):
-  HTTPS/HTTP/Unknown tooltips, navigation/failure resets, hibernate/wake and
-  workspace rehome resets, and coalesced/backlogged status updates — unrun /
-  owner-required; existing coverage is source-level/render-test only.
 - **Platform probes:** Windows endpoint/certificate-error probes and Windows
   runtime checks — unrun / owner-required. Linux support is unavailable behind
   the fail-closed launch gate; no Linux runtime verification is claimed.
@@ -246,10 +236,13 @@ as passed:
   unrun items in the
   [workspace/Banking runtime checklist](verification/workspace-banking-runtime-check.md);
   keep that checklist's markers authoritative.
-- **Executed evidence that does exist:** macOS host OpenSSL endpoint probe
-  (v0.25.0) and the 27-test deterministic local fixture suite (v0.26.3), plus
-  automated source-level/unit/render tests (v0.26.1-v0.26.5). None of these is
-  browser runtime verification.
+- **Executed evidence that does exist:** the owner-executed macOS v0.26.8
+  manual runtime checklist rows 1–13 (PASS, 2026-12-27; live Banking gate and
+  native URL-bar/status checks), the macOS host OpenSSL endpoint probe (v0.25.0),
+  the 27-test deterministic local fixture suite (v0.26.3), and automated
+  source-level/unit/render tests (v0.26.1-v0.26.5). The manual macOS rows cover
+  only that platform's live behavior; they are not browser PQC handshake
+  verification and do not cover Windows or Linux.
 
 ## Evidence rules
 
@@ -279,15 +272,22 @@ as passed:
   `workspace_context.rs`, `src/app/flags.rs`, `src/lib.rs`), the PQC ADR, and
   the runtime checklist. Automated coupling assertions pin the required links,
   sections, and evidence markers. This is source/documentation review only.
+- **v0.26.9 completion-gate update (2026-12-27):** the owner executed manual
+  checklist rows 1–13 on macOS v0.26.8 (PASS), and the epic #31 completion-gate
+  record (`_bmad-output/initiative-hardening-and-integrations/tickets/epic-connection-safety-pqc/epic-connection-safety-pqc-completion-gate.md`)
+  records the whole-codebase `bmad-review` lens outcomes and source-only
+  `security-audit` outcome: no blocking or high-severity findings were
+  confirmed; non-blocking source findings (including the medium desktop-capture
+  authorization source-binding gap and low download/CI/installer hardening
+  items) and unrun browser CEF/Chromium PQC handshake and Windows/Linux checks
+  remain explicit accepted-open or `needs_validation` items. Source-only
+  outcomes are not runtime validation; runtime-validated evidence is limited to
+  the owner macOS v0.26.8 rows 1–13 and the recorded macOS host OpenSSL probe
+  plus fixtures. Owner closure confirmation is still required under REQ-09.
 - **Security-owner sign-off: pending / owner-required.** No human
-  security-owner decision exists in this unattended run, so no security
-  approval is claimed or fabricated. The owner must review and accept the
-  documented gaps — no Banking URL redaction at the listed trace sites,
-  main-frame-only Banking navigation gating, no main-frame filter in
-  `on_certificate_error`, mixed-content state not inspected or surfaced, and
-  the unrun browser CEF PQC handshake — before this record is considered
-  approved.
-- No whole-codebase epic-completion `bmad-review`/`security-audit` gate is
-  claimed by this record; run and record those outcomes per AGENTS.md sections
-  2.4 and 2.6 when the epic completes, keeping source-only versus
-  runtime-validated outcomes explicit.
+  security-owner decision exists yet, so no security approval is claimed or
+  fabricated. The owner must review and accept the documented gaps — no Banking
+  URL redaction at the listed trace sites, main-frame-only Banking navigation
+  gating, no main-frame filter in `on_certificate_error`, mixed-content state
+  not inspected or surfaced, the unrun browser CEF PQC handshake, and the
+  non-blocking findings above — before this record is considered approved.

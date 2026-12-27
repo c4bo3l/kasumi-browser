@@ -4,6 +4,28 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.26.9 — Unreleased
+
+### Added
+
+- Recorded the owner-executed macOS v0.26.8 connection-safety manual runtime check (2026-12-27) for checklist rows 1–13 as PASS in `docs/verification/connection-safety-runtime-check.md`, with README, threat-model, and release-coupling wording updated to keep helper/source-level tests distinct from owner runtime evidence while browser CEF/Chromium PQC handshake and Windows/Linux probes remain unrun/owner-required.
+
+### Changed
+
+- Synced the completion-gate documentation, version (`0.26.8` to `0.26.9`), installer default, lockfile, and ROADMAP for epic #31 closure review; owner closure sign-off remains pending under REQ-09.
+
+### Verification
+
+- `cargo fmt --all -- --check` — clean.
+- `cargo test --all-targets --offline` — 651 lib tests and 36 bundle tests passed, 0 failed.
+- `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py'` — 27 tests passed.
+- `python3 scripts/verify-filter-list-provenance.py` — passed.
+- Whole-codebase `bmad-review` (adversarial, edge-case-hunter, verification-gap lenses) and source-only `security-audit` outcomes recorded in the epic #31 completion-gate record: no blocking or high-severity findings; non-blocking findings and unrun runtime/owner checks remain explicit.
+- Live CEF/native-UI rows 1–13 were owner-executed on macOS v0.26.8; browser PQC handshake, Windows/Linux runtime checks, and closure sign-off remain unrun/owner-required or pending.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+---
+
 ## v0.26.8 — Unreleased
 
 ### Changed
