@@ -4,6 +4,30 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.26.6 — Unreleased
+
+### Added
+
+- Added `docs/connection-safety-threat-model.md`, consolidating trust boundaries (browser/CEF TLS stack, host OpenSSL probe, Banking profile, OS trust store), PQC evidence scope, Banking connection gate scope, probe limits, logging exposure, unrun owner-required checks, evidence rules, and a security review record with security-owner sign-off explicitly pending/owner-required.
+- Linked the threat model from `README.md` and `docs/verification/connection-safety-runtime-check.md`, and appended a v0.26.6 evidence note keeping live CEF, browser PQC, native UI, and Windows/Linux runtime checks explicitly unrun/owner-required.
+- Added release-coupling test assertions pinning the threat-model links, required sections and markers, and version/roadmap consistency.
+
+### Changed
+
+- Bumped the package, canonical spec, docs, installer default, and lockfile version from `0.26.5` to `0.26.6`.
+- Synced ROADMAP with story #89.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --bin bundle connection_safety --offline`
+- `cargo test --all-targets --offline`
+- `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v`
+- Documentation/release-coupling change only; no browser, CEF, navigation, TLS, log output, or redaction behavior changed. Live CEF/browser PQC checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+---
+
 ## v0.26.5 — Unreleased
 
 ### Changed

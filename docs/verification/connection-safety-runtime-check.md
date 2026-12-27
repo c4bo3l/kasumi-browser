@@ -4,7 +4,10 @@ This checklist records the connection-safety evidence for HTTPS/TLS status,
 post-quantum hybrid key exchange (X25519MLKEM768), and the Banking connection
 gate. Unit tests cover the native chrome status mapping and Banking navigation
 decisions; this document records the endpoint probe and the checks that still
-need a live CEF runtime or hands-on verification.
+need a live CEF runtime or hands-on verification. Trust boundaries, PQC
+evidence scope, Banking gate scope, probe limits, logging exposure, unrun
+checks, and the security review record are consolidated in the
+[connection-safety threat model](../connection-safety-threat-model.md).
 
 ## Endpoint probe
 
@@ -179,3 +182,14 @@ Record each item as run or unrun; do not claim an unexecuted item as passed.
   siblings. Construction-path regression tests are source-level evidence
   only; live CEF/browser PQC and native UI checks remain unrun/owner-required
   and are not claimed as passed.
+- v0.26.6 adds the [connection-safety threat model](../connection-safety-threat-model.md)
+  consolidating trust boundaries, PQC evidence scope, Banking gate limits
+  (main-frame-only navigation gate, no main-frame filter on certificate-error
+  cancellation, mixed-content state not surfaced), probe limits, logging
+  exposure (no Banking URL redaction at the listed trace sites), unrun
+  owner-required checks, evidence rules, and the security review record with
+  security-owner sign-off pending/owner-required. This is a documentation and
+  release-coupling change only; no browser, CEF, navigation, TLS, log output,
+  or redaction behavior changed, and live CEF/browser PQC, native UI, and
+  Windows/Linux runtime checks remain unrun/owner-required and are not claimed
+  as passed.
