@@ -1095,3 +1095,110 @@ fn connection_safety_probe_docs_and_ci_couple_to_release() {
     assert!(agents.contains("PQC & connection safety"));
     assert!(agents.contains("ssl-version-max"));
 }
+
+#[test]
+fn connection_safety_threat_model_docs_and_links_couple_to_release() {
+    let cargo_toml = repo_file("Cargo.toml");
+    let version = cargo_toml_package_version(&cargo_toml);
+
+    let threat_model = repo_file("docs/connection-safety-threat-model.md");
+    for section in [
+        "## Trust boundaries",
+        "## PQC evidence scope",
+        "## Banking connection gate scope",
+        "## Probe limits",
+        "## Logging exposure",
+        "## Unrun owner-required checks",
+        "## Evidence rules",
+        "## Security review record",
+    ] {
+        assert!(
+            threat_model.contains(section),
+            "threat model missing section {section:?}"
+        );
+    }
+    for needle in [
+        "Browser/CEF TLS stack",
+        "Host OpenSSL probe",
+        "Banking profile",
+        "OS trust store",
+        "OpenSSL 3.6.5",
+        "X25519MLKEM768",
+        "Deterministic local fixture",
+        "Browser CEF/Chromium TLS handshake",
+        "Unobserved / unrun / owner-required",
+        "source-level",
+        "build_browser_command_line",
+        "MAX_BANKING_HTTPS_UPGRADE_ATTEMPTS = 3",
+        "committed",
+        "AddressChange",
+        "view-source:",
+        "on_certificate_error",
+        "certificate_error_event",
+        "!is_main_frame",
+        "mixed-content",
+        "Sslstatus::content_status()",
+        "normalize_banking_spawn_url",
+        "-verify_return_error",
+        "-verify_hostname",
+        "-verify_ip",
+        "probe_certificate_error",
+        "verify=False",
+        "--cert-error-expect",
+        "tracing_subscriber::fmt::init()",
+        "stdout/stderr",
+        "not written to the app SQLite database",
+        "retain the full URL unredacted",
+        "redacted",
+        "src/browser/hibernation.rs:3436",
+        "reopen_closed_tab",
+        "src/browser/hibernation.rs:4567",
+        "src/browser/hibernation.rs:6439",
+        "src/browser/client.rs:1039",
+        "src/browser/client.rs:1095",
+        "src/browser/client.rs:1201",
+        "sanitize_report_message",
+        ".bank-cleanup-failure.txt",
+        "verification/connection-safety-runtime-check.md",
+        "decisions/adr-pqc-evidence-level.md",
+        "unrun / owner-required",
+        "Security-owner sign-off",
+        "pending / owner-required",
+        "No human",
+    ] {
+        assert!(
+            threat_model.contains(needle),
+            "threat model missing {needle:?}"
+        );
+    }
+    assert!(
+        threat_model.contains(&format!("v{version}")),
+        "threat model must reference current package version v{version}"
+    );
+
+    let readme = repo_file("README.md");
+    assert!(
+        readme.contains("](docs/connection-safety-threat-model.md)"),
+        "README must link the connection-safety threat model"
+    );
+    assert!(readme.contains(&format!("Current version: **{version}**")));
+
+    let checklist = repo_file("docs/verification/connection-safety-runtime-check.md");
+    assert!(
+        checklist.contains("](../connection-safety-threat-model.md)"),
+        "runtime checklist must link the connection-safety threat model"
+    );
+    assert!(
+        checklist.contains(&format!("v{version}")),
+        "runtime checklist must reference current package version v{version}"
+    );
+    assert!(checklist.contains("unrun/owner-required"));
+
+    let roadmap = repo_file("ROADMAP.md");
+    assert!(roadmap.contains(&format!("Current release line: **{version}**")));
+    assert!(roadmap.contains("**Latest:** Story [#89 Connection-safety threat model"));
+    assert!(
+        roadmap.contains("| Story [#89](https://github.com/c4bo3l/kasumi-browser/issues/89) done")
+    );
+    assert!(roadmap.contains("connection-safety-threat-model.md"));
+}
