@@ -1196,9 +1196,138 @@ fn connection_safety_threat_model_docs_and_links_couple_to_release() {
 
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
-    assert!(roadmap.contains("**Latest:** Story [#89 Connection-safety threat model"));
+    assert!(roadmap.contains("**Latest:** Story [#90 Connection-safety docs and acceptance wording match evidence level]"));
     assert!(
         roadmap.contains("| Story [#89](https://github.com/c4bo3l/kasumi-browser/issues/89) done")
     );
+    assert!(
+        roadmap.contains("| Story [#90](https://github.com/c4bo3l/kasumi-browser/issues/90) done")
+    );
     assert!(roadmap.contains("connection-safety-threat-model.md"));
+}
+
+#[test]
+fn connection_safety_docs_evidence_level_matches_release() {
+    // Source-string coupling checks only: these assertions pin documentation
+    // wording and links, not live CEF or browser runtime verification.
+    let cargo_toml = repo_file("Cargo.toml");
+    let version = cargo_toml_package_version(&cargo_toml);
+    assert_eq!(version, PACKAGE_VERSION, "package version must be current");
+    let agents = repo_file("AGENTS.md");
+    assert!(agents.contains(&format!("version = \"{version}\"")));
+    let installer = repo_file("installer/kasumi-browser.nsi");
+    assert!(installer.contains(&format!("!define APPVERSION \"{version}\"")));
+    let threat_model = repo_file("docs/connection-safety-threat-model.md");
+    assert!(
+        threat_model.contains(&format!("v{version}")),
+        "threat model must reference current version v{version}"
+    );
+
+    let checklist = repo_file("docs/verification/connection-safety-runtime-check.md");
+    assert!(
+        checklist.contains("The Banking connection gate covers main-frame navigations only"),
+        "checklist must state main-frame-only Banking scope"
+    );
+    assert!(checklist.contains("subframe navigations and subresources are not gated"));
+    assert!(checklist.contains("mixed-content handling applies"));
+    assert!(checklist.contains("does not surface mixed-content state"));
+    assert!(checklist.contains("](../connection-safety-threat-model.md)"));
+    for row in 1..=13 {
+        let prefix = format!("| {row} |");
+        let line = checklist
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("checklist missing row {row}"));
+        assert!(
+            line.contains("Helper/source-level tests"),
+            "checklist row {row} must label helper/source-level tests: {line}"
+        );
+        assert!(
+            line.contains("live CEF verification unrun (owner-required)"),
+            "checklist row {row} must mark live CEF verification unrun (owner-required): {line}"
+        );
+        assert!(
+            line.contains("live CEF") && line.contains("unrun"),
+            "checklist row {row} must contain live CEF and unrun markers"
+        );
+        assert!(
+            !line.contains("Automated "),
+            "checklist row {row} must not use bare Automated test-pass wording: {line}"
+        );
+    }
+
+    let readme = repo_file("README.md");
+    assert!(
+        readme.contains(
+            "tooltip naming the displayed TLS 1.3 or TLS 1.2 version (other versions show generic TLS)"
+        ),
+        "README must limit the TLS tooltip claim to displayed TLS 1.3/1.2"
+    );
+    assert!(readme.contains("The Banking connection gate covers main-frame navigations only"));
+    assert!(readme.contains("subframe navigations and subresources are not gated"));
+    assert!(readme.contains("Chromium's normal mixed-content handling applies"));
+    assert!(readme.contains("does not surface mixed-content state"));
+    assert!(readme.contains("remain explicitly unrun/owner-required"));
+    assert!(readme.contains("browser CEF/Chromium PQC handshake"));
+    assert!(readme.contains("](docs/connection-safety-threat-model.md)"));
+    assert!(readme.contains("](docs/verification/connection-safety-runtime-check.md)"));
+    assert!(readme.contains(&format!("Current version: **{version}**")));
+
+    let notes = repo_file("RELEASE_NOTES.md");
+    assert!(
+        notes.contains(&format!("## v{version}")),
+        "release notes missing current version section v{version}"
+    );
+    assert!(notes.contains("](docs/connection-safety-threat-model.md)"));
+    assert!(notes.contains("helper/source-level tests"));
+    assert!(notes.contains("unrun/owner-required"));
+    assert!(notes.contains("displayed TLS 1.3 or TLS 1.2"));
+    assert!(notes.contains("main-frame navigations only"));
+    assert!(notes.contains("subframe navigations and subresources are not gated"));
+    assert!(notes.contains("mixed-content state"));
+    assert!(
+        notes.contains("executed macOS host OpenSSL endpoint probe"),
+        "release notes must state the executed host OpenSSL evidence level"
+    );
+
+    let roadmap = repo_file("ROADMAP.md");
+    assert!(roadmap.contains(&format!("Current release line: **{version}**")));
+    let v025_row = roadmap
+        .lines()
+        .find(|line| line.starts_with("| Connection safety and PQC verification | v0.25.0 |"))
+        .expect("ROADMAP missing v0.25.0 connection-safety row");
+    assert!(v025_row.contains("helper/source-level tests"));
+    assert!(v025_row.contains("unrun/owner-required"));
+    assert!(v025_row.contains("connection-safety-threat-model.md"));
+    assert!(v025_row.contains("displayed TLS 1.3 or TLS 1.2"));
+    assert!(v025_row.contains("main-frame navigations only"));
+    assert!(v025_row.contains("subframe navigations and subresources are not gated"));
+    let story90_row = roadmap
+        .lines()
+        .find(|line| {
+            line.starts_with(
+                "| Connection-safety docs and acceptance wording match evidence level | v0.26.7 |",
+            )
+        })
+        .expect("ROADMAP missing story #90 connection-safety row");
+    assert!(story90_row.contains("documentation-only/source-level evidence"));
+    assert!(story90_row.contains("unrun/owner-required"));
+    assert!(story90_row.contains("connection-safety-threat-model.md"));
+    assert!(story90_row.contains("connection-safety-runtime-check.md"));
+    assert!(story90_row.contains("Story [#90]"));
+    for marker in ["#84", "#85", "#86", "#87", "#88", "#89"] {
+        assert!(
+            roadmap.lines().any(|line| {
+                let lower = line.to_ascii_lowercase();
+                line.starts_with('|')
+                    && line.contains(&format!("Story [{marker}]"))
+                    && line.contains("connection-safety-threat-model.md")
+                    && line.contains("unrun/owner-required")
+                    && (lower.contains("source-level")
+                        || lower.contains("source-only")
+                        || lower.contains("documentation-only"))
+            }),
+            "ROADMAP row for {marker} must distinguish source-level evidence from unrun runtime verification and link the threat model"
+        );
+    }
 }
