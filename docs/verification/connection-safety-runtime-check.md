@@ -224,7 +224,8 @@ Rows 1–13 are recorded as PASS from the owner-executed macOS v0.26.8 runtime c
 - v0.26.9 records the owner-executed macOS v0.26.8 runtime check for manual
   checklist rows 1–13 (2026-12-27, PASS; the owner reported all thirteen rows
   matched expected behavior). This is owner-observed runtime evidence for those
-  rows only; browser CEF/Chromium `X25519MLKEM768` handshake verification,
-  Windows/Linux probes, and security-owner/closure sign-offs remain explicitly
-  unrun/owner-required, and helper/source-level tests are not reclassified as
-  runtime evidence.
+  rows only; owner closure confirmation was recorded on 2026-12-27, while
+  browser CEF/Chromium `X25519MLKEM768` handshake verification, Windows/Linux
+  probes, and non-blocking follow-ups remain explicitly unrun/owner-required or
+  accepted-open, and helper/source-level tests are not reclassified as runtime
+  evidence.

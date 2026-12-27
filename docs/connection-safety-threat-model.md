@@ -283,11 +283,14 @@ as passed:
   remain explicit accepted-open or `needs_validation` items. Source-only
   outcomes are not runtime validation; runtime-validated evidence is limited to
   the owner macOS v0.26.8 rows 1–13 and the recorded macOS host OpenSSL probe
-  plus fixtures. Owner closure confirmation is still required under REQ-09.
-- **Security-owner sign-off: pending / owner-required.** No human
-  security-owner decision exists yet, so no security approval is claimed or
-  fabricated. The owner must review and accept the documented gaps — no Banking
-  URL redaction at the listed trace sites, main-frame-only Banking navigation
-  gating, no main-frame filter in `on_certificate_error`, mixed-content state
-  not inspected or surfaced, the unrun browser CEF PQC handshake, and the
-  non-blocking findings above — before this record is considered approved.
+  plus fixtures. Owner closure confirmation was recorded on 2026-12-27 after
+  the project owner reviewed this gate outcome and directed closure.
+- **Security-owner sign-off:** accepted for epic closure by the project
+  owner's recorded confirmation (2026-12-27) after reviewing the documented gaps
+  — no Banking URL redaction at the listed trace sites, main-frame-only Banking
+  navigation gating, no main-frame filter in `on_certificate_error`,
+  mixed-content state not inspected or surfaced, the unrun browser CEF PQC
+  handshake, and the non-blocking findings above. No human security-owner
+  approval beyond that owner closure decision is claimed; browser CEF/Chromium
+  PQC handshake, Windows/Linux runtime checks, and non-blocking follow-ups
+  remain pending / owner-required or accepted-open until executed or tracked.

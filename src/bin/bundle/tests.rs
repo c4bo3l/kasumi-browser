@@ -1197,7 +1197,7 @@ fn connection_safety_threat_model_docs_and_links_couple_to_release() {
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
     assert!(roadmap.contains(
-        "**Latest:** v0.26.9 records the owner-executed macOS v0.26.8 connection-safety manual runtime check for checklist rows 1–13"
+        "**Latest:** v0.26.9 closes epic [#31 Connection safety and PQC verification](https://github.com/c4bo3l/kasumi-browser/issues/31)"
     ));
     assert!(
         roadmap.contains("| Story [#89](https://github.com/c4bo3l/kasumi-browser/issues/89) done")

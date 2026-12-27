@@ -12,7 +12,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ### Changed
 
-- Synced the completion-gate documentation, version (`0.26.8` to `0.26.9`), installer default, lockfile, and ROADMAP for epic #31 closure review; owner closure sign-off remains pending under REQ-09.
+- Synced the completion-gate documentation, version (`0.26.8` to `0.26.9`), installer default, lockfile, and ROADMAP for epic #31 closure; recorded owner closure confirmation (2026-12-27) after reviewing the whole-codebase gate outcomes and closed epic #31 and stories #91/#92.
 
 ### Verification
 
@@ -21,7 +21,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py'` — 27 tests passed.
 - `python3 scripts/verify-filter-list-provenance.py` — passed.
 - Whole-codebase `bmad-review` (adversarial, edge-case-hunter, verification-gap lenses) and source-only `security-audit` outcomes recorded in the epic #31 completion-gate record: no blocking or high-severity findings; non-blocking findings and unrun runtime/owner checks remain explicit.
-- Live CEF/native-UI rows 1–13 were owner-executed on macOS v0.26.8; browser PQC handshake, Windows/Linux runtime checks, and closure sign-off remain unrun/owner-required or pending.
+- Live CEF/native-UI rows 1–13 were owner-executed on macOS v0.26.8; browser PQC handshake and Windows/Linux runtime checks remain unrun/owner-required. Owner closure confirmation was recorded 2026-12-27; non-blocking follow-ups remain accepted open items, and the Windows blank-chrome bug found during testing is tracked separately as [#102](https://github.com/c4bo3l/kasumi-browser/issues/102).
 - Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
 
 ---
