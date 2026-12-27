@@ -1,6 +1,6 @@
 # Connection-safety threat model
 
-Applies to Kasumi Browser v0.26.7. This document consolidates trust boundaries,
+Applies to Kasumi Browser v0.26.8. This document consolidates trust boundaries,
 evidence scope, probe limits, log exposure, unrun runtime checks, and the
 security review record for connection safety: native HTTPS/TLS status, the
 Banking connection gate, Chromium hybrid post-quantum key exchange

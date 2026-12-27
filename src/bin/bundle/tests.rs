@@ -1196,7 +1196,9 @@ fn connection_safety_threat_model_docs_and_links_couple_to_release() {
 
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
-    assert!(roadmap.contains("**Latest:** Story [#90 Connection-safety docs and acceptance wording match evidence level]"));
+    assert!(roadmap.contains(
+        "**Latest:** Download manager row ETA text now matches the rest of the row in v0.26.8"
+    ));
     assert!(
         roadmap.contains("| Story [#89](https://github.com/c4bo3l/kasumi-browser/issues/89) done")
     );

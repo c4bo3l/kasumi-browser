@@ -208,3 +208,8 @@ All status cells below record helper/source-level tests only (unit, render, hand
   output, redaction, test-outcome, or requirement behavior changed; live CEF,
   browser PQC, native UI, and Windows/Linux runtime checks remain
   unrun/owner-required.
+- v0.26.8 improves only the download manager row ETA legibility by using the
+  same text color as the transfer speed and engine text; no connection-safety
+  behavior, runtime evidence, requirement, or test outcome changed, and live
+  CEF, browser PQC, native UI, and Windows/Linux runtime checks remain
+  unrun/owner-required.
