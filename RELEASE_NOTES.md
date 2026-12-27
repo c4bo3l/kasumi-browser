@@ -4,6 +4,23 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.26.8 — Unreleased
+
+### Changed
+
+- Download manager row ETA text now uses the same text color as the transfer speed and engine text, matching the rest of the row instead of the dimmer hint color.
+- Bumped `docs/connection-safety-threat-model.md` applies-to version, package, canonical spec, docs, installer default, and lockfile version from `0.26.7` to `0.26.8`; synced ROADMAP with the download manager ETA contrast fix.
+
+### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --lib download_eta --offline`
+- `cargo test --all-targets --offline`
+- UI-only color change; no browser, CEF, navigation, TLS, persistence, log output, or requirement behavior changed. Live CEF, browser PQC, native UI, and Windows/Linux connection-safety runtime checks remain unrun/owner-required in `docs/verification/connection-safety-runtime-check.md`.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+---
+
 ## v0.26.7 — Unreleased
 
 ### Added

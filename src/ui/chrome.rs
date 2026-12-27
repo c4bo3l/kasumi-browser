@@ -5789,9 +5789,7 @@ impl ChromeRenderer {
                                         }
                                         if !eta.is_empty() {
                                             ui.label(
-                                                RichText::new(eta)
-                                                    .size(11.0)
-                                                    .color(palette.palette_hint),
+                                                RichText::new(eta).size(11.0).color(palette.text),
                                             );
                                         }
                                         ui.label(
