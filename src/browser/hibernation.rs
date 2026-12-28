@@ -4416,6 +4416,7 @@ impl TabManager {
         if self.content_rect == rect {
             return;
         }
+        tracing::info!("Page content rect changed: {:?}", rect);
         self.content_rect = rect;
         self.resize_active_tab_view();
     }
@@ -5380,6 +5381,11 @@ impl TabManager {
         if let Err(e) = unsafe { platform_view::resize_view(view_ptr, self.content_rect) } {
             tracing::warn!("Could not resize active tab view: {e}");
         }
+        // CEF Windows/Linux requires an explicit WasResized notification after
+        // the hosted window is repositioned/resized so the renderer updates its
+        // viewport instead of keeping the previous content size.
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        host.was_resized();
     }
 
     /// Resize the active tab's docked DevTools view when one is open.

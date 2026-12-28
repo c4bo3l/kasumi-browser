@@ -1,5 +1,6 @@
 include!("../sha256.rs");
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn validate_manifest_relative_path(relative: &str) -> Result<(), String> {
     if relative.is_empty() || relative.starts_with('/') || relative.contains('\\') {
         return Err(format!("invalid CEF runtime manifest path {relative:?}"));
@@ -15,6 +16,7 @@ fn validate_manifest_relative_path(relative: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_macos_manifest(manifest: &str) -> Result<Vec<(String, String)>, String> {
     let mut entries = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -51,6 +53,7 @@ fn parse_macos_manifest(manifest: &str) -> Result<Vec<(String, String)>, String>
     Ok(entries)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn collect_bundled_framework_tree(
     framework_dir: &std::path::Path,
 ) -> Result<
@@ -131,6 +134,7 @@ fn collect_bundled_framework_tree(
     Ok((files, dirs))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn verify_framework_tree(
     framework_dir: &std::path::Path,
     entries: &[(String, String)],
@@ -201,6 +205,7 @@ fn verify_framework_tree(
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn verify_framework_manifest(
     framework_dir: &std::path::Path,
     manifest: &str,
@@ -211,6 +216,7 @@ fn verify_framework_manifest(
 }
 
 /// Verify every pinned macOS CEF framework runtime file before code signing.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn verify_bundled_cef_framework(
     framework_dir: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {

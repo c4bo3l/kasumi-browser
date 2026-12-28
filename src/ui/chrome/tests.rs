@@ -13,14 +13,16 @@ use super::{
     page_tooltip_anchor, palette_row_fill, permission_prompt_action, preferred_surface_format,
     rail_menu_anchor, rail_menu_click_outside, rail_menu_items, rail_menu_metrics,
     rail_menu_ui_action, rail_status_icon_size, rail_tooltip_enabled, rail_tooltip_metrics,
-    register_material_icon_font, repaint_deadline, resolve_omnibox, resolve_omnibox_with_search,
-    sanitize_chrome_text, tab_close_center, tab_status_center, take_due_repaint,
-    tooltip_size_for_text, top_hud_tooltip_anchor, truncate_title, workspace_form_actions,
-    workspace_rail_entries, BookmarkInfo, ChromePalette, ChromeRenderer, ChromeState, ChromeTheme,
-    CommandAction, DevToolsHudAction, DownloadBadge, DownloadSummary, PermissionPrompt,
-    PermissionPromptKind, PrintDialogState, RailEntry, RailIcon, RailMenuAction, SettingsTab,
-    TabDisplayState, TabInfo, ToastKind, TopHudNav, WorkspaceInfo, RAIL_STATUS_HEIGHT,
-    RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED, TOOLTIP_HEIGHT_COLLAPSED,
+    recover_surface_frame, register_material_icon_font, repaint_deadline, resolve_omnibox,
+    resolve_omnibox_with_search, sanitize_chrome_text, surface_skip_policy, tab_close_center,
+    tab_status_center, take_due_repaint, tooltip_size_for_text, top_hud_tooltip_anchor,
+    truncate_title, workspace_form_actions, workspace_rail_entries, BookmarkInfo, ChromePalette,
+    ChromeRenderer, ChromeState, ChromeTheme, CommandAction, DevToolsHudAction, DownloadBadge,
+    DownloadSummary, OverlayPaintOutcome, PermissionPrompt, PermissionPromptKind, PrintDialogState,
+    RailEntry, RailIcon, RailMenuAction, SettingsTab, SurfaceRecovery, SurfaceRecoveryTarget,
+    SurfaceSkipPolicy, SurfaceSkipStatus, TabDisplayState, TabInfo, ToastKind, TopHudNav,
+    WorkspaceInfo, RAIL_STATUS_HEIGHT, RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED,
+    SURFACE_RETRY_INITIAL_DELAY, SURFACE_RETRY_MAX_DELAY, TOOLTIP_HEIGHT_COLLAPSED,
     TOOLTIP_HEIGHT_EXPANDED, TOOLTIP_MAX_WIDTH, TOP_HUD_BUTTON_SIZE,
 };
 use crate::config::{
@@ -2865,6 +2867,353 @@ fn take_due_repaint_fires_once_at_the_deadline() {
 
     let mut none = None;
     assert!(!take_due_repaint(&mut none, now));
+}
+
+#[test]
+fn surface_skip_policy_maps_each_status_to_expected_action() {
+    let cases = [
+        (
+            SurfaceSkipStatus::Lost,
+            SurfaceSkipPolicy::RecreateAndRetry,
+            true,
+            true,
+            false,
+        ),
+        (
+            SurfaceSkipStatus::Outdated,
+            SurfaceSkipPolicy::ReconfigureAndRetry,
+            true,
+            false,
+            true,
+        ),
+        (
+            SurfaceSkipStatus::Timeout,
+            SurfaceSkipPolicy::Retry,
+            true,
+            false,
+            false,
+        ),
+        (
+            SurfaceSkipStatus::Occluded,
+            SurfaceSkipPolicy::WaitForExposure,
+            false,
+            false,
+            false,
+        ),
+        (
+            SurfaceSkipStatus::Validation,
+            SurfaceSkipPolicy::WarnAndSkip,
+            false,
+            false,
+            false,
+        ),
+    ];
+    for (status, expected, retries, recreates, reconfigures) in cases {
+        let policy = surface_skip_policy(status);
+        assert_eq!(policy, expected, "unexpected policy for {status:?}");
+        assert_eq!(policy.retries_frame(), retries, "retry flag for {status:?}");
+        assert_eq!(
+            policy.recreates_surface(),
+            recreates,
+            "recreate flag for {status:?}"
+        );
+        assert_eq!(
+            policy.reconfigures_surface(),
+            reconfigures,
+            "reconfigure flag for {status:?}"
+        );
+    }
+}
+
+#[test]
+fn overlay_outcome_maps_retryable_surface_skips_to_retry() {
+    for policy in [
+        SurfaceSkipPolicy::RecreateAndRetry,
+        SurfaceSkipPolicy::ReconfigureAndRetry,
+        SurfaceSkipPolicy::Retry,
+    ] {
+        assert_eq!(
+            OverlayPaintOutcome::from_surface_policy(policy),
+            OverlayPaintOutcome::Retry,
+            "policy {policy:?} must request an overlay retry"
+        );
+    }
+    for policy in [
+        SurfaceSkipPolicy::WaitForExposure,
+        SurfaceSkipPolicy::WarnAndSkip,
+    ] {
+        assert_eq!(
+            OverlayPaintOutcome::from_surface_policy(policy),
+            OverlayPaintOutcome::Skipped,
+            "policy {policy:?} must skip the overlay without retrying"
+        );
+    }
+}
+
+#[test]
+fn surface_recovery_recreates_then_configures_for_lost_and_reconfigures_for_outdated() {
+    struct FakeSurfaceRecovery {
+        calls: Vec<&'static str>,
+        recreate_result: Result<(), String>,
+    }
+
+    impl SurfaceRecoveryTarget for FakeSurfaceRecovery {
+        fn recreate_surface(&mut self) -> Result<(), String> {
+            self.calls.push("recreate");
+            self.recreate_result.clone()
+        }
+
+        fn configure_surface(&mut self) {
+            self.calls.push("configure");
+        }
+    }
+
+    let mut lost = FakeSurfaceRecovery {
+        calls: Vec::new(),
+        recreate_result: Ok(()),
+    };
+    recover_surface_frame(
+        surface_skip_policy(SurfaceSkipStatus::Lost),
+        &mut lost,
+        "chrome",
+    );
+    assert_eq!(lost.calls, vec!["recreate", "configure"]);
+
+    let mut failed_recreate = FakeSurfaceRecovery {
+        calls: Vec::new(),
+        recreate_result: Err("missing window".to_string()),
+    };
+    recover_surface_frame(
+        surface_skip_policy(SurfaceSkipStatus::Lost),
+        &mut failed_recreate,
+        "chrome",
+    );
+    assert_eq!(failed_recreate.calls, vec!["recreate"]);
+
+    let mut outdated = FakeSurfaceRecovery {
+        calls: Vec::new(),
+        recreate_result: Ok(()),
+    };
+    recover_surface_frame(
+        surface_skip_policy(SurfaceSkipStatus::Outdated),
+        &mut outdated,
+        "chrome",
+    );
+    assert_eq!(outdated.calls, vec!["configure"]);
+
+    for status in [
+        SurfaceSkipStatus::Timeout,
+        SurfaceSkipStatus::Occluded,
+        SurfaceSkipStatus::Validation,
+    ] {
+        let mut skipped = FakeSurfaceRecovery {
+            calls: Vec::new(),
+            recreate_result: Ok(()),
+        };
+        recover_surface_frame(surface_skip_policy(status), &mut skipped, "chrome");
+        assert!(
+            skipped.calls.is_empty(),
+            "{status:?} must not recreate or reconfigure the surface"
+        );
+    }
+}
+
+#[test]
+fn acquire_surface_frame_wires_lost_and_outdated_recovery_branches() {
+    let source = include_str!("../chrome.rs");
+    let acquire_start = source
+        .find("fn acquire_surface_frame(")
+        .expect("acquire_surface_frame definition");
+    let acquire = &source[acquire_start..];
+    assert!(
+        acquire.contains("recover_surface_frame(policy, &mut target, label);"),
+        "acquire_surface_frame must dispatch skip recovery through recover_surface_frame"
+    );
+    let recovery_start = source
+        .find("fn recover_surface_frame(")
+        .expect("recover_surface_frame definition");
+    let recovery = &source[recovery_start..];
+    assert!(
+        recovery.contains("if policy.recreates_surface()"),
+        "Lost policy branch must recreate the surface"
+    );
+    assert!(
+        recovery.contains("Ok(()) => target.configure_surface()"),
+        "Lost branch must configure the recreated surface"
+    );
+    assert!(
+        recovery.contains("else if policy.reconfigures_surface()"),
+        "Outdated policy branch must reconfigure the existing surface"
+    );
+    assert!(
+        recovery.contains("target.configure_surface();"),
+        "Outdated branch must call surface.configure"
+    );
+}
+
+#[test]
+fn surface_retry_backoff_is_bounded_and_resets_after_recovery() {
+    let start = Instant::now();
+    let mut recovery = SurfaceRecovery::new();
+    assert_eq!(recovery.next_retry_deadline(), None);
+    assert!(!recovery.take_due_retry(start));
+
+    let mut now = start;
+    let mut expected_delay = SURFACE_RETRY_INITIAL_DELAY;
+    for attempt in 0..8 {
+        recovery.record_skip("chrome", SurfaceSkipStatus::Lost, now);
+        assert_eq!(
+            recovery.next_retry_deadline(),
+            now.checked_add(expected_delay),
+            "unexpected retry deadline on attempt {attempt}"
+        );
+        assert!(!recovery.take_due_retry(now + expected_delay - Duration::from_millis(1)));
+        assert_eq!(
+            recovery.next_retry_deadline(),
+            now.checked_add(expected_delay),
+            "an early check must not consume the retry"
+        );
+        assert!(recovery.take_due_retry(now + expected_delay));
+        assert_eq!(recovery.next_retry_deadline(), None);
+        now += expected_delay;
+        expected_delay = (expected_delay * 2).min(SURFACE_RETRY_MAX_DELAY);
+    }
+    assert_eq!(expected_delay, SURFACE_RETRY_MAX_DELAY);
+
+    // Further skips stay pinned to the capped delay instead of growing forever.
+    recovery.record_skip("chrome", SurfaceSkipStatus::Timeout, now);
+    assert_eq!(
+        recovery.next_retry_deadline(),
+        now.checked_add(SURFACE_RETRY_MAX_DELAY)
+    );
+
+    // A successful frame clears the pending retry and resets the backoff.
+    recovery.record_acquired("chrome");
+    assert_eq!(recovery.next_retry_deadline(), None);
+    recovery.record_skip("chrome", SurfaceSkipStatus::Timeout, now);
+    assert_eq!(
+        recovery.next_retry_deadline(),
+        now.checked_add(SURFACE_RETRY_INITIAL_DELAY)
+    );
+}
+
+#[test]
+fn non_retrying_surface_skip_clears_pending_retry_state() {
+    let now = Instant::now();
+    let mut recovery = SurfaceRecovery::new();
+
+    recovery.record_skip("chrome", SurfaceSkipStatus::Lost, now);
+    assert!(recovery.next_retry_deadline().is_some());
+    recovery.record_skip("chrome", SurfaceSkipStatus::Occluded, now);
+    assert_eq!(recovery.next_retry_deadline(), None);
+
+    recovery.record_skip("chrome", SurfaceSkipStatus::Timeout, now);
+    assert_eq!(
+        recovery.next_retry_deadline(),
+        now.checked_add(SURFACE_RETRY_INITIAL_DELAY)
+    );
+    recovery.record_skip("chrome", SurfaceSkipStatus::Validation, now);
+    assert_eq!(recovery.next_retry_deadline(), None);
+
+    // Backoff also restarts at the initial delay after a non-retrying skip.
+    recovery.record_skip("chrome", SurfaceSkipStatus::Timeout, now);
+    assert_eq!(
+        recovery.next_retry_deadline(),
+        now.checked_add(SURFACE_RETRY_INITIAL_DELAY)
+    );
+
+    recovery.record_acquired("chrome");
+    assert_eq!(recovery.next_retry_deadline(), None);
+}
+
+#[test]
+fn surface_skip_diagnostics_log_every_state_at_debug_or_higher_without_flooding() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut captured) = self.0.lock() {
+                captured.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+        type Writer = CaptureWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureWriter(Arc::clone(&self.0))
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(CaptureWriter(Arc::clone(&captured)))
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let now = Instant::now();
+    let mut recovery = SurfaceRecovery::new();
+    tracing::subscriber::with_default(subscriber, || {
+        for status in [
+            SurfaceSkipStatus::Lost,
+            SurfaceSkipStatus::Outdated,
+            SurfaceSkipStatus::Timeout,
+            SurfaceSkipStatus::Occluded,
+            SurfaceSkipStatus::Validation,
+        ] {
+            recovery.record_skip("chrome", status, now);
+            // Repeat identical skips quietly so per-frame skips cannot flood logs.
+            recovery.record_skip("chrome", status, now + Duration::from_millis(1));
+        }
+        recovery.record_acquired("chrome");
+    });
+
+    let output = {
+        let guard = captured.lock().expect("capture lock");
+        String::from_utf8_lossy(&guard).into_owned()
+    };
+    for (level, state, outcome) in [
+        ("DEBUG", "surface lost", "recreate surface"),
+        ("DEBUG", "surface outdated", "reconfigure surface"),
+        ("DEBUG", "surface timeout", "retry"),
+        ("DEBUG", "surface occluded", "wait for platform exposure"),
+        ("WARN", "surface validation", "warn + skip"),
+    ] {
+        let line = output
+            .lines()
+            .find(|line| line.contains(state))
+            .unwrap_or_else(|| panic!("missing {state:?} diagnostic in:\n{output}"));
+        assert!(
+            line.contains(level),
+            "{state:?} must log at {level} or higher: {line}"
+        );
+        assert!(
+            line.contains(outcome),
+            "{state:?} must record the recovery outcome {outcome:?}: {line}"
+        );
+        assert_eq!(
+            output.matches(state).count(),
+            1,
+            "{state:?} must log once per state transition, not per frame:\n{output}"
+        );
+    }
+    let recovery_line = output
+        .lines()
+        .find(|line| line.contains("surface recovered after validation"))
+        .unwrap_or_else(|| panic!("missing recovery diagnostic in:\n{output}"));
+    assert!(
+        recovery_line.contains("DEBUG"),
+        "recovery must log at debug-or-higher: {recovery_line}"
+    );
 }
 
 #[test]

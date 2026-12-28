@@ -9,7 +9,7 @@ ${StrStr}
 ${UnStrStr}
 
 !ifndef APPVERSION
-  !define APPVERSION "0.26.9"
+  !define APPVERSION "0.26.10"
 !endif
 !ifndef STAGING_DIR
   !define STAGING_DIR "target/windows-staging"
@@ -19,6 +19,41 @@ ${UnStrStr}
 !define APPEXE "kasumi-browser.exe"
 !define APPREGKEY "Software\KasumiBrowser"
 !define UNINSTALLKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\KasumiBrowser"
+!define REMOVE_TREE_SCRIPT "$PLUGINSDIR\kasumi-remove.ps1"
+
+; The removal script is written to $PLUGINSDIR instead of being embedded in a
+; nested PowerShell -Command string, avoiding command-line quote failures.
+; It refuses drive roots, reparse points/junctions, and retries transient locks.
+!macro WriteRemoveTreeScript
+  FileOpen $R1 "${REMOVE_TREE_SCRIPT}" w
+  FileWrite $R1 "$$ErrorActionPreference = 'Stop'$\r$\n"
+  FileWrite $R1 "try {$\r$\n"
+  FileWrite $R1 "  $$p = $$env:KASUMI_REMOVE_PATH$\r$\n"
+  FileWrite $R1 "  if (-not $$p -or $$p -match '^[A-Za-z]:\\?$$') { exit 2 }$\r$\n"
+  FileWrite $R1 "  if (Test-Path -LiteralPath $$p) {$\r$\n"
+  FileWrite $R1 "    $$item = Get-Item -LiteralPath $$p -Force$\r$\n"
+  FileWrite $R1 "    if ($$item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 3 }$\r$\n"
+  FileWrite $R1 "    $$entries = Get-ChildItem -LiteralPath $$p -Force -Recurse -ErrorAction Stop$\r$\n"
+  FileWrite $R1 "    foreach ($$entry in $$entries) {$\r$\n"
+  FileWrite $R1 "      if ($$entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 4 }$\r$\n"
+  FileWrite $R1 "    }$\r$\n"
+  FileWrite $R1 "    $$removed = $$false$\r$\n"
+  FileWrite $R1 "    for ($$n = 0; $$n -lt 5 -and -not $$removed; $$n++) {$\r$\n"
+  FileWrite $R1 "      try {$\r$\n"
+  FileWrite $R1 "        Remove-Item -LiteralPath $$p -Recurse -Force -ErrorAction Stop$\r$\n"
+  FileWrite $R1 "        $$removed = $$true$\r$\n"
+  FileWrite $R1 "      } catch {$\r$\n"
+  FileWrite $R1 "        if ($$n -eq 4) { throw }$\r$\n"
+  FileWrite $R1 "        Start-Sleep -Milliseconds 400$\r$\n"
+  FileWrite $R1 "      }$\r$\n"
+  FileWrite $R1 "    }$\r$\n"
+  FileWrite $R1 "  }$\r$\n"
+  FileWrite $R1 "  exit 0$\r$\n"
+  FileWrite $R1 "} catch {$\r$\n"
+  FileWrite $R1 "  exit 5$\r$\n"
+  FileWrite $R1 "}$\r$\n"
+  FileClose $R1
+!macroend
 
 Name "${APPNAME} ${APPVERSION}"
 OutFile "../target/kasumi-browser-${APPVERSION}-setup.exe"
@@ -45,17 +80,22 @@ Var PreExistingInstall
 Var InstallDirCreated
 
 Function .onInit
+  InitPluginsDir
   SetRegView 64
   SetShellVarContext all
   Call CheckKasumiNotRunning
 FunctionEnd
 
 Function un.onInit
+  InitPluginsDir
   ; Capture the current user's data directory before switching to the
   ; all-users shell folder context.
   StrCpy $UserDataDir "$LOCALAPPDATA\KasumiBrowser"
   SetRegView 64
   SetShellVarContext all
+  ; Never keep the installation directory as the working directory across
+  ; removal: Windows refuses to delete a directory that is a process cwd.
+  SetOutPath "$PLUGINSDIR"
   Call un.CheckKasumiNotRunning
 FunctionEnd
 
@@ -90,11 +130,14 @@ Function RemoveTreeSafe
   Push $R2
   Push $R3
   Push $R4
+  SetOutPath "$PLUGINSDIR"
+  !insertmacro WriteRemoveTreeScript
   System::Call 'kernel32::SetEnvironmentVariableW(w "KASUMI_REMOVE_PATH", w "$R0") i'
-  nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $$p = $$env:KASUMI_REMOVE_PATH; if (-not $$p -or $$p -match "^[A-Za-z]:\\?$$") { exit 2 }; if (Test-Path -LiteralPath $$p) { $$item = Get-Item -LiteralPath $$p -Force; if ($$item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 3 }; $$entries = Get-ChildItem -LiteralPath $$p -Force -Recurse -ErrorAction Stop; foreach ($$entry in $$entries) { if ($$entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 4 } }; Remove-Item -LiteralPath $$p -Recurse -Force -ErrorAction Stop }; exit 0 } catch { exit 5 }"'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${REMOVE_TREE_SCRIPT}"'
   Pop $R3
   Pop $R4
   StrCpy $R0 $R3
+  Delete "${REMOVE_TREE_SCRIPT}"
   Pop $R4
   Pop $R3
   Pop $R2
@@ -108,11 +151,14 @@ Function un.RemoveTreeSafe
   Push $R2
   Push $R3
   Push $R4
+  SetOutPath "$PLUGINSDIR"
+  !insertmacro WriteRemoveTreeScript
   System::Call 'kernel32::SetEnvironmentVariableW(w "KASUMI_REMOVE_PATH", w "$R0") i'
-  nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $$p = $$env:KASUMI_REMOVE_PATH; if (-not $$p -or $$p -match "^[A-Za-z]:\\?$$") { exit 2 }; if (Test-Path -LiteralPath $$p) { $$item = Get-Item -LiteralPath $$p -Force; if ($$item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 3 }; $$entries = Get-ChildItem -LiteralPath $$p -Force -Recurse -ErrorAction Stop; foreach ($$entry in $$entries) { if ($$entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 4 } }; Remove-Item -LiteralPath $$p -Recurse -Force -ErrorAction Stop }; exit 0 } catch { exit 5 }"'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${REMOVE_TREE_SCRIPT}"'
   Pop $R3
   Pop $R4
   StrCpy $R0 $R3
+  Delete "${REMOVE_TREE_SCRIPT}"
   Pop $R4
   Pop $R3
   Pop $R2
@@ -221,7 +267,7 @@ Section "Uninstall"
   Call un.RemoveTreeSafe
   Pop $0
   StrCmp $0 "0" un_files_removed
-    MessageBox MB_OK|MB_ICONSTOP "Could not safely remove $INSTDIR (reparse points are refused). No shortcuts or registry entries were removed." /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "Could not safely remove $INSTDIR (code $0). Close any remaining Kasumi Browser helper processes or remove reparse points and try again. No shortcuts or registry entries were removed." /SD IDOK
     Abort
   un_files_removed:
 

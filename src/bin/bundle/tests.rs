@@ -47,6 +47,15 @@ fn installer_script_has_required_safety_guards() {
     assert!(installer.contains("Call un.RemoveTreeSafe"));
     assert!(!installer.contains("RMDir /r \"$UserDataDir\""));
     assert!(installer.contains("ReparsePoint"));
+    assert!(installer.contains("InitPluginsDir"));
+    assert!(installer.contains("WriteRemoveTreeScript"));
+    assert!(installer.contains("SetOutPath \"$PLUGINSDIR\""));
+    assert!(installer.contains("WindowsPowerShell\\v1.0\\powershell.exe"));
+    assert!(installer.contains("-File \"${REMOVE_TREE_SCRIPT}\""));
+    assert!(installer.contains("Start-Sleep -Milliseconds 400"));
+    assert!(installer.contains("exit 4"));
+    assert!(installer.contains("exit 5"));
+    assert!(!installer.contains("-Command \"try {"));
 
     // Every install phase checks errors and routes through the rollback
     // handler; ordering keeps registration/uninstaller behind file copy.
@@ -202,7 +211,13 @@ fn windows_build_and_ci_wire_lib_tests_and_sandbox_staging() {
     let makefile = repo_file("Makefile");
     assert!(makefile.contains("cargo check --lib"));
     assert!(makefile.contains("cargo test --lib"));
-    assert!(makefile.contains("cp \"$(WINDOWS_RELEASE_DIR)/kasumi_browser_client.dll\" \"$(WINDOWS_RELEASE_DIR)/kasumi-browser.dll\""));
+    assert!(makefile.contains("cp \"$(WINDOWS_PROFILE_DIR)/kasumi_browser_client.dll\" \"$(WINDOWS_PROFILE_DIR)/kasumi-browser.dll\""));
+    assert!(makefile.contains("WINDOWS_PROFILE ?= release"));
+    assert!(makefile.contains("ifneq ($(filter 1 true yes,$(DEBUG)),)"));
+    assert!(makefile.contains("WINDOWS_STAGING_DIR ?="));
+    assert!(makefile.contains("WINDOWS_INSTALLER_VERSION = $(VERSION)"));
+    assert!(makefile.contains("-DAPPVERSION=\"$(WINDOWS_INSTALLER_VERSION)\""));
+    assert!(makefile.contains("build-windows-debug-installer:"));
     assert!(makefile.contains("bash scripts/stage-windows.sh"));
     assert!(makefile.contains("$(WINDOWS_STAGING_DIR)/kasumi-browser.exe"));
     assert!(makefile.contains("$(WINDOWS_STAGING_DIR)/kasumi-browser.dll"));
@@ -1197,7 +1212,10 @@ fn connection_safety_threat_model_docs_and_links_couple_to_release() {
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
     assert!(roadmap.contains(
-        "**Latest:** v0.26.9 closes epic [#31 Connection safety and PQC verification](https://github.com/c4bo3l/kasumi-browser/issues/31)"
+        "**Latest:** v0.26.10 adds source-level handling for the Windows native chrome blank-out report"
+    ));
+    assert!(roadmap.contains(
+        "v0.26.9 closed epic [#31 Connection safety and PQC verification](https://github.com/c4bo3l/kasumi-browser/issues/31)"
     ));
     assert!(
         roadmap.contains("| Story [#89](https://github.com/c4bo3l/kasumi-browser/issues/89) done")
@@ -1332,4 +1350,111 @@ fn connection_safety_docs_evidence_level_matches_release() {
             "ROADMAP row for {marker} must distinguish source-level evidence from unrun runtime verification and link the threat model"
         );
     }
+}
+
+#[test]
+fn windows_native_chrome_runtime_check_docs_couple_to_release() {
+    // Source-string coupling checks only: these assertions pin documentation
+    // wording, links, and the unrun/owner-required evidence level. They are not
+    // Windows runtime verification.
+    let cargo_toml = repo_file("Cargo.toml");
+    let version = cargo_toml_package_version(&cargo_toml);
+    assert_eq!(version, PACKAGE_VERSION, "package version must be current");
+
+    let checklist = repo_file("docs/verification/windows-native-chrome-runtime-check.md");
+    for needle in [
+        "Windows 10",
+        "2 GB",
+        "RUST_LOG=debug",
+        "Occluded",
+        "Lost",
+        "Outdated",
+        "Timeout",
+        "Validation",
+        "post-blank-chrome recovery",
+        "hibernat",
+        "painted",
+        "clickable",
+        "unrun/owner-required",
+        "source-level",
+        "Instance::create_surface()",
+        "uninstaller",
+        "PowerShell exit code",
+        "keepalive",
+        "Microsoft Basic Render Driver",
+        "vendor/wgpu-hal",
+        "CopyDescriptors",
+        &format!("v{version}"),
+    ] {
+        assert!(
+            checklist.contains(needle),
+            "Windows native chrome runtime checklist missing {needle:?}"
+        );
+    }
+    for row in 1..=7 {
+        let prefix = format!("| {row} |");
+        let line = checklist
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("Windows checklist missing row {row}"));
+        assert!(
+            line.contains("Unrun / owner-required"),
+            "Windows checklist row {row} must stay unrun/owner-required: {line}"
+        );
+    }
+    let row8 = checklist
+        .lines()
+        .find(|line| line.starts_with("| 8 |"))
+        .expect("Windows checklist missing row 8");
+    assert!(
+        row8.contains("**PASS**") && row8.contains("owner-confirmed 2026-12-28"),
+        "Windows checklist row 8 must record the owner-confirmed WARP PASS: {row8}"
+    );
+
+    let readme = repo_file("README.md");
+    assert!(readme.contains("windows-native-chrome-runtime-check.md"));
+    assert!(readme.contains("source-level handling"));
+    assert!(readme.contains("not a verified Windows runtime fix"));
+    assert!(readme.contains("reparse-point-safe PowerShell script"));
+    assert!(readme.contains("switches the working directory to `$PLUGINSDIR`"));
+    assert!(readme.contains("one-second idle keepalive chrome presentation"));
+    assert!(readme.contains(&format!("Current version: **{version}**")));
+
+    let roadmap = repo_file("ROADMAP.md");
+    assert!(roadmap.contains(&format!(
+        "| Windows native chrome surface recovery (source-level) | v{version} |"
+    )));
+    assert!(roadmap.contains("windows-native-chrome-runtime-check.md"));
+    assert!(roadmap.contains("row 8 Windows runtime PASS"));
+    assert!(roadmap.contains("remaining rows unrun/owner-required"));
+    assert!(roadmap.contains("user-directed Windows uninstaller hardening"));
+    assert!(roadmap.contains("one-second idle keepalive"));
+    assert!(roadmap.contains(&format!("Current release line: **{version}**")));
+
+    let notes = repo_file("RELEASE_NOTES.md");
+    let heading = format!("## v{version}");
+    let section_start = notes
+        .find(&heading)
+        .unwrap_or_else(|| panic!("RELEASE_NOTES.md missing current section {heading}"));
+    let after_heading = &notes[section_start + heading.len()..];
+    let section_end = after_heading
+        .find("\n## v")
+        .map(|offset| section_start + heading.len() + offset)
+        .unwrap_or(notes.len());
+    let latest_section = &notes[section_start..section_end];
+    assert!(
+        latest_section.contains("windows-native-chrome-runtime-check.md"),
+        "current release notes must link the Windows runtime checklist"
+    );
+    assert!(latest_section.contains("source-level"));
+    assert!(latest_section.contains("unrun/owner-required"));
+    assert!(latest_section.contains("not verified fixed"));
+    assert!(latest_section.contains("Hardened the NSIS uninstaller"));
+    assert!(latest_section.contains("keepalive"));
+    assert!(latest_section.contains("vendor/wgpu-hal"));
+    assert!(latest_section.contains("CopyDescriptors"));
+    assert!(
+        !latest_section.contains("### Fixed"),
+        "current release notes must not claim a verified Windows fix"
+    );
 }

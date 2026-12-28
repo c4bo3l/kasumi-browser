@@ -79,7 +79,7 @@ Use these exact crate versions and release profile settings:
 ```toml
 [package]
 name = "kasumi-browser"
-version = "0.26.9"
+version = "0.26.10"
 edition = "2021"
 
 [lib]
@@ -140,6 +140,11 @@ block2 = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.14"
 
+# Windows 10 WARP keeps reading CPU descriptors after CopyDescriptors; this
+# vendored patch gives every DX12 bind group its own CPU descriptor heap.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -156,6 +161,8 @@ kasumi-browser/
 ├── Cargo.toml
 ├── assets/
 │   └── filters/                  # EasyList / EasyPrivacy filter files (or fallback starter rules)
+├── vendor/
+│   └── wgpu-hal/                 # Patched DX12 bind-group descriptor ownership for Windows 10 WARP
 └── src/
     ├── lib.rs                    # MiMalloc, runtime run(), CEF execute_process(), initialize(), winit loop, shutdown()
     ├── linux_sandbox.rs          # Linux launch gate plus deferred userns/helper sandbox readiness preflight and remediation

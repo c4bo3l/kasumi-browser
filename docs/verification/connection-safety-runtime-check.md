@@ -229,3 +229,13 @@ Rows 1–13 are recorded as PASS from the owner-executed macOS v0.26.8 runtime c
   probes, and non-blocking follow-ups remain explicitly unrun/owner-required or
   accepted-open, and helper/source-level tests are not reclassified as runtime
   evidence.
+- v0.26.10 adds source-level Windows native chrome surface-recovery handling,
+  a vendored `wgpu-hal` DX12 CPU-descriptor workaround for Windows 10 WARP, and
+  a separate [Windows native chrome runtime
+  checklist](windows-native-chrome-runtime-check.md). Its row 8 is recorded
+  PASS from the owner-executed 2026-12-28 Windows 10 WARP run; rows 1–7 remain
+  unrun/owner-required. No connection-safety behavior, runtime evidence,
+  requirement, or probe result changed; browser CEF/Chromium
+  `X25519MLKEM768` handshake verification, Windows/Linux probes, and
+  connection-safety runtime checks remain explicitly unrun/owner-required, and
+  helper/source-level tests remain source-level evidence only.

@@ -436,7 +436,7 @@ mod win {
             return Ok(());
         }
         let (x, y, width, height) = rect.to_physical();
-        unsafe {
+        let ok = unsafe {
             SetWindowPos(
                 child,
                 std::ptr::null_mut(),
@@ -445,8 +445,23 @@ mod win {
                 width.max(1) as i32,
                 height.max(1) as i32,
                 SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        };
+        if ok == 0 {
+            let error = std::io::Error::last_os_error();
+            let message = format!(
+                "resize_view SetWindowPos failed for physical ({x}, {y}, {}x{}): {error}",
+                width.max(1),
+                height.max(1)
             );
+            tracing::warn!("{message}");
+            return Err(message);
         }
+        tracing::debug!(
+            "Windows CEF child resized to physical ({x}, {y}, {}x{})",
+            width.max(1),
+            height.max(1)
+        );
         Ok(())
     }
 
