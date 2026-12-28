@@ -938,7 +938,11 @@ fn windows_wait_deadline_uses_chrome_next_surface_retry_deadline() {
 
 #[test]
 fn about_to_wait_wiring_uses_chrome_surface_retry_helpers() {
-    let source = include_str!("lib.rs");
+    // Windows checkouts may normalize line endings to CRLF; match the source
+    // structure against a normalized copy so the wiring assertions are
+    // platform-independent.
+    let normalized = include_str!("lib.rs").replace("\r\n", "\n");
+    let source = normalized.as_str();
     let about_start = source
         .find("fn about_to_wait")
         .expect("about_to_wait definition");
