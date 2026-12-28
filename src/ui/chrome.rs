@@ -2118,56 +2118,288 @@ impl ChromeState {
 // Surface acquisition
 // ---------------------------------------------------------------------------
 
-/// Acquire the next swapchain image, treating the non-fatal wgpu statuses as
-/// ordinary frame skips instead of errors.
-///
-/// - `Occluded` is expected on macOS and Windows whenever the window is fully
-///   hidden (minimized, behind another app, or on an inactive Space). The shell
-///   requests a redraw every loop iteration, so logging each skip would flood
-///   the log at display refresh rate. It is logged at `trace` instead, and the
-///   chrome resumes on the first frame after the window server exposes it again.
-/// - `Outdated` and `Lost` are recoverable by reconfiguring the surface, which
-///   previously only happened on `Resized` and could leave a window blank.
-/// - `Timeout` simply means the swapchain is not ready; try again next tick.
-///
-/// Returns `None` when the frame must be skipped. Callers keep their UI state
-/// (and the actions egui produced) intact either way.
-fn acquire_surface_frame(
-    surface: &wgpu::Surface<'static>,
-    device: &wgpu::Device,
-    surface_config: &wgpu::SurfaceConfiguration,
-    label: &str,
-) -> Option<wgpu::SurfaceTexture> {
-    match surface.get_current_texture() {
-        wgpu::CurrentSurfaceTexture::Success(frame)
-        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
-        wgpu::CurrentSurfaceTexture::Occluded => {
-            tracing::trace!("{label}: surface occluded; skipping frame");
-            None
-        }
-        wgpu::CurrentSurfaceTexture::Timeout => {
-            tracing::trace!("{label}: surface acquire timed out; skipping frame");
-            None
-        }
-        wgpu::CurrentSurfaceTexture::Outdated => {
-            tracing::debug!("{label}: surface outdated; reconfiguring");
-            surface.configure(device, surface_config);
-            None
-        }
-        wgpu::CurrentSurfaceTexture::Lost => {
-            // The swapchain is gone (display change, GPU switch, wake from
-            // sleep). Reconfiguring is the documented recovery for a surface
-            // that is still bound to a live window; if that is not enough the
-            // next acquire reports `Validation` and the log below fires.
-            tracing::debug!("{label}: surface lost; reconfiguring");
-            surface.configure(device, surface_config);
-            None
-        }
-        wgpu::CurrentSurfaceTexture::Validation => {
-            tracing::warn!("{label}: surface validation error; skipping frame");
-            None
+/// Non-success states `Surface::get_current_texture` can return that make a
+/// frame skip instead of presenting. Kept separate from `wgpu` handles so the
+/// recovery policy is pure and unit-testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceSkipStatus {
+    Lost,
+    Outdated,
+    Timeout,
+    Occluded,
+    Validation,
+}
+
+impl SurfaceSkipStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lost => "lost",
+            Self::Outdated => "outdated",
+            Self::Timeout => "timeout",
+            Self::Occluded => "occluded",
+            Self::Validation => "validation",
         }
     }
+
+    fn policy(self) -> SurfaceSkipPolicy {
+        surface_skip_policy(self)
+    }
+}
+
+/// What a renderer should do after a surface acquire returns a skip status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceSkipPolicy {
+    /// wgpu 30 requires `Instance::create_surface()` before reconfiguring a
+    /// lost surface.
+    RecreateAndRetry,
+    /// Reconfigure the existing surface and try again later.
+    ReconfigureAndRetry,
+    /// Swapchain is not ready yet; retry without reconfiguring.
+    Retry,
+    /// Window is hidden/minimized; wait for the platform to expose it again.
+    WaitForExposure,
+    /// Surface validation error; log a warning and skip without retrying.
+    WarnAndSkip,
+}
+
+impl SurfaceSkipPolicy {
+    fn recreates_surface(self) -> bool {
+        matches!(self, Self::RecreateAndRetry)
+    }
+
+    fn reconfigures_surface(self) -> bool {
+        matches!(self, Self::ReconfigureAndRetry)
+    }
+
+    /// Whether a later redraw should retry acquisition after a bounded delay.
+    fn retries_frame(self) -> bool {
+        matches!(
+            self,
+            Self::RecreateAndRetry | Self::ReconfigureAndRetry | Self::Retry
+        )
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::RecreateAndRetry => "recreate surface + retry",
+            Self::ReconfigureAndRetry => "reconfigure surface + retry",
+            Self::Retry => "retry",
+            Self::WaitForExposure => "wait for platform exposure",
+            Self::WarnAndSkip => "warn + skip",
+        }
+    }
+}
+
+fn surface_skip_policy(status: SurfaceSkipStatus) -> SurfaceSkipPolicy {
+    match status {
+        SurfaceSkipStatus::Lost => SurfaceSkipPolicy::RecreateAndRetry,
+        SurfaceSkipStatus::Outdated => SurfaceSkipPolicy::ReconfigureAndRetry,
+        SurfaceSkipStatus::Timeout => SurfaceSkipPolicy::Retry,
+        SurfaceSkipStatus::Occluded => SurfaceSkipPolicy::WaitForExposure,
+        SurfaceSkipStatus::Validation => SurfaceSkipPolicy::WarnAndSkip,
+    }
+}
+
+/// Initial delay before retrying a skipped chrome surface frame, doubled on
+/// each consecutive skip until the cap is reached.
+const SURFACE_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
+/// Upper bound on retry backoff so a persistent skip still recovers within a
+/// second without spinning/logging at display refresh rate.
+const SURFACE_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
+
+/// Per-target surface recovery bookkeeping: which skip states still need a
+/// bounded-delay retry, the current backoff delay, and the last logged skip
+/// state so repeated identical skips do not flood the log.
+#[derive(Debug)]
+struct SurfaceRecovery {
+    last_skip: Option<SurfaceSkipStatus>,
+    retry_at: Option<Instant>,
+    retry_delay: Duration,
+}
+
+impl SurfaceRecovery {
+    fn new() -> Self {
+        Self {
+            last_skip: None,
+            retry_at: None,
+            retry_delay: SURFACE_RETRY_INITIAL_DELAY,
+        }
+    }
+
+    fn record_acquired(&mut self, label: &str) {
+        let previous = self.last_skip.take();
+        self.retry_at = None;
+        self.retry_delay = SURFACE_RETRY_INITIAL_DELAY;
+        if let Some(previous) = previous {
+            tracing::debug!("{label}: surface recovered after {}", previous.label());
+        }
+    }
+
+    fn record_skip(&mut self, label: &str, status: SurfaceSkipStatus, now: Instant) {
+        let policy = status.policy();
+        let retry_delay = if policy.retries_frame() {
+            let delay = self.retry_delay;
+            self.retry_at = now.checked_add(delay);
+            self.retry_delay = self
+                .retry_delay
+                .saturating_mul(2)
+                .min(SURFACE_RETRY_MAX_DELAY);
+            Some(delay)
+        } else {
+            // A non-retrying skip (occluded/validation) supersedes any pending
+            // retry so a later recovery is not misattributed to a stale state.
+            self.retry_at = None;
+            self.retry_delay = SURFACE_RETRY_INITIAL_DELAY;
+            None
+        };
+
+        let transitioned = self.last_skip != Some(status);
+        self.last_skip = Some(status);
+        if !transitioned {
+            return;
+        }
+        match (status, policy, retry_delay) {
+            (SurfaceSkipStatus::Validation, _, _) => {
+                tracing::warn!(
+                    "{label}: surface validation error; outcome={}",
+                    policy.description()
+                );
+            }
+            (_, _, Some(delay)) => {
+                tracing::debug!(
+                    "{label}: surface {}; outcome={} (retry in {}ms)",
+                    status.label(),
+                    policy.description(),
+                    delay.as_millis()
+                );
+            }
+            (_, _, None) => {
+                tracing::debug!(
+                    "{label}: surface {}; outcome={}",
+                    status.label(),
+                    policy.description()
+                );
+            }
+        }
+    }
+
+    /// Consume the retry deadline once it has arrived, mirroring
+    /// `take_due_repaint` so the Windows wait loop wakes once per retry.
+    fn take_due_retry(&mut self, now: Instant) -> bool {
+        take_due_repaint(&mut self.retry_at, now)
+    }
+
+    fn next_retry_deadline(&self) -> Option<Instant> {
+        self.retry_at
+    }
+}
+
+enum SurfaceAcquireOutcome {
+    Acquired(wgpu::SurfaceTexture),
+    Skipped {
+        status: SurfaceSkipStatus,
+        policy: SurfaceSkipPolicy,
+    },
+}
+
+/// Real wgpu operations needed to recover a skipped surface. Kept behind a
+/// trait so the Lost recreate-then-configure and Outdated reconfigure branch
+/// selection can be unit-tested without a window or swapchain.
+trait SurfaceRecoveryTarget {
+    fn recreate_surface(&mut self) -> Result<(), String>;
+    fn configure_surface(&mut self);
+}
+
+struct WgpuSurfaceRecovery<'a> {
+    surface: &'a mut wgpu::Surface<'static>,
+    instance: &'a wgpu::Instance,
+    window: &'a Arc<winit::window::Window>,
+    device: &'a wgpu::Device,
+    config: &'a wgpu::SurfaceConfiguration,
+}
+
+impl SurfaceRecoveryTarget for WgpuSurfaceRecovery<'_> {
+    fn recreate_surface(&mut self) -> Result<(), String> {
+        let new_surface = self
+            .instance
+            .create_surface(Arc::clone(self.window))
+            .map_err(|error| error.to_string())?;
+        *self.surface = new_surface;
+        Ok(())
+    }
+
+    fn configure_surface(&mut self) {
+        self.surface.configure(self.device, self.config);
+    }
+}
+
+fn recover_surface_frame(
+    policy: SurfaceSkipPolicy,
+    target: &mut impl SurfaceRecoveryTarget,
+    label: &str,
+) {
+    if policy.recreates_surface() {
+        match target.recreate_surface() {
+            Ok(()) => target.configure_surface(),
+            Err(error) => {
+                tracing::warn!(
+                    "{label}: surface recreation failed: {error}; scheduling bounded retry"
+                );
+            }
+        }
+    } else if policy.reconfigures_surface() {
+        target.configure_surface();
+    }
+}
+
+/// Acquire the next swapchain image, treating the non-fatal wgpu statuses as
+/// ordinary frame skips whose recovery is logged and scheduled.
+///
+/// - `Lost` recreates the surface via `Instance::create_surface()` (as wgpu 30
+///   documents) before configuring it; recreation failures log a warning and
+///   still keep a bounded retry scheduled.
+/// - `Outdated` reconfigures the existing surface.
+/// - `Timeout` retries later without reconfiguring.
+/// - `Occluded` waits for the platform to expose the window again.
+/// - `Validation` logs a warning and skips without scheduling a retry.
+///
+/// Every skip is logged at debug-or-higher once per state transition, and a
+/// successful acquire logs recovery and resets the backoff.
+fn acquire_surface_frame(
+    surface: &mut wgpu::Surface<'static>,
+    instance: &wgpu::Instance,
+    window: &Arc<winit::window::Window>,
+    device: &wgpu::Device,
+    surface_config: &wgpu::SurfaceConfiguration,
+    recovery: &mut SurfaceRecovery,
+    label: &str,
+) -> SurfaceAcquireOutcome {
+    let now = Instant::now();
+    let status = match surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(frame)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+            recovery.record_acquired(label);
+            return SurfaceAcquireOutcome::Acquired(frame);
+        }
+        wgpu::CurrentSurfaceTexture::Lost => SurfaceSkipStatus::Lost,
+        wgpu::CurrentSurfaceTexture::Outdated => SurfaceSkipStatus::Outdated,
+        wgpu::CurrentSurfaceTexture::Timeout => SurfaceSkipStatus::Timeout,
+        wgpu::CurrentSurfaceTexture::Occluded => SurfaceSkipStatus::Occluded,
+        wgpu::CurrentSurfaceTexture::Validation => SurfaceSkipStatus::Validation,
+    };
+    let policy = surface_skip_policy(status);
+    {
+        let mut target = WgpuSurfaceRecovery {
+            surface,
+            instance,
+            window,
+            device,
+            config: surface_config,
+        };
+        recover_surface_frame(policy, &mut target, label);
+    }
+    recovery.record_skip(label, status, now);
+    SurfaceAcquireOutcome::Skipped { status, policy }
 }
 
 // ---------------------------------------------------------------------------
@@ -2192,6 +2424,9 @@ enum TransparentTargetBackend {
     Surface {
         surface: wgpu::Surface<'static>,
         config: wgpu::SurfaceConfiguration,
+        instance: wgpu::Instance,
+        window: Arc<winit::window::Window>,
+        recovery: SurfaceRecovery,
     },
     #[cfg(windows)]
     Layered(windows_layered::WindowsLayeredTarget),
@@ -2202,6 +2437,18 @@ enum OverlayPaintOutcome {
     Presented,
     Retry,
     Skipped,
+}
+
+impl OverlayPaintOutcome {
+    /// Overlay swapchain surfaces share `acquire_surface_frame`; report
+    /// retryable skips as `Retry` so callers/logs match the chrome policy.
+    fn from_surface_policy(policy: SurfaceSkipPolicy) -> Self {
+        if policy.retries_frame() {
+            Self::Retry
+        } else {
+            Self::Skipped
+        }
+    }
 }
 
 impl TransparentTarget {
@@ -2259,7 +2506,13 @@ impl TransparentTarget {
                 width: config.width,
                 height: config.height,
                 max_texture_dim,
-                backend: TransparentTargetBackend::Surface { surface, config },
+                backend: TransparentTargetBackend::Surface {
+                    surface,
+                    config,
+                    instance: instance.clone(),
+                    window: Arc::clone(window),
+                    recovery: SurfaceRecovery::new(),
+                },
             });
         }
         #[cfg(windows)]
@@ -2292,7 +2545,9 @@ impl TransparentTarget {
         self.height = height;
         match &mut self.backend {
             #[cfg(not(windows))]
-            TransparentTargetBackend::Surface { surface, config } => {
+            TransparentTargetBackend::Surface {
+                surface, config, ..
+            } => {
                 config.width = width;
                 config.height = height;
                 surface.configure(device, config);
@@ -2333,13 +2588,23 @@ impl TransparentTarget {
         let tris = egui_ctx.tessellate(shapes, pixels_per_point);
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-        renderer.update_buffers(device, queue, &mut encoder, &tris, &screen_descriptor);
+        let _ = renderer.update_buffers(device, queue, &mut encoder, &tris, &screen_descriptor);
         match &mut self.backend {
             #[cfg(not(windows))]
-            TransparentTargetBackend::Surface { surface, config } => {
-                let Some(output_frame) = acquire_surface_frame(surface, device, config, label)
-                else {
-                    return OverlayPaintOutcome::Skipped;
+            TransparentTargetBackend::Surface {
+                surface,
+                config,
+                instance,
+                window,
+                recovery,
+            } => {
+                let output_frame = match acquire_surface_frame(
+                    surface, instance, window, device, config, recovery, label,
+                ) {
+                    SurfaceAcquireOutcome::Acquired(frame) => frame,
+                    SurfaceAcquireOutcome::Skipped { policy, .. } => {
+                        return OverlayPaintOutcome::from_surface_policy(policy);
+                    }
                 };
                 let view = output_frame
                     .texture
@@ -2822,6 +3087,9 @@ fn favicon_fingerprint(favicon: &Favicon) -> u64 {
 /// Cached egui textures keyed by favicon URL.
 pub struct ChromeRenderer {
     surface: wgpu::Surface<'static>,
+    /// Kept so a `Lost` surface can be recreated with `Instance::create_surface`.
+    instance: wgpu::Instance,
+    window: Arc<winit::window::Window>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     surface_config: wgpu::SurfaceConfiguration,
@@ -2839,7 +3107,22 @@ pub struct ChromeRenderer {
     /// a loading spinner cannot force full-window software rasterization at
     /// display refresh rate.
     min_repaint_interval: Duration,
+    /// Bounded retry deadline and skip diagnostics for surface acquisition.
+    surface_recovery: SurfaceRecovery,
+    /// Last chrome render attempt; a low-rate Windows keepalive redraw repairs
+    /// DWM/DXGI surface content loss while idle without relying on input.
+    last_render_attempt: Instant,
+    /// Count of chrome render calls, for startup and blank-out diagnostics.
+    render_frames: u64,
+    /// Last rail expansion state logged at info level.
+    last_logged_rail_expanded: Option<bool>,
 }
+
+/// Maximum interval between idle Windows chrome presentations. The Windows
+/// `WaitUntil` loop normally avoids 60 Hz redraws while idle, but DWM/DXGI can
+/// drop or fail to expose stale swapchain content under VM memory/display
+/// pressure; a one-second keepalive frame restores the HUD/rail without input.
+const CHROME_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Repaint delay at or above which Chrome treats the request as "no timed
 /// repaint" (egui uses very large durations when idle). Keeps the Windows event
@@ -2883,9 +3166,11 @@ fn take_due_repaint(deadline: &mut Option<Instant>, now: Instant) -> bool {
 
 impl ChromeRenderer {
     /// Create a renderer from an already-created `wgpu::Surface` whose
-    /// adapter was matched against it.
+    /// adapter was matched against it. `instance` and `window` are retained
+    /// so a `Lost` surface can be recreated without panicking.
     pub fn from_surface(
         window: Arc<winit::window::Window>,
+        instance: &wgpu::Instance,
         surface: wgpu::Surface<'static>,
         adapter: &wgpu::Adapter,
         device: Arc<wgpu::Device>,
@@ -2941,6 +3226,8 @@ impl ChromeRenderer {
 
         Some(Self {
             surface,
+            instance: instance.clone(),
+            window,
             device,
             queue,
             surface_config,
@@ -2951,6 +3238,10 @@ impl ChromeRenderer {
             max_texture_dim: max_tex,
             next_repaint_at: Some(Instant::now()),
             min_repaint_interval: Duration::ZERO,
+            surface_recovery: SurfaceRecovery::new(),
+            last_render_attempt: Instant::now(),
+            render_frames: 0,
+            last_logged_rail_expanded: None,
         })
     }
 
@@ -2975,6 +3266,27 @@ impl ChromeRenderer {
         self.next_repaint_at
     }
 
+    /// Returns `true` once when a skipped chrome surface frame is due for its
+    /// bounded-backoff retry.
+    pub fn take_due_surface_retry(&mut self, now: Instant) -> bool {
+        self.surface_recovery.take_due_retry(now)
+    }
+
+    /// Deadline of the next bounded-delay surface retry, if one is scheduled.
+    pub fn next_surface_retry_deadline(&self) -> Option<Instant> {
+        self.surface_recovery.next_retry_deadline()
+    }
+
+    /// Deadline of the next idle keepalive chrome presentation.
+    pub fn next_keepalive_deadline(&self) -> Instant {
+        self.last_render_attempt + CHROME_KEEPALIVE_INTERVAL
+    }
+
+    /// Whether the low-rate idle keepalive redraw is due.
+    pub fn keepalive_due(&self, now: Instant) -> bool {
+        now >= self.next_keepalive_deadline()
+    }
+
     /// Forward a winit `WindowEvent` to egui for input processing.
     pub fn on_window_event(
         &mut self,
@@ -2992,7 +3304,61 @@ impl ChromeRenderer {
         }
         self.surface_config.width = new_size.width.min(self.max_texture_dim);
         self.surface_config.height = new_size.height.min(self.max_texture_dim);
+        tracing::debug!(
+            "Resizing chrome surface to {}x{}",
+            self.surface_config.width,
+            self.surface_config.height
+        );
         self.surface.configure(&self.device, &self.surface_config);
+    }
+
+    /// Report any single-glyph text galley laid out at a suspiciously large
+    /// size. The native chrome is a single full-window swapchain, so an icon
+    /// with runaway glyph metrics visually covers the whole rail/HUD until the
+    /// process restarts; this pins down which text shape and font size caused it.
+    fn log_oversized_text_shapes(&self, shapes: &[egui::epaint::ClippedShape]) {
+        fn visit(shape: &egui::Shape, scale_factor: f32, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        visit(child, scale_factor, out);
+                    }
+                }
+                egui::Shape::Text(text) => {
+                    let size = text.galley.size();
+                    if size.y > 100.0
+                        || size.x > 1000.0
+                        || !size.x.is_finite()
+                        || !size.y.is_finite()
+                    {
+                        let content = text.galley.text();
+                        let preview: String = content.chars().take(24).collect();
+                        out.push(format!(
+                            "text={preview:?} chars={} pos=({:.1},{:.1}) galley={:.1}x{:.1} rect_px={:.1}x{:.1}",
+                            content.chars().count(),
+                            text.pos.x,
+                            text.pos.y,
+                            size.x,
+                            size.y,
+                            size.x * scale_factor,
+                            size.y * scale_factor
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut oversized = Vec::new();
+        let scale_factor = self.window.scale_factor() as f32;
+        for clipped in shapes {
+            visit(&clipped.shape, scale_factor, &mut oversized);
+        }
+        for entry in oversized {
+            tracing::warn!(
+                "Chrome frame {} oversized text shape: {entry}",
+                self.render_frames
+            );
+        }
     }
 
     /// Render one frame of chrome UI.  Returns the list of actions the user triggered.
@@ -3001,16 +3367,75 @@ impl ChromeRenderer {
         window: &winit::window::Window,
         state: &mut ChromeState,
     ) -> Vec<UiAction> {
+        let render_started_at = Instant::now();
+        self.last_render_attempt = render_started_at;
+        let rail_before = state.rail_expanded;
         let mut actions: Vec<UiAction> = Vec::new();
 
         self.sync_favicon_textures(state);
         state.apply_visuals(&self.egui_ctx);
 
         let raw_input = self.egui_state.take_egui_input(window);
+        let egui_screen_rect = raw_input.screen_rect;
         let egui_ctx = self.egui_ctx.clone();
         let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
             self.build_ui(ui, state, &mut actions);
         });
+        self.render_frames = self.render_frames.wrapping_add(1);
+        let shape_count = full_output.shapes.len();
+        self.log_oversized_text_shapes(&full_output.shapes);
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            for (id, deltas) in &full_output.textures_delta.set {
+                for delta in deltas {
+                    tracing::debug!(
+                        "Chrome frame {} texture update id={:?} pos={:?} size={}x{}",
+                        self.render_frames,
+                        id,
+                        delta.pos,
+                        delta.image.width(),
+                        delta.image.height()
+                    );
+                }
+            }
+            if !full_output.textures_delta.free.is_empty() {
+                tracing::debug!(
+                    "Chrome frame {} texture free: {:?}",
+                    self.render_frames,
+                    full_output.textures_delta.free
+                );
+            }
+        }
+        tracing::debug!(
+            "Chrome frame {}: rail_before={} rail_after={} shapes={} surface={}x{} egui_screen={:?} ppp={} zoom={}",
+            self.render_frames,
+            rail_before,
+            state.rail_expanded,
+            shape_count,
+            self.surface_config.width,
+            self.surface_config.height,
+            egui_screen_rect,
+            self.egui_ctx.pixels_per_point(),
+            self.egui_ctx.zoom_factor()
+        );
+        tracing::debug!(
+            "Chrome frame {} egui output ppp={} window scale={} max_texture_dim={}",
+            self.render_frames,
+            full_output.pixels_per_point,
+            window.scale_factor(),
+            self.max_texture_dim
+        );
+        if self.last_logged_rail_expanded != Some(rail_before) || shape_count == 0 {
+            tracing::info!(
+                "Chrome frame {}: rendered rail_expanded={} rail_after={} shapes={} surface={}x{}",
+                self.render_frames,
+                rail_before,
+                state.rail_expanded,
+                shape_count,
+                self.surface_config.width,
+                self.surface_config.height
+            );
+            self.last_logged_rail_expanded = Some(rail_before);
+        }
         let now = Instant::now();
         let delay = full_output
             .viewport_output
@@ -3032,11 +3457,19 @@ impl ChromeRenderer {
         for id in full_output.textures_delta.free.drain() {
             self.renderer.free_texture(&id);
         }
-        let Some(output_frame) =
-            acquire_surface_frame(&self.surface, &self.device, &self.surface_config, "chrome")
-        else {
-            return actions;
+        let output_frame = match acquire_surface_frame(
+            &mut self.surface,
+            &self.instance,
+            &self.window,
+            &self.device,
+            &self.surface_config,
+            &mut self.surface_recovery,
+            "chrome",
+        ) {
+            SurfaceAcquireOutcome::Acquired(frame) => frame,
+            SurfaceAcquireOutcome::Skipped { .. } => return actions,
         };
+        let surface_texture_size = output_frame.texture.size();
         let view = output_frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -3045,17 +3478,67 @@ impl ChromeRenderer {
             size_in_pixels: [self.surface_config.width, self.surface_config.height],
             pixels_per_point: window.scale_factor() as f32,
         };
+        tracing::debug!(
+            "Chrome frame {} surface texture={}x{} config={}x{} screen_in_points={}x{}",
+            self.render_frames,
+            surface_texture_size.width,
+            surface_texture_size.height,
+            self.surface_config.width,
+            self.surface_config.height,
+            screen_descriptor.size_in_pixels[0] as f32 / screen_descriptor.pixels_per_point,
+            screen_descriptor.size_in_pixels[1] as f32 / screen_descriptor.pixels_per_point
+        );
 
         let tris = self
             .egui_ctx
             .tessellate(full_output.shapes, screen_descriptor.pixels_per_point);
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        let mut vertex_count = 0usize;
+        for primitive in &tris {
+            if let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive {
+                vertex_count += mesh.vertices.len();
+                for vertex in &mesh.vertices {
+                    min_x = min_x.min(vertex.pos.x);
+                    min_y = min_y.min(vertex.pos.y);
+                    max_x = max_x.max(vertex.pos.x);
+                    max_y = max_y.max(vertex.pos.y);
+                }
+            }
+        }
+        let view_w =
+            screen_descriptor.size_in_pixels[0] as f32 / screen_descriptor.pixels_per_point;
+        let view_h =
+            screen_descriptor.size_in_pixels[1] as f32 / screen_descriptor.pixels_per_point;
+        tracing::debug!(
+            "Chrome frame {} tessellated vertices={vertex_count} bounds=({min_x:.1},{min_y:.1})..({max_x:.1},{max_y:.1}) view=({view_w:.1}x{view_h:.1})",
+            self.render_frames
+        );
+        if !min_x.is_finite()
+            || !min_y.is_finite()
+            || !max_x.is_finite()
+            || !max_y.is_finite()
+            || max_x > view_w * 2.0
+            || max_y > view_h * 2.0
+            || min_x < -view_w
+            || min_y < -view_h
+        {
+            tracing::warn!(
+                "Chrome frame {} suspicious tessellated bounds=({min_x:.1},{min_y:.1})..({max_x:.1},{max_y:.1}) view=({view_w:.1}x{view_h:.1})",
+                self.render_frames
+            );
+        }
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("chrome"),
             });
-        self.renderer.update_buffers(
+        let _ = self.renderer.update_buffers(
             &self.device,
             &self.queue,
             &mut encoder,
@@ -3087,6 +3570,12 @@ impl ChromeRenderer {
 
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(output_frame);
+        tracing::debug!(
+            "Chrome frame {} presented (rail_expanded={}, shapes={})",
+            self.render_frames,
+            state.rail_expanded,
+            shape_count
+        );
 
         actions
     }
@@ -8002,6 +8491,21 @@ impl ChromeRenderer {
         palette: &ChromePalette,
     ) -> Response {
         let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
+        if (rect.width() - width).abs() > 0.01
+            || (rect.height() - height).abs() > 0.01
+            || !rect.is_finite()
+        {
+            tracing::warn!(
+                "rail_action_button rect mismatch: label={label} requested=({width:.1},{height:.1}) actual={rect:?}"
+            );
+        }
+        tracing::debug!(
+            "rail_action_button label={label} requested=({width:.1},{height:.1}) rect=({:.1},{:.1}) {:.1}x{:.1}",
+            rect.min.x,
+            rect.min.y,
+            rect.width(),
+            rect.height()
+        );
         let fill = if response.hovered() {
             palette.rail_surface
         } else {
@@ -8571,12 +9075,9 @@ impl ChromeOverlayRenderer {
             window.scale_factor() as f32,
             "palette overlay",
         );
-        #[cfg(windows)]
         if outcome == OverlayPaintOutcome::Retry {
             window.request_redraw();
         }
-        #[cfg(not(windows))]
-        let _ = outcome;
         actions
     }
 }
@@ -8712,12 +9213,9 @@ impl TooltipRenderer {
             window.scale_factor() as f32,
             "tooltip overlay",
         );
-        #[cfg(windows)]
         if outcome == OverlayPaintOutcome::Retry {
             window.request_redraw();
         }
-        #[cfg(not(windows))]
-        let _ = outcome;
     }
 }
 
@@ -8913,12 +9411,9 @@ impl WebNotificationRenderer {
             window.scale_factor() as f32,
             "web notification",
         );
-        #[cfg(windows)]
         if outcome == OverlayPaintOutcome::Retry {
             window.request_redraw();
         }
-        #[cfg(not(windows))]
-        let _ = outcome;
         actions
     }
 }
@@ -8999,13 +9494,23 @@ fn register_material_icon_font(ctx: &egui::Context) {
 fn paint_rail_icon(ui: &Ui, rect: egui::Rect, icon: RailIcon, color: Color32) {
     let glyph = rail_icon_glyph(icon);
     let size = rect.width().min(rect.height()) * 1.08;
-    ui.painter().text(
+    // Use the dedicated Material Symbols family instead of relying on the
+    // proportional fallback chain. Fallback lookup can pick another face for a
+    // private-use codepoint or mix metrics after the atlas changes, which shows
+    // up as a runaway full-window icon glyph.
+    let family = FontFamily::Name(egui_material_icons::FONT_FAMILY.into());
+    let painted = ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         glyph,
-        FontId::new(size, FontFamily::Proportional),
+        FontId::new(size, family),
         color,
     );
+    if painted.width() > 128.0 || painted.height() > 128.0 || !painted.is_finite() {
+        tracing::warn!(
+            "Oversized rail icon paint: icon={icon:?} rect={rect:?} font_size={size:.2} painted={painted:?}"
+        );
+    }
 }
 
 /// Closed ten-point star used for the bookmark toggle. The pinned Material

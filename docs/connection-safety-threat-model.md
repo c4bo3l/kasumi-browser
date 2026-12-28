@@ -1,6 +1,6 @@
 # Connection-safety threat model
 
-Applies to Kasumi Browser v0.26.9. This document consolidates trust boundaries,
+Applies to Kasumi Browser v0.26.10. This document consolidates trust boundaries,
 evidence scope, probe limits, log exposure, unrun runtime checks, and the
 security review record for connection safety: native HTTPS/TLS status, the
 Banking connection gate, Chromium hybrid post-quantum key exchange
@@ -285,6 +285,15 @@ as passed:
   the owner macOS v0.26.8 rows 1–13 and the recorded macOS host OpenSSL probe
   plus fixtures. Owner closure confirmation was recorded on 2026-12-27 after
   the project owner reviewed this gate outcome and directed closure.
+- **v0.26.10 version sync (2026-12-27; updated 2026-12-28):** source-level
+  Windows native chrome surface-recovery handling, a vendored `wgpu-hal` DX12
+  CPU-descriptor workaround for Windows 10 WARP, and the separated Windows
+  runtime checklist (issue #102) were added. Checklist row 8 (WARP
+  tooltip/sidebar chrome scaling) is recorded PASS from an owner-executed
+  Windows 10 WARP run on 2026-12-28; rows 1–7 remain unrun/owner-required. No
+  connection-safety behavior, trust boundary, probe, log exposure, or runtime
+  evidence changed, and browser CEF/Chromium PQC and Windows/Linux
+  connection-safety probes remain unrun/owner-required.
 - **Security-owner sign-off:** accepted for epic closure by the project
   owner's recorded confirmation (2026-12-27) after reviewing the documented gaps
   — no Banking URL redaction at the listed trace sites, main-frame-only Banking

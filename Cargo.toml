@@ -1,6 +1,6 @@
 [package]
 name = "kasumi-browser"
-version = "0.26.9"
+version = "0.26.10"
 edition = "2021"
 
 [lib]
@@ -67,6 +67,11 @@ block2 = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.14"
+
+# Windows 10 WARP keeps reading CPU descriptors after CopyDescriptors; patch
+# wgpu-hal's DX12 backend so each bind group owns its CPU descriptor heap.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
 
 [profile.release]
 lto = "thin"

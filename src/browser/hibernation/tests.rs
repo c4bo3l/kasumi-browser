@@ -1436,6 +1436,56 @@ fn tick_reports_visible_change_only_when_a_tab_hibernates() {
 }
 
 #[test]
+fn critical_ram_pressure_hibernates_background_tabs_and_reports_change() {
+    let mut manager = permission_test_manager();
+    manager.sys = None;
+    add_permission_test_tab(&mut manager, 1);
+    manager.active_tab_id = Some(1);
+    add_permission_test_tab(&mut manager, 2);
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 2) {
+        tab.state = TabState::Background {
+            since: Instant::now(),
+        };
+    }
+    // Critical threshold is >= 90% used RAM; high-pressure timeout shrinking
+    // does not apply to this immediate-hibernate path.
+    manager.ram_used_bytes = 90;
+    manager.ram_total_bytes = 100;
+    let now = Instant::now();
+    manager.last_ram_check = now + Duration::from_secs(60);
+    manager.last_tick = now - Duration::from_secs(2);
+
+    assert!(
+        manager.tick(),
+        "critical RAM-pressure hibernation must request a visible chrome redraw"
+    );
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 1)
+            .map(|tab| &tab.state),
+        Some(&TabState::Active),
+        "the active tab must never be hibernated"
+    );
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 2)
+            .map(|tab| &tab.state),
+        Some(&TabState::Hibernated)
+    );
+
+    // With only the active tab left, pressing the same critical pressure must
+    // not report a visible change anymore.
+    let now = Instant::now();
+    manager.last_ram_check = now - Duration::from_secs(10);
+    manager.last_tick = now - Duration::from_secs(2);
+    assert!(!manager.tick());
+}
+
+#[test]
 fn notification_permission_requests_queue_a_native_prompt() {
     let mut manager = permission_test_manager();
     add_permission_test_tab(&mut manager, 7);

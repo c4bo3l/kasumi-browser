@@ -1,12 +1,20 @@
-.PHONY: dev dev-release watch check test fmt lint build release build-windows windows-staging windows-installer build-windows-installer linux-staging linux-tarball linux-sandbox-helper bundle clean help
+.PHONY: dev dev-release watch check test fmt lint build release build-windows windows-staging windows-installer build-windows-installer build-windows-debug windows-debug-staging windows-debug-installer build-windows-debug-installer linux-staging linux-tarball linux-sandbox-helper bundle clean help
 
 # Windows cross-compilation needs LLVM's clang-cl/lld-link/llvm-lib and a CEF
 # distribution for Windows, not the macOS one configured in .cargo/config.toml.
 LLVM_BIN ?= $(shell command -v llvm-lib >/dev/null 2>&1 && dirname "$$(command -v llvm-lib)" || echo /opt/local/libexec/llvm-22/bin)
 WINDOWS_CEF_PATH ?= $(CURDIR)/.cef/cef_windows_x86_64
 WINDOWS_TARGET ?= x86_64-pc-windows-msvc
-WINDOWS_RELEASE_DIR = target/$(WINDOWS_TARGET)/release
-WINDOWS_STAGING_DIR = target/windows-staging
+# Windows profile: release (default) or debug for diagnostic installers/logs.
+# `DEBUG=1` is accepted as a shortcut for WINDOWS_PROFILE=debug.
+WINDOWS_PROFILE ?= release
+ifneq ($(filter 1 true yes,$(DEBUG)),)
+WINDOWS_PROFILE := debug
+endif
+WINDOWS_PROFILE_DIR = target/$(WINDOWS_TARGET)/$(WINDOWS_PROFILE)
+WINDOWS_STAGING_DIR ?= $(if $(filter debug,$(WINDOWS_PROFILE)),target/windows-debug-staging,target/windows-staging)
+WINDOWS_CARGO_PROFILE_FLAG = $(if $(filter release,$(WINDOWS_PROFILE)),--release,)
+WINDOWS_INSTALLER_VERSION = $(VERSION)$(if $(filter debug,$(WINDOWS_PROFILE)),-debug,)
 LINUX_RELEASE_DIR = target/release
 LINUX_STAGING_DIR = target/linux-staging
 LINUX_ARCH ?= $(shell uname -m)
@@ -54,12 +62,12 @@ build-windows:
 	PATH="$(LLVM_BIN):$$PATH" \
 		CEF_PATH="$(WINDOWS_CEF_PATH)" \
 		RUSTFLAGS="$${RUSTFLAGS:-} -C target-feature=+crt-static" \
-		cargo xwin build --release --target $(WINDOWS_TARGET)
-	cp "$(WINDOWS_RELEASE_DIR)/kasumi_browser_client.dll" "$(WINDOWS_RELEASE_DIR)/kasumi-browser.dll"
+		cargo xwin build $(WINDOWS_CARGO_PROFILE_FLAG) --target $(WINDOWS_TARGET)
+	cp "$(WINDOWS_PROFILE_DIR)/kasumi_browser_client.dll" "$(WINDOWS_PROFILE_DIR)/kasumi-browser.dll"
 
 windows-staging: build-windows
 	PATH="$(LLVM_BIN):$$PATH" \
-		bash scripts/stage-windows.sh "$(WINDOWS_RELEASE_DIR)" "$(WINDOWS_STAGING_DIR)"
+		bash scripts/stage-windows.sh "$(WINDOWS_PROFILE_DIR)" "$(WINDOWS_STAGING_DIR)"
 
 windows-installer:
 	@test -f "$(WINDOWS_STAGING_DIR)/kasumi-browser.exe" || { \
@@ -70,11 +78,23 @@ windows-installer:
 		echo "error: $(WINDOWS_STAGING_DIR)/kasumi-browser.dll is missing; run 'make windows-staging' first" >&2; \
 		exit 1; \
 	}
-	@test -n "$(VERSION)" || { echo "error: could not read version from Cargo.toml" >&2; exit 1; }
-	$(MAKENSIS) -DAPPVERSION="$(VERSION)" -DSTAGING_DIR="$(CURDIR)/$(WINDOWS_STAGING_DIR)" installer/kasumi-browser.nsi
+	@test -n "$(WINDOWS_INSTALLER_VERSION)" || { echo "error: could not read version from Cargo.toml" >&2; exit 1; }
+	$(MAKENSIS) -DAPPVERSION="$(WINDOWS_INSTALLER_VERSION)" -DSTAGING_DIR="$(CURDIR)/$(WINDOWS_STAGING_DIR)" installer/kasumi-browser.nsi
 
 build-windows-installer: windows-staging
-	$(MAKE) windows-installer
+	$(MAKE) windows-installer WINDOWS_PROFILE="$(WINDOWS_PROFILE)" WINDOWS_STAGING_DIR="$(WINDOWS_STAGING_DIR)"
+
+build-windows-debug:
+	$(MAKE) build-windows WINDOWS_PROFILE=debug
+
+windows-debug-staging:
+	$(MAKE) windows-staging WINDOWS_PROFILE=debug
+
+windows-debug-installer:
+	$(MAKE) windows-installer WINDOWS_PROFILE=debug
+
+build-windows-debug-installer:
+	$(MAKE) build-windows-installer WINDOWS_PROFILE=debug
 
 linux-staging: release
 	bash scripts/stage-linux.sh "$(LINUX_RELEASE_DIR)" "$(LINUX_STAGING_DIR)"
@@ -132,6 +152,8 @@ help:
 	@echo "  make windows-staging  Build and stage Windows release files for signing"
 	@echo "  make windows-installer  Compile NSIS installer from existing staging dir"
 	@echo "  make build-windows-installer  Build, stage, and compile the NSIS installer"
+	@echo "  make build-windows-debug-installer  Build/stage/compile a debug Windows installer (outputs *-debug-setup.exe, KASUMI_LOG_FILE-friendly)"
+	@echo "  (also: make windows-staging DEBUG=1 / make windows-installer WINDOWS_PROFILE=debug)"
 	@echo "  make linux-staging  Build release, stage sandboxed Linux layout, and create target/kasumi-browser-<version>-linux-<arch>.tar.gz"
 	@echo "  make linux-tarball  Alias for linux-staging (stages and creates the Linux tarball)"
 	@echo "  make linux-sandbox-helper  Set root:root 4755 on target/<LINUX_PROFILE>/chrome-sandbox for dev on userns-blocked hosts"

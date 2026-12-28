@@ -1757,6 +1757,7 @@ impl KasumiBrowserHandler {
                 self.apply_preferences(preferences.clone());
             }
             if let UiAction::SetRailExpanded(expanded) = &action {
+                tracing::debug!("Applying rail expansion action: expanded={expanded}");
                 let mut preferences = self.chrome_state.preferences.clone();
                 preferences.rail_expanded = *expanded;
                 self.apply_preferences(preferences);
@@ -2475,13 +2476,9 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             self.fail_startup("Failed to initialize wgpu for main window");
             return;
         };
-        self.wgpu_instance = Some(wgpu_instance);
-        self.adapter = Some(Arc::clone(&adapter));
-        self.device = Some(Arc::clone(&device));
-        self.queue = Some(Arc::clone(&queue));
-
         let Some(mut chrome) = ChromeRenderer::from_surface(
             Arc::clone(&window),
+            &wgpu_instance,
             surface,
             &adapter,
             Arc::clone(&device),
@@ -2490,6 +2487,11 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             self.fail_startup("Failed to initialize chrome renderer");
             return;
         };
+        tracing::debug!("Chrome renderer initialized");
+        self.wgpu_instance = Some(wgpu_instance);
+        self.adapter = Some(Arc::clone(&adapter));
+        self.device = Some(Arc::clone(&device));
+        self.queue = Some(Arc::clone(&queue));
         let adapter_info = adapter.get_info();
         let software_renderer = is_software_adapter(adapter_info.device_type, &adapter_info.name);
         chrome.set_software_rendering(software_renderer);
@@ -3106,12 +3108,11 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         #[cfg(target_os = "linux")]
         cef::do_message_loop_work();
 
-        if self
-            .chrome
-            .as_mut()
-            .is_some_and(|chrome| chrome.take_due_repaint(std::time::Instant::now()))
-        {
-            redraw_needed = true;
+        if let Some(chrome) = self.chrome.as_mut() {
+            // A skipped chrome surface frame schedules a bounded-backoff retry;
+            // fold that deadline into the redraw request so Windows cannot leave
+            // the idle HUD/rail blank until unrelated input arrives.
+            apply_due_chrome_wake(&mut redraw_needed, chrome, std::time::Instant::now());
         }
 
         self.sync_chrome_overlay(event_loop);
@@ -3203,26 +3204,35 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             return;
         }
 
-        // On Windows, wait until the next egui repaint deadline or the next
-        // watchdog tick instead of redrawing a full DXGI swapchain frame at
-        // 60 Hz over the CEF child HWND while the chrome is idle. Incoming
-        // BrowserEvents wake the loop immediately through `KasumiEvent::Wake`.
+        // On Windows, wait until the next egui repaint deadline, the next
+        // bounded surface-retry deadline, the next idle keepalive chrome
+        // presentation, or the next watchdog tick instead of redrawing a full
+        // DXGI swapchain frame at 60 Hz over the CEF child HWND while the
+        // chrome is idle. Incoming BrowserEvents wake the loop immediately
+        // through `KasumiEvent::Wake`.
         #[cfg(target_os = "windows")]
         {
             let now = std::time::Instant::now();
-            let repaint_deadline = self
-                .chrome
-                .as_ref()
-                .and_then(|chrome| chrome.next_repaint_deadline());
             let watchdog_deadline = self
                 .tab_manager
                 .as_ref()
                 .map_or(now + crate::config::TAB_WATCHDOG_TICK_INTERVAL, |tm| {
                     tm.next_watchdog_deadline()
                 });
-            let deadline = next_loop_deadline(now, repaint_deadline, watchdog_deadline);
+            // Include the bounded surface-retry and keepalive deadlines so an
+            // idle Windows WaitUntil wakes to repaint skipped or stale chrome
+            // without unrelated input and without spinning at full speed.
+            let chrome_keepalive_due = self
+                .chrome
+                .as_ref()
+                .is_some_and(|chrome| chrome.chrome_keepalive_due(now));
+            let deadline = chrome_wait_deadline(now, self.chrome.as_ref(), watchdog_deadline);
             event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
-            if redraw_needed {
+            if should_request_windows_redraw(redraw_needed, chrome_keepalive_due) {
+                tracing::debug!(
+                    "Windows redraw requested: redraw_needed={redraw_needed} keepalive_due={chrome_keepalive_due} wait={:?}",
+                    deadline.saturating_duration_since(now)
+                );
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }
@@ -3240,19 +3250,117 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
     }
 }
 
-/// Pick the next event-loop wake deadline on Windows: the earlier of a pending
-/// egui repaint and the watchdog deadline, never in the past.
+/// Chrome deadline hooks consumed by `about_to_wait`. A trait keeps the
+/// Windows wake/redraw wiring unit-testable without constructing a wgpu
+/// `ChromeRenderer`.
+trait ChromeWakeSchedule {
+    fn take_due_repaint_wake(&mut self, now: std::time::Instant) -> bool;
+    fn take_due_surface_retry_wake(&mut self, now: std::time::Instant) -> bool;
+    fn next_repaint_wake_deadline(&self) -> Option<std::time::Instant>;
+    fn next_surface_retry_wake_deadline(&self) -> Option<std::time::Instant>;
+    fn next_keepalive_wake_deadline(&self) -> Option<std::time::Instant>;
+    #[allow(dead_code)]
+    fn chrome_keepalive_due(&self, now: std::time::Instant) -> bool;
+}
+
+impl ChromeWakeSchedule for ChromeRenderer {
+    fn take_due_repaint_wake(&mut self, now: std::time::Instant) -> bool {
+        self.take_due_repaint(now)
+    }
+
+    fn take_due_surface_retry_wake(&mut self, now: std::time::Instant) -> bool {
+        self.take_due_surface_retry(now)
+    }
+
+    fn next_repaint_wake_deadline(&self) -> Option<std::time::Instant> {
+        self.next_repaint_deadline()
+    }
+
+    fn next_surface_retry_wake_deadline(&self) -> Option<std::time::Instant> {
+        self.next_surface_retry_deadline()
+    }
+
+    fn next_keepalive_wake_deadline(&self) -> Option<std::time::Instant> {
+        Some(self.next_keepalive_deadline())
+    }
+
+    fn chrome_keepalive_due(&self, now: std::time::Instant) -> bool {
+        self.keepalive_due(now)
+    }
+}
+
+/// Take due repaint and surface-retry deadlines from the chrome renderer and
+/// fold them into `redraw_needed`.
+#[allow(dead_code)]
+fn apply_due_chrome_wake<S: ChromeWakeSchedule + ?Sized>(
+    redraw_needed: &mut bool,
+    chrome: &mut S,
+    now: std::time::Instant,
+) {
+    let repaint_due = chrome.take_due_repaint_wake(now);
+    let surface_retry_due = chrome.take_due_surface_retry_wake(now);
+    note_due_chrome_redraw(redraw_needed, repaint_due, surface_retry_due);
+}
+
+/// Pick the next Windows wait deadline from the chrome renderer's repaint and
+/// bounded surface-retry deadlines plus the watchdog deadline.
+#[allow(dead_code)]
+fn chrome_wait_deadline<S: ChromeWakeSchedule + ?Sized>(
+    now: std::time::Instant,
+    chrome: Option<&S>,
+    watchdog_deadline: std::time::Instant,
+) -> std::time::Instant {
+    let repaint_deadline = chrome.and_then(|chrome| chrome.next_repaint_wake_deadline());
+    let surface_retry_deadline =
+        chrome.and_then(|chrome| chrome.next_surface_retry_wake_deadline());
+    let keepalive_deadline = chrome.and_then(|chrome| chrome.next_keepalive_wake_deadline());
+    next_loop_deadline(
+        now,
+        repaint_deadline,
+        surface_retry_deadline,
+        keepalive_deadline,
+        watchdog_deadline,
+    )
+}
+
+/// Fold due egui-repaint and chrome-surface-retry deadlines into the redraw
+/// request flag. Kept pure so the Windows wake wiring is unit-testable without
+/// a wgpu chrome renderer.
+#[allow(dead_code)]
+fn note_due_chrome_redraw(redraw_needed: &mut bool, repaint_due: bool, surface_retry_due: bool) {
+    if repaint_due || surface_retry_due {
+        *redraw_needed = true;
+    }
+}
+
+/// Pick the next event-loop wake deadline on Windows: the earliest of a pending
+/// egui repaint, a bounded chrome-surface retry, an idle chrome keepalive, and
+/// the watchdog deadline, never in the past.
 #[allow(dead_code)]
 fn next_loop_deadline(
     now: std::time::Instant,
     repaint_deadline: Option<std::time::Instant>,
+    surface_retry_deadline: Option<std::time::Instant>,
+    keepalive_deadline: Option<std::time::Instant>,
     watchdog_deadline: std::time::Instant,
 ) -> std::time::Instant {
-    let deadline = match repaint_deadline {
-        Some(repaint) if repaint < watchdog_deadline => repaint,
-        _ => watchdog_deadline,
-    };
+    let mut deadline = watchdog_deadline;
+    for candidate in [repaint_deadline, surface_retry_deadline, keepalive_deadline]
+        .into_iter()
+        .flatten()
+    {
+        if candidate < deadline {
+            deadline = candidate;
+        }
+    }
     deadline.max(now)
+}
+
+/// Whether Windows should request another chrome redraw because state changed
+/// or the low-rate idle keepalive presentation is due.
+#[allow(dead_code)]
+fn should_request_windows_redraw(redraw_needed: bool, keepalive_due: bool) -> bool {
+    redraw_needed || keepalive_due
 }
 
 /// Wait deadline for the Windows shutdown loop so pending close callbacks are
@@ -3309,27 +3417,63 @@ fn init_wgpu_for_window(
     };
 
     for &(backends, force_fallback) in attempts {
-        let descriptor = wgpu::InstanceDescriptor {
+        tracing::info!(
+            "wgpu initialization attempt: backends={:?} fallback={force_fallback}",
+            backends
+        );
+        let mut descriptor = wgpu::InstanceDescriptor {
             backends,
             ..wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
                 event_loop.owned_display_handle(),
             ))
         };
+        if cfg!(target_os = "windows") {
+            // The dev profile otherwise enables wgpu's DEBUG + VALIDATION flags
+            // (D3D12 debug layer and DXC debug-info `-Zi`), which terminates the
+            // process while compiling wgpu's internal validation shader on the
+            // VM's Microsoft Basic Render Driver adapter. Match the release
+            // defaults while keeping explicit WGPU_* env overrides available.
+            descriptor.flags = wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env();
+        }
         let instance = wgpu::Instance::new(descriptor);
-        let Ok(surface) = instance.create_surface(Arc::clone(&window)) else {
-            continue;
+        tracing::info!("wgpu instance created");
+        let surface = match instance.create_surface(Arc::clone(&window)) {
+            Ok(surface) => surface,
+            Err(error) => {
+                tracing::warn!(
+                    "wgpu create_surface failed for {:?} (fallback={force_fallback}): {error}",
+                    backends
+                );
+                continue;
+            }
         };
-        let Ok(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        tracing::info!("wgpu surface created");
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: force_fallback,
                 ..Default::default()
-            }))
-        else {
-            continue;
-        };
+            })) {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    tracing::warn!(
+                        "wgpu request_adapter failed for {:?} (fallback={force_fallback}): {error}",
+                        backends
+                    );
+                    continue;
+                }
+            };
+        tracing::info!(
+            "wgpu adapter selected: {:?} ({:?})",
+            adapter.get_info().name,
+            adapter.get_info().backend
+        );
         if surface.get_capabilities(&adapter).formats.is_empty() {
+            tracing::warn!(
+                "wgpu adapter {:?} has no surface formats (fallback={force_fallback})",
+                adapter.get_info().name
+            );
             continue;
         }
         let (device, queue) =
@@ -3355,6 +3499,7 @@ fn init_wgpu_for_window(
                     continue;
                 }
             };
+        tracing::info!("wgpu device created");
 
         let info = adapter.get_info();
         tracing::info!(
@@ -3570,6 +3715,55 @@ fn runtime_data_dir() -> Result<PathBuf, String> {
 }
 
 const FATAL_STARTUP_LOG_FILE: &str = "startup-fatal.log";
+
+/// Initialize tracing. GUI-subsystem release launches on Windows have no
+/// attached console, so an explicit `KASUMI_LOG_FILE` path appends logs to that
+/// file (child helpers re-initialized by CEF inherit the environment too).
+fn init_tracing() {
+    if let Some(path) = std::env::var_os("KASUMI_LOG_FILE") {
+        let path = PathBuf::from(path);
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                use std::str::FromStr;
+                use tracing_subscriber::filter::{LevelFilter, Targets};
+                use tracing_subscriber::layer::SubscriberExt;
+                use tracing_subscriber::util::SubscriberInitExt;
+                let targets = match std::env::var("RUST_LOG") {
+                    Ok(var) => Targets::from_str(&var).unwrap_or_else(|error| {
+                        eprintln!("Ignoring RUST_LOG={var:?}: {error}");
+                        Targets::new().with_default(LevelFilter::INFO)
+                    }),
+                    Err(_) => Targets::new().with_default(LevelFilter::INFO),
+                };
+                let result = tracing_subscriber::registry()
+                    .with(targets)
+                    .with(
+                        tracing_subscriber::fmt::layer()
+                            .with_writer(file)
+                            .with_ansi(false),
+                    )
+                    .try_init();
+                if let Err(error) = result {
+                    eprintln!("Could not initialize file tracing: {error}");
+                } else {
+                    tracing::info!("Logging tracing output to {}", path.display());
+                    return;
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "Could not open KASUMI_LOG_FILE {}: {error}; logging to stderr",
+                    path.display()
+                );
+            }
+        }
+    }
+    tracing_subscriber::fmt::init();
+}
 
 /// Append a fatal startup message to `data_dir/startup-fatal.log` with private,
 /// no-follow file handling and a bounded message size.
@@ -4306,7 +4500,15 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
     }
 
     // ── 3. Logging (main browser process only) ───────────────────────────────
-    tracing_subscriber::fmt::init();
+    init_tracing();
+    // Capture panics in the log file/console too: GUI-subsystem Windows
+    // launches have no visible stderr once CEF/bootstrap detaches.
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        tracing::error!(panic = %info, backtrace = %backtrace, "Rust panic");
+        default_panic_hook(info);
+    }));
     tracing::info!("Kasumi Browser starting (PID: {})", std::process::id());
 
     // Linux launch gate: Linux support is deferred until manual Linux

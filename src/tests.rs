@@ -1,11 +1,13 @@
 use super::{
-    cached_runtime_data_dir, compute_layout, download_open_launch, effective_scale_factor,
-    is_copy_url_shortcut, is_history_shortcut, is_new_private_window_shortcut,
-    is_primary_shortcut_modifier, is_print_shortcut, is_quit_shortcut, is_reopen_tab_shortcut,
-    is_software_adapter, next_loop_deadline, overlay_screen_position, pointer_is_over_page,
-    pointer_is_past_rail, prepare_runtime_data_dir, reload_shortcut, resolve_runtime_data_dir,
-    runtime_data_dir, shutdown_poll_deadline, valid_windows_system_root,
-    web_notification_physical_size, windows_explorer_program, BrowserShortcut, RuntimePlatform,
+    apply_due_chrome_wake, cached_runtime_data_dir, chrome_wait_deadline, compute_layout,
+    download_open_launch, effective_scale_factor, is_copy_url_shortcut, is_history_shortcut,
+    is_new_private_window_shortcut, is_primary_shortcut_modifier, is_print_shortcut,
+    is_quit_shortcut, is_reopen_tab_shortcut, is_software_adapter, next_loop_deadline,
+    note_due_chrome_redraw, overlay_screen_position, pointer_is_over_page, pointer_is_past_rail,
+    prepare_runtime_data_dir, reload_shortcut, resolve_runtime_data_dir, runtime_data_dir,
+    should_request_windows_redraw, shutdown_poll_deadline, valid_windows_system_root,
+    web_notification_physical_size, windows_explorer_program, BrowserShortcut, ChromeWakeSchedule,
+    RuntimePlatform,
 };
 use crate::config::{rail_width, BrowserPreferences, DEVTOOLS_DEFAULT_HEIGHT, TOP_HUD_HEIGHT};
 use std::time::{Duration, Instant};
@@ -704,16 +706,294 @@ fn loop_deadline_takes_earlier_of_repaint_and_watchdog() {
     let now = Instant::now();
     let watchdog = now + Duration::from_secs(1);
     let repaint = now + Duration::from_millis(50);
-    assert_eq!(next_loop_deadline(now, Some(repaint), watchdog), repaint);
-    assert_eq!(next_loop_deadline(now, None, watchdog), watchdog);
     assert_eq!(
-        next_loop_deadline(now, Some(now + Duration::from_secs(5)), watchdog),
+        next_loop_deadline(now, Some(repaint), None, None, watchdog),
+        repaint
+    );
+    assert_eq!(
+        next_loop_deadline(now, None, None, None, watchdog),
         watchdog
     );
     assert_eq!(
-        next_loop_deadline(now, Some(now - Duration::from_secs(1)), watchdog),
+        next_loop_deadline(
+            now,
+            Some(now + Duration::from_secs(5)),
+            None,
+            None,
+            watchdog
+        ),
+        watchdog
+    );
+    assert_eq!(
+        next_loop_deadline(
+            now,
+            Some(now - Duration::from_secs(1)),
+            None,
+            None,
+            watchdog
+        ),
         now
     );
+}
+
+#[test]
+fn loop_deadline_includes_bounded_surface_retry_deadline() {
+    let now = Instant::now();
+    let watchdog = now + Duration::from_secs(1);
+    let repaint = now + Duration::from_millis(500);
+    let retry = now + Duration::from_millis(50);
+    // Earlier surface retry wakes the Windows WaitUntil loop.
+    assert_eq!(
+        next_loop_deadline(now, Some(repaint), Some(retry), None, watchdog),
+        retry
+    );
+    assert_eq!(
+        next_loop_deadline(now, None, Some(retry), None, watchdog),
+        retry
+    );
+    // A later surface retry does not delay an earlier repaint/watchdog wake.
+    assert_eq!(
+        next_loop_deadline(
+            now,
+            Some(repaint),
+            Some(now + Duration::from_secs(5)),
+            None,
+            watchdog
+        ),
+        repaint
+    );
+    assert_eq!(
+        next_loop_deadline(
+            now,
+            None,
+            Some(now + Duration::from_secs(5)),
+            None,
+            watchdog
+        ),
+        watchdog
+    );
+    // Overdue retry deadlines are clamped to now, never scheduled in the past.
+    assert_eq!(
+        next_loop_deadline(
+            now,
+            None,
+            Some(now - Duration::from_secs(1)),
+            None,
+            watchdog
+        ),
+        now
+    );
+}
+
+#[test]
+fn loop_deadline_includes_chrome_keepalive_deadline() {
+    let now = Instant::now();
+    let watchdog = now + Duration::from_secs(5);
+    let keepalive = now + Duration::from_secs(1);
+    let repaint = now + Duration::from_millis(500);
+    // A pending keepalive wakes the Windows WaitUntil loop when it is earliest.
+    assert_eq!(
+        next_loop_deadline(now, None, None, Some(keepalive), watchdog),
+        keepalive
+    );
+    assert_eq!(
+        next_loop_deadline(now, Some(repaint), Some(now), Some(keepalive), watchdog),
+        now
+    );
+    assert!(
+        should_request_windows_redraw(false, true),
+        "a due chrome keepalive must request an idle Windows redraw"
+    );
+    assert!(!should_request_windows_redraw(false, false));
+    assert!(should_request_windows_redraw(true, false));
+    assert!(should_request_windows_redraw(true, true));
+}
+
+#[test]
+fn due_surface_retry_sets_redraw_needed_for_windows_wait_until() {
+    let mut redraw_needed = false;
+    note_due_chrome_redraw(&mut redraw_needed, false, false);
+    assert!(!redraw_needed);
+
+    // A due surface retry requests another redraw even when no repaint is due.
+    note_due_chrome_redraw(&mut redraw_needed, false, true);
+    assert!(redraw_needed);
+
+    let mut already_needed = true;
+    note_due_chrome_redraw(&mut already_needed, false, false);
+    assert!(already_needed);
+}
+
+struct FakeChromeWake {
+    repaint_due: bool,
+    surface_retry_due: bool,
+    keepalive_due: bool,
+    repaint_deadline: Option<Instant>,
+    surface_retry_deadline: Option<Instant>,
+    keepalive_deadline: Option<Instant>,
+    calls: Vec<&'static str>,
+    last_now: Option<Instant>,
+}
+
+impl FakeChromeWake {
+    fn new() -> Self {
+        Self {
+            repaint_due: false,
+            surface_retry_due: false,
+            keepalive_due: false,
+            repaint_deadline: None,
+            surface_retry_deadline: None,
+            keepalive_deadline: None,
+            calls: Vec::new(),
+            last_now: None,
+        }
+    }
+}
+
+impl ChromeWakeSchedule for FakeChromeWake {
+    fn take_due_repaint_wake(&mut self, now: Instant) -> bool {
+        self.calls.push("take_due_repaint");
+        self.last_now = Some(now);
+        self.repaint_due
+    }
+
+    fn take_due_surface_retry_wake(&mut self, now: Instant) -> bool {
+        self.calls.push("take_due_surface_retry");
+        self.last_now = Some(now);
+        self.surface_retry_due
+    }
+
+    fn next_repaint_wake_deadline(&self) -> Option<Instant> {
+        self.repaint_deadline
+    }
+
+    fn next_surface_retry_wake_deadline(&self) -> Option<Instant> {
+        self.surface_retry_deadline
+    }
+
+    fn next_keepalive_wake_deadline(&self) -> Option<Instant> {
+        self.keepalive_deadline
+    }
+
+    fn chrome_keepalive_due(&self, now: Instant) -> bool {
+        self.keepalive_due || self.keepalive_deadline.is_some_and(|due| now >= due)
+    }
+}
+
+#[test]
+fn about_to_wait_due_surface_retry_folds_into_redraw_needed() {
+    let now = Instant::now();
+    let mut chrome = FakeChromeWake::new();
+    let mut redraw_needed = false;
+    apply_due_chrome_wake(&mut redraw_needed, &mut chrome, now);
+    assert!(!redraw_needed);
+    assert_eq!(
+        chrome.calls,
+        vec!["take_due_repaint", "take_due_surface_retry"]
+    );
+    assert_eq!(chrome.last_now, Some(now));
+
+    let mut chrome = FakeChromeWake::new();
+    chrome.surface_retry_due = true;
+    let mut redraw_needed = false;
+    apply_due_chrome_wake(&mut redraw_needed, &mut chrome, now);
+    assert!(redraw_needed);
+    assert_eq!(
+        chrome.calls,
+        vec!["take_due_repaint", "take_due_surface_retry"]
+    );
+}
+
+#[test]
+fn windows_wait_deadline_uses_chrome_next_surface_retry_deadline() {
+    let now = Instant::now();
+    let watchdog = now + Duration::from_secs(1);
+    let repaint = now + Duration::from_millis(500);
+    let retry = now + Duration::from_millis(50);
+    let mut chrome = FakeChromeWake::new();
+
+    chrome.surface_retry_deadline = Some(retry);
+    assert_eq!(chrome_wait_deadline(now, Some(&chrome), watchdog), retry);
+
+    chrome.repaint_deadline = Some(repaint);
+    assert_eq!(chrome_wait_deadline(now, Some(&chrome), watchdog), retry);
+
+    chrome.surface_retry_deadline = None;
+    assert_eq!(chrome_wait_deadline(now, Some(&chrome), watchdog), repaint);
+
+    let keepalive = now + Duration::from_millis(100);
+    chrome.keepalive_deadline = Some(keepalive);
+    assert_eq!(
+        chrome_wait_deadline(now, Some(&chrome), watchdog),
+        keepalive
+    );
+    assert!(!chrome.chrome_keepalive_due(now + Duration::from_millis(99)));
+    assert!(chrome.chrome_keepalive_due(keepalive));
+
+    assert_eq!(
+        chrome_wait_deadline::<FakeChromeWake>(now, None, watchdog),
+        watchdog
+    );
+}
+
+#[test]
+fn about_to_wait_wiring_uses_chrome_surface_retry_helpers() {
+    // Windows checkouts may normalize line endings to CRLF; match the source
+    // structure against a normalized copy so the wiring assertions are
+    // platform-independent.
+    let normalized = include_str!("lib.rs").replace("\r\n", "\n");
+    let source = normalized.as_str();
+    let about_start = source
+        .find("fn about_to_wait")
+        .expect("about_to_wait definition");
+    let about = &source[about_start..];
+    let about_end = about
+        .find("\n}\n\n/// Chrome deadline hooks")
+        .expect("about_to_wait end");
+    let about = &about[..about_end];
+    assert!(
+        about.contains("bounded surface-retry deadline"),
+        "Windows wait comment must mention the bounded surface-retry deadline"
+    );
+    assert!(
+        about.contains("apply_due_chrome_wake(") && about.contains("&mut redraw_needed"),
+        "about_to_wait must consume due surface retries into redraw_needed"
+    );
+    assert!(
+        about.contains("chrome_wait_deadline(") && about.contains("self.chrome.as_ref()"),
+        "Windows about_to_wait must derive its deadline from the chrome wake deadlines"
+    );
+    assert!(
+        about.contains("ControlFlow::WaitUntil(deadline)"),
+        "Windows about_to_wait must apply the computed WaitUntil deadline"
+    );
+    assert!(
+        about.contains("chrome_keepalive_due(now)")
+            && about.contains("should_request_windows_redraw(redraw_needed, chrome_keepalive_due)"),
+        "Windows about_to_wait must request idle keepalive redraws"
+    );
+
+    let helpers_start = source
+        .find("fn apply_due_chrome_wake")
+        .expect("apply_due_chrome_wake helper");
+    let helpers_end = source
+        .find("fn note_due_chrome_redraw")
+        .expect("note_due_chrome_redraw helper");
+    let helpers = &source[helpers_start..helpers_end];
+    for needle in [
+        "chrome.take_due_repaint_wake(now)",
+        "chrome.take_due_surface_retry_wake(now)",
+        "note_due_chrome_redraw(redraw_needed, repaint_due, surface_retry_due)",
+        "chrome.next_repaint_wake_deadline()",
+        "chrome.next_surface_retry_wake_deadline()",
+        "chrome.next_keepalive_wake_deadline()",
+        "next_loop_deadline(",
+    ] {
+        assert!(
+            helpers.contains(needle),
+            "chrome wake helpers missing wiring {needle:?}"
+        );
+    }
 }
 
 #[test]
