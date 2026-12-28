@@ -1422,7 +1422,7 @@ fn windows_native_chrome_runtime_check_docs_couple_to_release() {
 
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!(
-        "| Windows native chrome surface recovery (source-level) | v{version} |"
+        "| Windows native chrome WARP fix and surface recovery | v{version} |"
     )));
     assert!(roadmap.contains("windows-native-chrome-runtime-check.md"));
     assert!(roadmap.contains("row 8 Windows runtime PASS"));
