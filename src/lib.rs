@@ -1702,12 +1702,10 @@ impl KasumiBrowserHandler {
             preferences.adblock_enabled,
             preferences.idle_timeout_minutes,
             preferences.workspace_storage_default.label(),
-            if preferences.web_risk_api_key.is_empty()
-                && preferences.web_risk_proxy.is_empty()
-            {
-                "local-only"
-            } else {
+            if preferences.web_risk_config().remote_enabled() {
                 "configured"
+            } else {
+                "local-only"
             }
         );
 

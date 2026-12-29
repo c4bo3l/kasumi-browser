@@ -5458,6 +5458,9 @@ impl TabManager {
                 .values()
                 .any(|pending| pending.tab_id == tab_id)
             {
+                if let Some(check) = self.pending_navigation_checks.get_mut(&tab_id) {
+                    check.deadline = now + Duration::from_millis(750);
+                }
                 continue;
             }
             let Some(check) = self.pending_navigation_checks.get(&tab_id).cloned() else {
@@ -6437,6 +6440,7 @@ impl TabManager {
         if self.interstitial_by_tab.remove(&tab_id).is_none() {
             return;
         }
+        self.cancel_pending_reputation_for_tab(tab_id);
         let previous = self.interstitial_return_targets.remove(&tab_id);
         self.pending_navigation_returns.remove(&tab_id);
         let target = previous
@@ -7335,7 +7339,9 @@ impl TabManager {
                     // about:blank/address update or record history.
                     return;
                 }
-                self.pending_navigation_returns.remove(&tab_id);
+                if !is_blank_navigation_url(&url) {
+                    self.pending_navigation_returns.remove(&tab_id);
+                }
                 self.find_auth.remove(&tab_id);
                 self.discard_media_permissions_for_tab(tab_id);
                 let committed_initial = !is_blank_navigation_url(&url)
@@ -7625,6 +7631,7 @@ impl TabManager {
                 } else {
                     pending.callback.allow();
                     self.pending_navigation_returns.remove(&tab_id);
+                    self.pending_navigation_checks.remove(&tab_id);
                 }
             }
             BrowserEvent::ThreatFeedReloaded { count, error } => {
@@ -7817,6 +7824,7 @@ impl TabManager {
                     return;
                 }
                 self.pending_navigation_checks.remove(&tab_id);
+                self.cancel_pending_reputation_for_tab(tab_id);
                 self.discard_media_permissions_for_tab(tab_id);
                 self.release_print_resources_for_tab(tab_id);
                 let mut respawn_active: Option<(u64, String)> = None;
@@ -9030,6 +9038,7 @@ impl TabManager {
             }
             UiAction::Stop { tab_id } => {
                 self.cancel_pending_reputation_for_tab(tab_id);
+                self.pending_navigation_checks.remove(&tab_id);
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     if let Some(ref browser) = tab.browser {
                         browser.stop_load();

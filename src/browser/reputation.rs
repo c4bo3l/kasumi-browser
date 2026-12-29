@@ -96,6 +96,7 @@ impl WebRiskConfig {
         self.proxy = normalize_web_risk_proxy(&self.proxy);
         if !raw_proxy.trim().is_empty() && self.proxy.is_empty() {
             tracing::warn!("Ignoring invalid Web Risk proxy configuration; using local feeds only");
+            self.api_key.clear();
         }
         // Never transmit a user-supplied API key (or trust a verdict) over a
         // cleartext non-loopback endpoint. An API key requires HTTPS; keyless
@@ -436,8 +437,10 @@ pub fn parse_feed_text(text: &str, source: &str) -> Vec<ThreatFeedEntry> {
 
 fn parse_feed_line(line: &str, source: &str) -> Vec<ThreatFeedEntry> {
     let mut entries = Vec::new();
-    if line.starts_with("||") {
-        let body = line.trim_start_matches("||");
+    if let Some(body) = line.strip_prefix("||") {
+        if body.starts_with('|') {
+            return entries;
+        }
         let host = body.strip_suffix('^').unwrap_or(body).trim();
         // Only host-scoped `||host^` entries are supported. Path/option rules
         // are ignored rather than widening into a whole-domain block.
@@ -609,6 +612,7 @@ impl CurlRemoteLookup {
     /// stdout/stderr are also read through bounded buffers below.
     pub fn arguments(&self) -> Vec<String> {
         vec![
+            "--disable".to_string(),
             "--silent".to_string(),
             "--show-error".to_string(),
             "--fail".to_string(),
@@ -693,6 +697,7 @@ impl CurlRemoteLookup {
         let stdin_config = self.config_stdin(config, hash_prefix)?;
         let mut child = Command::new(&self.program)
             .args(self.arguments())
+            .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

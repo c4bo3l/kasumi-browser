@@ -609,6 +609,13 @@ impl BrowserPreferences {
         };
         self.web_risk_api_key = normalize_web_risk_api_key(&self.web_risk_api_key);
         self.web_risk_proxy = normalize_web_risk_proxy(&self.web_risk_proxy);
+        let reputation = crate::browser::reputation::WebRiskConfig {
+            api_key: std::mem::take(&mut self.web_risk_api_key),
+            proxy: std::mem::take(&mut self.web_risk_proxy),
+        }
+        .normalized();
+        self.web_risk_api_key = reputation.api_key;
+        self.web_risk_proxy = reputation.proxy;
         self
     }
 

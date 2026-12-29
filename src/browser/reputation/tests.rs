@@ -181,11 +181,25 @@ fn insecure_web_risk_proxy_configuration_fails_closed_to_local_feeds() {
     let insecure_key_loopback =
         WebRiskConfig::new("user-secret-key", "http://127.0.0.1:8080/hashes:search");
     assert!(!insecure_key_loopback.remote_enabled());
+    let malformed_with_key = WebRiskConfig::new("user-secret-key", "not a url");
+    assert!(!malformed_with_key.remote_enabled());
+    assert!(malformed_with_key.api_key.is_empty());
+    assert!(malformed_with_key.proxy.is_empty());
     let secure = WebRiskConfig::new(
         "user-secret-key",
         "https://proxy.example.test/hashes:search",
     );
     assert!(secure.remote_enabled());
+}
+
+#[test]
+fn curl_uses_fixed_absolute_program_and_ignores_ambient_config() {
+    let program = super::default_curl_program();
+    assert!(std::path::Path::new(&program).is_absolute());
+    assert_ne!(program, "curl");
+    let lookup = CurlRemoteLookup::new(Duration::from_secs(5));
+    let args = lookup.arguments();
+    assert_eq!(args.first().map(String::as_str), Some("--disable"));
 }
 
 #[test]
@@ -843,7 +857,7 @@ fn curl_lookup_is_interruptible_by_cancellation_flag() {
     use std::os::unix::fs::PermissionsExt;
     let dir = crate::config::create_private_temp_dir("kasumi-slow-curl").expect("temp dir");
     let script = dir.join("slow-curl-fixture.sh");
-    std::fs::write(&script, b"#!/bin/sh\nexec sleep 30\n").expect("write script");
+    std::fs::write(&script, b"#!/bin/sh\nexec /bin/sleep 30\n").expect("write script");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
         .expect("chmod script");
     let lookup = CurlRemoteLookup::with_program(

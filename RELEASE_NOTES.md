@@ -34,7 +34,7 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 - `cargo test --lib --offline config::tests` — 24 passed, 0 failed (Web Risk preference defaults/normalization/bounds/validators/secret-safe Debug/legacy JSON/proxy-only).
 - `cargo test --lib --offline ui::chrome::tests` — 153 passed, 0 failed (interstitial modal/sanitize/opaque card/Escape dismissal, Settings privacy fields/password mask/partial-proxy draft preservation/reload action mapping/render, redacted ChromeState Debug).
 - `cargo check --all-targets --offline` — passed with no warnings.
-- `cargo test --all-targets --offline` — 774 lib tests and 39 bundle tests passed, 0 failed (63 new lib tests plus 1 new docs/roadmap coupling bundle test).
+- `cargo test --all-targets --offline` — 775 lib tests and 39 bundle tests passed, 0 failed (64 new lib tests plus 1 new docs/roadmap coupling bundle test).
 - Version consistency check from `.github/workflows/pr.yml` at `0.28.0` — passed (`Cargo.toml`, `AGENTS.md`, `README.md`, `RELEASE_NOTES.md`, installer default, `Cargo.lock`, and release-line docs all match).
 - Manual live-CEF/runtime checks (main-frame interception, native interstitial visible instead of `about:blank`, feed reload/startup persistence, optional real hashed-prefix lookup, `kasumi-reputation` thread/UI pump observation, Settings interaction) remain explicitly unrun/owner-required in [docs/verification/url-reputation-runtime-check.md](docs/verification/url-reputation-runtime-check.md); automated tests are source-level evidence only and no PASS claim is recorded for live runtime behavior.
 
