@@ -3732,6 +3732,7 @@ impl ChromeRenderer {
             ConnectionSecurity::Https {
                 tls_version,
                 certificate_valid,
+                mixed_content,
             } => {
                 let tls = match tls_version {
                     TlsVersion::Tls13 => "TLS 1.3",
@@ -3744,7 +3745,14 @@ impl ChromeRenderer {
                 } else {
                     "certificate error"
                 };
-                format!("HTTPS · {tls} · {certificate}")
+                let base = format!("HTTPS · {tls} · {certificate}");
+                match mixed_content {
+                    crate::events::MixedContent::None => base,
+                    crate::events::MixedContent::Displayed => {
+                        format!("{base} · displayed insecure content")
+                    }
+                    crate::events::MixedContent::Ran => format!("{base} · ran insecure content"),
+                }
             }
             ConnectionSecurity::Http => "Not secure · HTTP".to_string(),
             ConnectionSecurity::Unknown => "Connection security unknown".to_string(),

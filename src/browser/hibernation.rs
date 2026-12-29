@@ -8,7 +8,9 @@
 
 #![allow(dead_code)]
 
-mod banking;
+pub(crate) mod banking;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod workspace_state;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -29,6 +31,10 @@ use cef::{
 use crossbeam_channel::{Receiver, Sender};
 use sysinfo::{ProcessesToUpdate, System};
 
+use self::banking::{
+    is_https_navigation_url, normalize_banking_https_target, normalize_banking_spawn_url,
+    retarget_pending_http_target, MAX_BANKING_HTTPS_UPGRADE_ATTEMPTS,
+};
 use crate::browser::favicon::create_favicon_download_callback;
 use crate::browser::find;
 use crate::browser::parallel_download::{
@@ -393,9 +399,15 @@ pub fn next_navigation_retry_delay(attempt: usize) -> Option<Duration> {
     INITIAL_NAVIGATION_RETRY_DELAYS.get(attempt).copied()
 }
 
-/// Maximum consecutive Banking HTTPS upgrades allowed for one tab without an
-/// HTTPS commit. The next upgrade is ignored with a Banking error toast.
-const MAX_BANKING_HTTPS_UPGRADE_ATTEMPTS: u32 = 3;
+/// Return a refreshed security snapshot only when the observed CEF status is
+/// known and differs from the stored one, so periodic content-status refresh
+/// cannot blank a valid lock on a missing/transient SSL summary.
+fn refreshed_connection_security(
+    current: ConnectionSecurity,
+    observed: ConnectionSecurity,
+) -> Option<ConnectionSecurity> {
+    (observed != ConnectionSecurity::Unknown && observed != current).then_some(observed)
+}
 
 /// Why a browser spawn was queued. Active-only spawns come from focusing a tab;
 /// background spawns come from middle-clicking a link and must load even while
@@ -1038,6 +1050,9 @@ pub struct TabManager {
     // Incremented only for accepted Banking upgrades; reset on a committed
     // HTTPS AddressChange and removed on close, shutdown, or Bank removal.
     banking_https_attempts: HashMap<u64, u32>,
+    // Banking tabs that already showed the certificate-error toast for their
+    // current navigation; cleared when a new navigation starts or commits.
+    banking_certificate_error_toast_tabs: HashSet<u64>,
     // Test-only live main-frame seam and recorded HTTPS frame loads for the
     // Banking upgrade path when no CEF browser can be constructed.
     #[cfg(test)]
@@ -1224,61 +1239,6 @@ fn merge_print_defaults(previous: &PrintOptions, defaults: &PrintOptions) -> Pri
         landscape: defaults.landscape,
         color: defaults.color,
         selection_only: false,
-    }
-}
-
-/// Retarget a pending navigation watchdog only when its plain-HTTP target
-/// upgrades to the accepted HTTPS URL. HTTPS or mismatched targets stay
-/// unchanged.
-fn retarget_pending_http_target(target_url: &mut String, accepted_https_url: &str) -> bool {
-    if adblocker::upgrade_http_to_https(target_url).as_deref() == Some(accepted_https_url) {
-        *target_url = accepted_https_url.to_string();
-        true
-    } else {
-        false
-    }
-}
-
-/// Validate and normalize a Banking HTTPS upgrade target. Non-HTTPS or
-/// unparseable targets are rejected.
-fn normalize_banking_https_target(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw.trim()).ok()?;
-    (parsed.scheme() == "https").then(|| parsed.to_string())
-}
-
-/// True for a parseable HTTPS URL. Used to confirm committed Banking
-/// navigations before resetting the consecutive-upgrade attempt count.
-fn is_https_navigation_url(raw: &str) -> bool {
-    url::Url::parse(raw.trim()).is_ok_and(|parsed| parsed.scheme() == "https")
-}
-
-/// Normalize a Banking browser-spawn target through the same fail-closed
-/// classifier used for live navigations. Applies only to Banking spawns;
-/// normal-workspace spawns never call this helper.
-fn normalize_banking_spawn_url(raw: &str) -> Result<String, String> {
-    match adblocker::banking_navigation_action(true, true, Some(("GET", raw))) {
-        adblocker::BankingNavigationAction::Continue => {
-            let trimmed = raw.trim();
-            if trimmed.eq_ignore_ascii_case("about:blank") {
-                return Ok("about:blank".to_string());
-            }
-            const VIEW_SOURCE_PREFIX: &str = "view-source:";
-            if trimmed
-                .get(..VIEW_SOURCE_PREFIX.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(VIEW_SOURCE_PREFIX))
-            {
-                let inner = trimmed[VIEW_SOURCE_PREFIX.len()..].trim();
-                let parsed = url::Url::parse(inner).map_err(|_| {
-                    "Banking blocked a malformed view-source navigation".to_string()
-                })?;
-                return Ok(format!("view-source:{parsed}"));
-            }
-            let parsed = url::Url::parse(trimmed)
-                .map_err(|_| "Banking blocked a navigation with a malformed URL".to_string())?;
-            Ok(parsed.to_string())
-        }
-        adblocker::BankingNavigationAction::Upgrade(normalized) => Ok(normalized),
-        adblocker::BankingNavigationAction::Block(reason) => Err(reason),
     }
 }
 
@@ -1565,6 +1525,7 @@ impl TabManager {
             bank_site_permissions: BTreeMap::new(),
             bank_toasts: VecDeque::new(),
             banking_https_attempts: HashMap::new(),
+            banking_certificate_error_toast_tabs: HashSet::new(),
             #[cfg(test)]
             banking_upgrade_frame_seam: HashSet::new(),
             #[cfg(test)]
@@ -3433,11 +3394,18 @@ impl TabManager {
             self.normal_workspace_fallback()
         };
         let index = restore_insert_index(closed.index, self.tabs.len());
+        let logged_url = if Self::is_bank_workspace(workspace_id)
+            || Self::is_bank_workspace(closed.workspace_id)
+        {
+            banking::banking_log_target(&closed.url)
+        } else {
+            closed.url.clone()
+        };
         tracing::info!(
             "Re-opening closed tab at {} in workspace {}: {}",
             index,
             workspace_id,
-            closed.url
+            logged_url
         );
         self.insert_tab_in_workspace(
             Some(closed.url),
@@ -3692,6 +3660,7 @@ impl TabManager {
         self.pending_browser_spawns.clear();
         self.pending_navigation_checks.clear();
         self.banking_https_attempts.clear();
+        self.banking_certificate_error_toast_tabs.clear();
         // Capture every tab's bucket before clearing the live tracking map so
         // pending-close accounting keeps isolated/Banking cleanup deferred until
         // CEF actually delivers on_before_close.
@@ -4117,6 +4086,7 @@ impl TabManager {
         self.tab_browser_generations.remove(&id);
         self.pending_find_on_wake.remove(&id);
         self.banking_https_attempts.remove(&id);
+        self.banking_certificate_error_toast_tabs.remove(&id);
         self.display_picker_last_enumeration.remove(&id);
         self.tab_bridge_tokens.remove(&id);
         self.address_event_sequences.remove(&id);
@@ -4551,9 +4521,12 @@ impl TabManager {
             return;
         }
         // Count only after the Bank guard, cap check, and accepted HTTPS
-        // target validation all pass.
+        // target validation all pass. An accepted upgrade starts a new
+        // navigation, so the per-navigation certificate-error toast marker
+        // resets with it.
         self.banking_https_attempts
             .insert(tab_id, attempts.saturating_add(1));
+        self.banking_certificate_error_toast_tabs.remove(&tab_id);
         if has_live_frame {
             // Retarget the initial-navigation watchdog only when its HTTP
             // target upgrades to the accepted HTTPS URL.
@@ -4565,9 +4538,7 @@ impl TabManager {
                 tab.url = accepted_url.clone();
             }
             if self.load_banking_upgrade_url(tab_id, &accepted_url) {
-                tracing::info!(
-                    "Banking upgraded plain-HTTP navigation for tab {tab_id} to {accepted_url}"
-                );
+                banking::log_banking_navigation_upgraded(tab_id, &accepted_url);
             }
             return;
         }
@@ -4630,8 +4601,11 @@ impl TabManager {
         } else {
             BrowserSpawnMode::Background
         };
+        let recovered_target = banking::redact_banking_url(&recovered_url);
         tracing::warn!(
-            "Recovering missing Banking browser/main frame for tab {tab_id}; queueing HTTPS spawn ({recovered_url}, {mode:?})"
+            "Recovering missing Banking browser/main frame for tab {tab_id}: scheme={} host={} reason=missing-browser-or-main-frame",
+            recovered_target.scheme,
+            recovered_target.host
         );
         self.queue_browser_spawn(tab_id, recovered_url, mode);
     }
@@ -4666,7 +4640,20 @@ impl TabManager {
             *pending_mode = mode;
             return;
         }
-        tracing::info!("Queued {mode:?} browser spawn for tab {tab_id} ({url})");
+        let is_bank = self.bank_tab_ids.contains(&tab_id)
+            || self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .is_some_and(|tab| Self::is_bank_workspace(tab.workspace_id));
+        if is_bank {
+            tracing::info!(
+                "Queued {mode:?} browser spawn for tab {tab_id}: {}",
+                banking::banking_log_target(&url)
+            );
+        } else {
+            tracing::info!("Queued {mode:?} browser spawn for tab {tab_id} ({url})");
+        }
         self.pending_browser_spawns.push_back((tab_id, url, mode));
     }
 
@@ -4707,7 +4694,8 @@ impl TabManager {
                     Ok(normalized) => {
                         if normalized != url {
                             tracing::info!(
-                                "Normalizing Banking spawn URL for tab {tab_id} from {url} to {normalized}"
+                                "Normalizing Banking spawn URL for tab {tab_id}: {}",
+                                banking::banking_log_target(&normalized)
                             );
                             if let Some(check) = self.pending_navigation_checks.get_mut(&tab_id) {
                                 retarget_pending_http_target(&mut check.target_url, &normalized);
@@ -4803,8 +4791,14 @@ impl TabManager {
                 continue;
             };
             let current_url = CefString::from(&frame.url()).to_string();
+            let is_bank = Self::is_bank_workspace(tab.workspace_id);
+            let logged_current = if is_bank {
+                banking::banking_log_target(&current_url)
+            } else {
+                current_url.clone()
+            };
             if !needs_initial_navigation(&current_url, &check.target_url) {
-                tracing::info!("Initial navigation committed for tab {tab_id}: {current_url}");
+                tracing::info!("Initial navigation committed for tab {tab_id}: {logged_current}");
                 self.pending_navigation_checks.remove(&tab_id);
                 continue;
             }
@@ -4812,7 +4806,7 @@ impl TabManager {
             let target = CefString::from(check.target_url.as_str());
             frame.load_url(Some(&target));
             tracing::warn!(
-                "Reissued initial navigation for tab {tab_id} (attempt {}, frame was '{current_url}')",
+                "Reissued initial navigation for tab {tab_id} (attempt {}, frame was '{logged_current}')",
                 check.attempt + 1
             );
 
@@ -4889,7 +4883,10 @@ impl TabManager {
                 tab.url = normalized.to_string();
             }
             self.set_top_frame_url(tab_id, normalized);
-            tracing::info!("Normalizing Banking spawn URL for tab {tab_id} to {normalized}");
+            tracing::info!(
+                "Normalizing Banking spawn URL for tab {tab_id}: {}",
+                banking::banking_log_target(normalized)
+            );
         }
         let mut context = if bucket == ContextBucket::Bank {
             match self.acquire_bank_context(Instant::now()) {
@@ -5013,10 +5010,15 @@ impl TabManager {
                 self.bank_spawn_tabs.insert(tab_id);
                 self.bank_pending_creates = self.bank_pending_creates.saturating_add(1);
             }
+            let logged_url = if bucket == ContextBucket::Bank {
+                banking::banking_log_target(url)
+            } else {
+                url.to_string()
+            };
             tracing::info!(
                 "Spawned browser for tab {} (url: {}, generation: {})",
                 tab_id,
-                url,
+                logged_url,
                 generation
             );
         } else {
@@ -6343,8 +6345,19 @@ impl TabManager {
                 let committed_initial = !is_blank_navigation_url(&url)
                     && self.pending_navigation_checks.remove(&tab_id).is_some();
                 if committed_initial {
-                    tracing::info!("Initial navigation committed for tab {tab_id}: {url}");
+                    let is_bank = self
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == tab_id)
+                        .is_some_and(|tab| Self::is_bank_workspace(tab.workspace_id));
+                    let logged_url = if is_bank {
+                        banking::banking_log_target(&url)
+                    } else {
+                        url.clone()
+                    };
+                    tracing::info!("Initial navigation committed for tab {tab_id}: {logged_url}");
                 }
+                self.banking_certificate_error_toast_tabs.remove(&tab_id);
                 let ephemeral = self.is_ephemeral_tab(tab_id);
                 if let Some((pending_url, pending_title)) =
                     self.pending_history_titles.remove(&tab_id)
@@ -6396,6 +6409,9 @@ impl TabManager {
                 can_go_back,
                 can_go_forward,
             } => {
+                if is_loading {
+                    self.banking_certificate_error_toast_tabs.remove(&tab_id);
+                }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.is_loading = is_loading;
                     tab.can_go_back = can_go_back;
@@ -6442,12 +6458,23 @@ impl TabManager {
                 url,
                 reason,
             } => {
-                tracing::warn!(
-                    "Banking connection blocked for tab {} ({}): {}",
-                    tab_id,
-                    url,
-                    reason
-                );
+                banking::log_banking_navigation_blocked(tab_id, &url, &reason);
+                let tab_workspace = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .map(|tab| tab.workspace_id);
+                if banking::is_certificate_error_reason(&reason) {
+                    // Certificate-error toasts stay scoped to the active
+                    // Banking workspace and to one toast per navigation.
+                    let is_bank = tab_workspace.is_some_and(Self::is_bank_workspace);
+                    if !is_bank || tab_workspace != Some(self.active_workspace_id) {
+                        return;
+                    }
+                    if !self.banking_certificate_error_toast_tabs.insert(tab_id) {
+                        return;
+                    }
+                }
                 self.queue_bank_toast(ToastKind::Error, "Banking", reason);
             }
             BrowserEvent::RequestBlocked { tab_id } => {
@@ -6836,10 +6863,20 @@ impl TabManager {
                     return;
                 }
 
+                let logged_url = if self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .is_some_and(|tab| Self::is_bank_workspace(tab.workspace_id))
+                {
+                    banking::banking_log_target(&url)
+                } else {
+                    url.clone()
+                };
                 tracing::info!(
                     "Using favicon for tab {} from {} ({}x{})",
                     tab_id,
-                    url,
+                    logged_url,
                     width,
                     height
                 );
@@ -8197,6 +8234,31 @@ impl TabManager {
     /// Watchdog tick: checks RAM pressure and tab idle durations. Returns
     /// `true` only when visible chrome state (RAM readout, downloads, tab
     /// hibernation, or a spawned browser) actually changed.
+    /// Re-read the active tab's visible CEF SSL status once per watchdog tick
+    /// so late-reported mixed-content state refreshes the tooltip without
+    /// requiring another navigation or address change.
+    fn refresh_active_connection_security(&mut self) -> bool {
+        let Some(active_id) = self.active_tab_id else {
+            return false;
+        };
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == active_id) else {
+            return false;
+        };
+        if tab.state == TabState::Hibernated {
+            return false;
+        }
+        let Some(browser) = tab.browser.as_mut() else {
+            return false;
+        };
+        let observed = client::connection_security_from_browser(Some(browser));
+        let Some(refreshed) = refreshed_connection_security(tab.connection_security, observed)
+        else {
+            return false;
+        };
+        tab.connection_security = refreshed;
+        true
+    }
+
     pub fn tick(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;
@@ -8310,6 +8372,10 @@ impl TabManager {
             return changed;
         }
         self.last_tick = now;
+
+        if self.refresh_active_connection_security() {
+            changed = true;
+        }
 
         // Persist coalesced title/address work at most once per watchdog tick.
         if self.flush_pending_history_titles() {

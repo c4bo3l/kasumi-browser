@@ -1,10 +1,335 @@
-//! Banking workspace lifecycle and cleanup state machine for `TabManager`.
+//! Banking workspace lifecycle, connection policy, privacy, and cleanup state
+//! machine for `TabManager`.
 //!
-//! Owns the dedicated Banking request context state, credential lock-down
+//! Owns the Banking connection decision policy (navigation classifier,
+//! upgrade/spawn normalization, certificate-error scope, redacted logging) as
+//! well as the dedicated request context state, credential lock-down
 //! readiness, browser/download tracking, asynchronous cleanup coordinator
 //! driver, failure reporting, and Banking workspace open/close helpers.
 
 use super::*;
+
+/// Maximum consecutive Banking plain-HTTP -> HTTPS upgrade attempts per tab.
+pub(crate) const MAX_BANKING_HTTPS_UPGRADE_ATTEMPTS: u32 = 3;
+
+const VIEW_SOURCE_PREFIX: &str = "view-source:";
+
+/// Decision for a main-frame navigation observed by the Banking connection
+/// gate. Only Banking main-frame navigations are gated; every other
+/// navigation continues unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BankingNavigationAction {
+    Continue,
+    Upgrade(String),
+    Block(String),
+}
+
+fn strip_view_source_prefix(raw: &str) -> Option<&str> {
+    raw.get(..VIEW_SOURCE_PREFIX.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(VIEW_SOURCE_PREFIX))
+        .map(|_| raw[VIEW_SOURCE_PREFIX.len()..].trim())
+}
+
+/// Upgrade a plain-HTTP URL to HTTPS. Returns `None` for non-HTTP or
+/// unparseable URLs.
+pub(crate) fn upgrade_http_to_https(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let mut parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    parsed.set_scheme("https").ok()?;
+    if parsed.port() == Some(80) {
+        let _ = parsed.set_port(None);
+    }
+    Some(parsed.to_string())
+}
+
+/// Treat an absent CEF frame as the main frame so a missing frame can never
+/// bypass the Banking connection gate.
+pub(crate) fn banking_frame_is_main(observed_main_frame: Option<bool>) -> bool {
+    observed_main_frame.unwrap_or(true)
+}
+
+/// Resolve the Banking navigation action for a main-frame request. `request`
+/// carries the CEF HTTP method and URL; `None` models a missing CEF request
+/// and fails closed. Every non-Banking or non-main-frame navigation continues
+/// unchanged without a Banking event.
+pub(crate) fn banking_navigation_action(
+    is_bank: bool,
+    is_main_frame: bool,
+    request: Option<(&str, &str)>,
+) -> BankingNavigationAction {
+    if !is_bank || !is_main_frame {
+        return BankingNavigationAction::Continue;
+    }
+    let Some((method, raw_url)) = request else {
+        return BankingNavigationAction::Block(
+            "Banking blocked a navigation with a missing request".to_string(),
+        );
+    };
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return BankingNavigationAction::Block(
+            "Banking blocked a navigation with an empty URL".to_string(),
+        );
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return BankingNavigationAction::Continue;
+    }
+    if let Some(inner) = strip_view_source_prefix(trimmed) {
+        let Ok(source) = url::Url::parse(inner) else {
+            return BankingNavigationAction::Block(
+                "Banking blocked a malformed view-source navigation".to_string(),
+            );
+        };
+        return match source.scheme() {
+            "https" => BankingNavigationAction::Continue,
+            "http" => BankingNavigationAction::Block(
+                "Banking blocked a plain-HTTP view-source navigation".to_string(),
+            ),
+            _ => BankingNavigationAction::Block(
+                "Banking blocked a view-source navigation to an unapproved scheme".to_string(),
+            ),
+        };
+    }
+    match url::Url::parse(trimmed) {
+        Ok(parsed) => match parsed.scheme() {
+            "http" => {
+                if method.trim() != "GET" {
+                    BankingNavigationAction::Block(
+                        "Banking blocked a non-GET plain-HTTP navigation".to_string(),
+                    )
+                } else {
+                    match upgrade_http_to_https(trimmed) {
+                        Some(url) => BankingNavigationAction::Upgrade(url),
+                        None => BankingNavigationAction::Block(
+                            "Banking blocked a malformed plain-HTTP navigation".to_string(),
+                        ),
+                    }
+                }
+            }
+            "https" => BankingNavigationAction::Continue,
+            "chrome-devtools" | "devtools" => BankingNavigationAction::Continue,
+            scheme => BankingNavigationAction::Block(format!(
+                "Banking blocked a navigation with an unapproved scheme ({scheme})"
+            )),
+        },
+        Err(_) => {
+            if trimmed
+                .get(.."http:".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http:"))
+            {
+                BankingNavigationAction::Block(
+                    "Banking blocked a malformed plain-HTTP navigation".to_string(),
+                )
+            } else {
+                BankingNavigationAction::Block(
+                    "Banking blocked a navigation with a malformed URL".to_string(),
+                )
+            }
+        }
+    }
+}
+
+/// Convert the classifier decision into CEF's `on_before_browse` return code
+/// and the optional native event. Normal-tab and non-main-frame requests
+/// return Continue with no event.
+pub(crate) fn banking_navigation_outcome(
+    is_bank: bool,
+    is_main_frame: bool,
+    tab_id: u64,
+    request: Option<(&str, &str)>,
+) -> (i32, Option<BrowserEvent>) {
+    match banking_navigation_action(is_bank, is_main_frame, request) {
+        BankingNavigationAction::Continue => (0, None),
+        BankingNavigationAction::Upgrade(url) => {
+            (1, Some(BrowserEvent::BankingHttpsUpgrade { tab_id, url }))
+        }
+        BankingNavigationAction::Block(reason) => {
+            let url = request.map(|(_, url)| url.to_string()).unwrap_or_default();
+            (
+                1,
+                Some(BrowserEvent::BankingConnectionBlocked {
+                    tab_id,
+                    url,
+                    reason,
+                }),
+            )
+        }
+    }
+}
+
+pub(crate) fn certificate_error_reason(cert_error: cef::Errorcode) -> String {
+    format!("Banking blocked an insecure connection ({cert_error:?})")
+}
+
+pub(crate) fn is_certificate_error_reason(reason: &str) -> bool {
+    reason.starts_with("Banking blocked an insecure connection")
+}
+
+/// Return the native event for a Banking main-frame certificate error, or
+/// `None` outside Banking/non-main-frame scopes so normal certificate handling
+/// stays unchanged and subresource errors never show a top-level toast.
+pub(crate) fn certificate_error_event(
+    is_bank: bool,
+    is_main_frame: bool,
+    tab_id: u64,
+    request_url: &str,
+    reason: &str,
+) -> Option<BrowserEvent> {
+    (is_bank && is_main_frame).then(|| BrowserEvent::BankingConnectionBlocked {
+        tab_id,
+        url: request_url.to_string(),
+        reason: reason.to_string(),
+    })
+}
+
+/// Retarget a pending navigation watchdog only when its plain-HTTP target
+/// upgrades to the accepted HTTPS URL. HTTPS or mismatched targets stay
+/// unchanged.
+pub(crate) fn retarget_pending_http_target(
+    target_url: &mut String,
+    accepted_https_url: &str,
+) -> bool {
+    if upgrade_http_to_https(target_url).as_deref() == Some(accepted_https_url) {
+        *target_url = accepted_https_url.to_string();
+        true
+    } else {
+        false
+    }
+}
+
+/// Validate and normalize a Banking HTTPS upgrade target. Non-HTTPS or
+/// unparseable targets are rejected.
+pub(crate) fn normalize_banking_https_target(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    (parsed.scheme() == "https").then(|| parsed.to_string())
+}
+
+/// True for a parseable HTTPS URL. Used to confirm committed Banking
+/// navigations before resetting the consecutive-upgrade attempt count.
+pub(crate) fn is_https_navigation_url(raw: &str) -> bool {
+    url::Url::parse(raw.trim()).is_ok_and(|parsed| parsed.scheme() == "https")
+}
+
+/// Normalize a Banking browser-spawn target through the same fail-closed
+/// classifier used for live navigations. Applies only to Banking spawns;
+/// normal-workspace spawns never call this helper.
+pub(crate) fn normalize_banking_spawn_url(raw: &str) -> Result<String, String> {
+    match banking_navigation_action(true, true, Some(("GET", raw))) {
+        BankingNavigationAction::Continue => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("about:blank") {
+                return Ok("about:blank".to_string());
+            }
+            if let Some(inner) = strip_view_source_prefix(trimmed) {
+                let parsed = url::Url::parse(inner).map_err(|_| {
+                    "Banking blocked a malformed view-source navigation".to_string()
+                })?;
+                return Ok(format!("view-source:{parsed}"));
+            }
+            let parsed = url::Url::parse(trimmed)
+                .map_err(|_| "Banking blocked a navigation with a malformed URL".to_string())?;
+            Ok(parsed.to_string())
+        }
+        BankingNavigationAction::Upgrade(normalized) => Ok(normalized),
+        BankingNavigationAction::Block(reason) => Err(reason),
+    }
+}
+
+/// A Banking URL reduced to the only parts safe to emit in logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BankingLogTarget {
+    pub(crate) scheme: String,
+    pub(crate) host: String,
+}
+
+impl BankingLogTarget {
+    pub(crate) fn describe(&self) -> String {
+        format!("scheme={} host={}", self.scheme, self.host)
+    }
+}
+
+const SAFE_LOG_SCHEMES: &[&str] = &[
+    "http",
+    "https",
+    "about",
+    "chrome",
+    "chrome-devtools",
+    "devtools",
+    "file",
+    "data",
+    "javascript",
+    "mailto",
+    "blob",
+    "view-source",
+    "ftp",
+];
+
+fn is_safe_log_scheme(scheme: &str) -> bool {
+    SAFE_LOG_SCHEMES.contains(&scheme)
+}
+
+/// Reduce any URL to scheme and host only, omitting path, query, fragment,
+/// port, and userinfo. Malformed or opaque credential-looking input yields at
+/// most a known safe scheme token and an empty host; arbitrary tokens are never
+/// echoed as a scheme.
+pub(crate) fn redact_banking_url(raw: &str) -> BankingLogTarget {
+    let trimmed = raw.trim();
+    let candidate = strip_view_source_prefix(trimmed).unwrap_or(trimmed);
+    if let Ok(parsed) = url::Url::parse(candidate) {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        if !host.is_empty() || is_safe_log_scheme(&scheme) {
+            return BankingLogTarget { scheme, host };
+        }
+        return BankingLogTarget {
+            scheme: "unknown".to_string(),
+            host: String::new(),
+        };
+    }
+    let scheme = trimmed
+        .split_once(':')
+        .map(|(prefix, _)| prefix.to_ascii_lowercase())
+        .filter(|prefix| {
+            prefix
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_alphabetic())
+                && prefix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+                && is_safe_log_scheme(prefix)
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    BankingLogTarget {
+        scheme,
+        host: String::new(),
+    }
+}
+
+pub(crate) fn banking_log_target(raw: &str) -> String {
+    redact_banking_url(raw).describe()
+}
+
+pub(crate) fn log_banking_navigation_blocked(tab_id: u64, url: &str, reason: &str) {
+    let target = redact_banking_url(url);
+    tracing::warn!(
+        "Banking connection blocked for tab {tab_id}: scheme={} host={} reason={reason}",
+        target.scheme,
+        target.host
+    );
+}
+
+pub(crate) fn log_banking_navigation_upgraded(tab_id: u64, accepted_url: &str) {
+    let target = redact_banking_url(accepted_url);
+    tracing::info!(
+        "Banking upgraded plain-HTTP navigation for tab {tab_id}: scheme={} host={} reason=plain-HTTP-to-HTTPS",
+        target.scheme,
+        target.host
+    );
+}
 
 /// Lifecycle state of the dedicated Banking request context. Creation and
 /// credential lock-down happen asynchronously on CEF's UI thread through
@@ -992,6 +1317,7 @@ impl TabManager {
             .retain(|workspace| !Self::is_bank_workspace(workspace.id));
         self.bank_site_permissions.clear();
         self.banking_https_attempts.clear();
+        self.banking_certificate_error_toast_tabs.clear();
         self.active_tab_by_workspace.remove(&Workspace::BANK_ID);
         self.recently_closed
             .retain(|closed| !Self::is_bank_workspace(closed.workspace_id));
@@ -1033,3 +1359,6 @@ impl TabManager {
         self.switch_workspace(Workspace::BANK_ID);
     }
 }
+
+#[cfg(test)]
+mod tests;

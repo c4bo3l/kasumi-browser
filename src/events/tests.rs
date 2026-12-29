@@ -1,7 +1,7 @@
 use super::{
     normalize_permission_origin, permission_prompt_result_for_decision, sanitize_chrome_text,
     BrowserEvent, BrowserEventSender, DownloadEngine, DownloadInfo, DownloadState, FindOptions,
-    MediaAccessPermissions,
+    MediaAccessPermissions, MixedContent,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -587,6 +587,7 @@ fn coalesced_drain_orders_latest_status_with_address_and_title() {
     let https_13 = ConnectionSecurity::Https {
         tls_version: TlsVersion::Tls13,
         certificate_valid: true,
+        mixed_content: MixedContent::None,
     };
     sender
         .send(BrowserEvent::ConnectionStatusChange {
@@ -599,6 +600,7 @@ fn coalesced_drain_orders_latest_status_with_address_and_title() {
     let https_12 = ConnectionSecurity::Https {
         tls_version: TlsVersion::Tls12,
         certificate_valid: true,
+        mixed_content: MixedContent::None,
     };
     sender
         .send(BrowserEvent::ConnectionStatusChange {
@@ -663,6 +665,7 @@ fn status_coalescing_prefers_newer_generation_then_sequence() {
             status: ConnectionSecurity::Https {
                 tls_version: super::TlsVersion::Tls13,
                 certificate_valid: true,
+                mixed_content: MixedContent::None,
             },
             generation: 1,
             sequence: 99,
@@ -694,6 +697,7 @@ fn status_coalescing_prefers_newer_generation_then_sequence() {
             status: ConnectionSecurity::Https {
                 tls_version: super::TlsVersion::Tls12,
                 certificate_valid: false,
+                mixed_content: MixedContent::None,
             },
             generation: 2,
             sequence: 6,
@@ -707,6 +711,7 @@ fn status_coalescing_prefers_newer_generation_then_sequence() {
             status: ConnectionSecurity::Https {
                 tls_version: super::TlsVersion::Tls12,
                 certificate_valid: false,
+                mixed_content: MixedContent::None,
             },
             generation: 2,
             sequence: 6,

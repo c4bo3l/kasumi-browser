@@ -29,6 +29,15 @@ pub enum TlsVersion {
     Other,
 }
 
+/// Insecure mixed content reported by CEF for an HTTPS page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MixedContent {
+    #[default]
+    None,
+    Displayed,
+    Ran,
+}
+
 /// Connection security snapshot shown by native chrome for the active page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConnectionSecurity {
@@ -38,6 +47,7 @@ pub enum ConnectionSecurity {
     Https {
         tls_version: TlsVersion,
         certificate_valid: bool,
+        mixed_content: MixedContent,
     },
 }
 

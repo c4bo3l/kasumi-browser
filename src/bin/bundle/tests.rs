@@ -1163,15 +1163,17 @@ fn connection_safety_threat_model_docs_and_links_couple_to_release() {
         "tracing_subscriber::fmt::init()",
         "stdout/stderr",
         "not written to the app SQLite database",
-        "retain the full URL unredacted",
-        "redacted",
-        "src/browser/hibernation.rs:3436",
+        "redact_banking_url",
+        "scheme and host",
+        "path, query, fragment, port, and userinfo",
+        "log_banking_navigation_blocked",
+        "log_banking_navigation_upgraded",
+        "handle_banking_https_upgrade",
         "reopen_closed_tab",
-        "src/browser/hibernation.rs:4567",
-        "src/browser/hibernation.rs:6439",
-        "src/browser/client.rs:1039",
-        "src/browser/client.rs:1095",
-        "src/browser/client.rs:1201",
+        "on_load_end",
+        "on_load_error",
+        "on_favicon_urlchange",
+        "redacted",
         "sanitize_report_message",
         ".bank-cleanup-failure.txt",
         "verification/connection-safety-runtime-check.md",
@@ -1212,7 +1214,10 @@ fn connection_safety_threat_model_docs_and_links_couple_to_release() {
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
     assert!(roadmap.contains(
-        "**Latest:** v0.26.10 adds source-level handling for the Windows native chrome blank-out report"
+        "**Latest:** v0.26.11 delivers story [#93 Banking connection policy, privacy, and test structure stay maintainable](https://github.com/c4bo3l/kasumi-browser/issues/93)"
+    ));
+    assert!(roadmap.contains(
+        "v0.26.10 adds source-level handling for the Windows native chrome blank-out report"
     ));
     assert!(roadmap.contains(
         "v0.26.9 closed epic [#31 Connection safety and PQC verification](https://github.com/c4bo3l/kasumi-browser/issues/31)"
@@ -1250,7 +1255,8 @@ fn connection_safety_docs_evidence_level_matches_release() {
     );
     assert!(checklist.contains("subframe navigations and subresources are not gated"));
     assert!(checklist.contains("mixed-content handling applies"));
-    assert!(checklist.contains("does not surface mixed-content state"));
+    assert!(checklist
+        .contains("names displayed or ran insecure mixed content in the connection tooltip"));
     assert!(checklist.contains("](../connection-safety-threat-model.md)"));
     for row in 1..=13 {
         let prefix = format!("| {row} |");
@@ -1286,7 +1292,9 @@ fn connection_safety_docs_evidence_level_matches_release() {
     assert!(readme.contains("The Banking connection gate covers main-frame navigations only"));
     assert!(readme.contains("subframe navigations and subresources are not gated"));
     assert!(readme.contains("Chromium's normal mixed-content handling applies"));
-    assert!(readme.contains("does not surface mixed-content state"));
+    assert!(
+        readme.contains("names displayed or ran insecure mixed content in the connection tooltip")
+    );
     assert!(readme.contains("remain explicitly unrun/owner-required"));
     assert!(readme.contains("browser CEF/Chromium PQC handshake"));
     assert!(readme.contains("](docs/connection-safety-threat-model.md)"));
@@ -1312,6 +1320,23 @@ fn connection_safety_docs_evidence_level_matches_release() {
 
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
+    let story93_row = roadmap
+        .lines()
+        .find(|line| {
+            line.starts_with(
+                "| Banking connection policy, privacy, and test structure stay maintainable | v0.26.11 |",
+            )
+        })
+        .expect("ROADMAP missing story #93 row");
+    assert!(story93_row.contains("Story [#93]"));
+    assert!(story93_row.contains("helper/source-level"));
+    assert!(story93_row.contains("unrun/owner-required"));
+    assert!(story93_row.contains("connection-safety-threat-model.md"));
+    assert!(story93_row.contains("connection-safety-runtime-check.md"));
+    assert!(story93_row.contains("tab id, scheme, host, and reason"));
+    assert!(story93_row.contains("displayed insecure content"));
+    assert!(notes.contains("displayed insecure content"));
+    assert!(notes.contains("tab id, scheme, host, and reason"));
     let v025_row = roadmap
         .lines()
         .find(|line| line.starts_with("| Connection safety and PQC verification | v0.25.0 |"))
@@ -1384,7 +1409,7 @@ fn windows_native_chrome_runtime_check_docs_couple_to_release() {
         "Microsoft Basic Render Driver",
         "vendor/wgpu-hal",
         "CopyDescriptors",
-        &format!("v{version}"),
+        "v0.26.10",
     ] {
         assert!(
             checklist.contains(needle),
@@ -1421,9 +1446,7 @@ fn windows_native_chrome_runtime_check_docs_couple_to_release() {
     assert!(readme.contains(&format!("Current version: **{version}**")));
 
     let roadmap = repo_file("ROADMAP.md");
-    assert!(roadmap.contains(&format!(
-        "| Windows native chrome WARP fix and surface recovery | v{version} |"
-    )));
+    assert!(roadmap.contains("| Windows native chrome WARP fix and surface recovery | v0.26.10 |"));
     assert!(roadmap.contains("windows-native-chrome-runtime-check.md"));
     assert!(roadmap.contains("row 8 Windows runtime PASS"));
     assert!(roadmap.contains("remaining rows unrun/owner-required"));
@@ -1432,10 +1455,10 @@ fn windows_native_chrome_runtime_check_docs_couple_to_release() {
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
 
     let notes = repo_file("RELEASE_NOTES.md");
-    let heading = format!("## v{version}");
+    let heading = "## v0.26.10";
     let section_start = notes
-        .find(&heading)
-        .unwrap_or_else(|| panic!("RELEASE_NOTES.md missing current section {heading}"));
+        .find(heading)
+        .unwrap_or_else(|| panic!("RELEASE_NOTES.md missing Windows release section {heading}"));
     let after_heading = &notes[section_start + heading.len()..];
     let section_end = after_heading
         .find("\n## v")

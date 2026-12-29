@@ -11,7 +11,9 @@ use super::{
     CONSOLE_EVENTS_PER_SECOND,
 };
 use crate::events::{BrowserEvent, BrowserEventSender};
-use crate::events::{BrowserShortcut, ConnectionSecurity, MediaAccessPermissions, TlsVersion};
+use crate::events::{
+    BrowserShortcut, ConnectionSecurity, MediaAccessPermissions, MixedContent, TlsVersion,
+};
 use cef::{PermissionRequestTypes, WindowOpenDisposition};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -633,24 +635,39 @@ fn internal_console_handler_dispatches_notification_and_display_payloads_only_wi
 #[test]
 fn connection_security_maps_https_tls_versions_and_certificate_errors() {
     assert_eq!(
-        connection_security_for_entry("https://example.com/", Some((TlsVersion::Tls13, true))),
+        connection_security_for_entry(
+            "https://example.com/",
+            Some((TlsVersion::Tls13, true)),
+            MixedContent::None
+        ),
         ConnectionSecurity::Https {
             tls_version: TlsVersion::Tls13,
             certificate_valid: true,
+            mixed_content: MixedContent::None,
         }
     );
     assert_eq!(
-        connection_security_for_entry("https://example.com/", Some((TlsVersion::Tls12, true))),
+        connection_security_for_entry(
+            "https://example.com/",
+            Some((TlsVersion::Tls12, true)),
+            MixedContent::None
+        ),
         ConnectionSecurity::Https {
             tls_version: TlsVersion::Tls12,
             certificate_valid: true,
+            mixed_content: MixedContent::None,
         }
     );
     assert_eq!(
-        connection_security_for_entry("https://example.com/", Some((TlsVersion::Tls13, false))),
+        connection_security_for_entry(
+            "https://example.com/",
+            Some((TlsVersion::Tls13, false)),
+            MixedContent::None
+        ),
         ConnectionSecurity::Https {
             tls_version: TlsVersion::Tls13,
             certificate_valid: false,
+            mixed_content: MixedContent::None,
         }
     );
 }
@@ -658,15 +675,19 @@ fn connection_security_maps_https_tls_versions_and_certificate_errors() {
 #[test]
 fn connection_security_maps_http_non_http_and_missing_ssl() {
     assert_eq!(
-        connection_security_for_entry("http://example.com/", Some((TlsVersion::Unknown, false))),
+        connection_security_for_entry(
+            "http://example.com/",
+            Some((TlsVersion::Unknown, false)),
+            MixedContent::None
+        ),
         ConnectionSecurity::Http
     );
     assert_eq!(
-        connection_security_for_entry("http://example.com/", None),
+        connection_security_for_entry("http://example.com/", None, MixedContent::None),
         ConnectionSecurity::Http
     );
     assert_eq!(
-        connection_security_for_entry("https://example.com/", None),
+        connection_security_for_entry("https://example.com/", None, MixedContent::None),
         ConnectionSecurity::Unknown
     );
     for non_http in [
@@ -677,7 +698,11 @@ fn connection_security_maps_http_non_http_and_missing_ssl() {
         "",
     ] {
         assert_eq!(
-            connection_security_for_entry(non_http, Some((TlsVersion::Tls13, true))),
+            connection_security_for_entry(
+                non_http,
+                Some((TlsVersion::Tls13, true)),
+                MixedContent::None
+            ),
             ConnectionSecurity::Unknown,
             "{non_http}"
         );
@@ -774,4 +799,81 @@ fn create_tab_client_wires_banking_flag_from_context_bucket() {
         );
     }
     drop(print_sender);
+}
+
+#[test]
+fn connection_security_maps_mixed_content_status_and_keeps_normal_states() {
+    assert_eq!(
+        super::mixed_content_from_status(cef::SslContentStatus::NORMAL_CONTENT),
+        MixedContent::None
+    );
+    assert_eq!(
+        super::mixed_content_from_status(cef::SslContentStatus::DISPLAYED_INSECURE_CONTENT),
+        MixedContent::Displayed
+    );
+    assert_eq!(
+        super::mixed_content_from_status(cef::SslContentStatus::RAN_INSECURE_CONTENT),
+        MixedContent::Ran
+    );
+    for (mixed_content, expected) in [
+        (MixedContent::None, MixedContent::None),
+        (MixedContent::Displayed, MixedContent::Displayed),
+        (MixedContent::Ran, MixedContent::Ran),
+    ] {
+        assert_eq!(
+            connection_security_for_entry(
+                "https://example.com/",
+                Some((TlsVersion::Tls13, true)),
+                mixed_content,
+            ),
+            ConnectionSecurity::Https {
+                tls_version: TlsVersion::Tls13,
+                certificate_valid: true,
+                mixed_content: expected,
+            }
+        );
+    }
+    assert_eq!(
+        connection_security_for_entry(
+            "http://example.com/",
+            Some((TlsVersion::Tls13, true)),
+            MixedContent::Ran,
+        ),
+        ConnectionSecurity::Http
+    );
+    assert_eq!(
+        connection_security_for_entry("https://example.com/", None, MixedContent::Displayed),
+        ConnectionSecurity::Unknown
+    );
+}
+
+#[test]
+fn banking_handler_log_helpers_redact_only_banking_urls() {
+    let bank_url = "https://user:secret@bank.example:8443/account?token=abc#frag";
+    let bank_logged = super::loggable_connection_url(bank_url, true);
+    assert_eq!(bank_logged, "scheme=https host=bank.example");
+    for forbidden in ["secret", "user", "8443", "account", "token", "frag"] {
+        assert!(!bank_logged.contains(forbidden), "leaked {forbidden}");
+    }
+    assert_eq!(
+        super::loggable_connection_url(bank_url, false),
+        bank_url,
+        "normal-workspace log text stays unchanged"
+    );
+    let icons = vec![
+        "https://user:secret@bank.example:8443/favicon.ico?token=abc".to_string(),
+        "https://cdn.bank.example/icon.png?token=def".to_string(),
+    ];
+    assert_eq!(
+        super::loggable_favicon_urls(&icons, true),
+        vec![
+            "scheme=https host=bank.example".to_string(),
+            "scheme=https host=cdn.bank.example".to_string()
+        ]
+    );
+    assert_eq!(
+        super::loggable_favicon_urls(&icons, false),
+        icons,
+        "normal-workspace favicon log text stays unchanged"
+    );
 }

@@ -1,9 +1,7 @@
 use super::{
-    adblock_applies_to, banking_frame_is_main, banking_navigation_action,
-    banking_navigation_outcome, certificate_error_event, create_adblock_engine,
-    effective_tab_adblock_enabled, filter_list_candidates, filter_list_hash_matches,
-    load_filter_list_from_candidates, map_resource_type, read_filter_list_limited, route_open_url,
-    upgrade_http_to_https, BankingNavigationAction, FirstPartyUrl, TabRequestHandler,
+    adblock_applies_to, create_adblock_engine, effective_tab_adblock_enabled,
+    filter_list_candidates, filter_list_hash_matches, load_filter_list_from_candidates,
+    map_resource_type, read_filter_list_limited, route_open_url, FirstPartyUrl, TabRequestHandler,
     MAX_FILTER_LIST_BYTES, STARTER_RULES,
 };
 use crate::events::{BrowserEvent, BrowserEventSender, QueuedBrowserEvent};
@@ -24,18 +22,6 @@ fn handler_test_sender() -> (
 
 fn drain_handler_events(rx: &crossbeam_channel::Receiver<QueuedBrowserEvent>) -> Vec<BrowserEvent> {
     rx.try_iter().map(|queued| queued.event).collect()
-}
-
-fn assert_banking_block(action: BankingNavigationAction, expected_reason: &str) {
-    match action {
-        BankingNavigationAction::Block(reason) => {
-            assert!(
-                reason.contains(expected_reason),
-                "expected block reason containing {expected_reason:?}, got {reason:?}"
-            );
-        }
-        other => panic!("expected Banking block containing {expected_reason:?}, got {other:?}"),
-    }
 }
 
 #[test]
@@ -63,267 +49,6 @@ fn resource_types_map_to_adblock_names() {
     assert_eq!(map_resource_type(ResourceType::PING), "ping");
     assert_eq!(map_resource_type(ResourceType::WORKER), "other");
     assert_eq!(map_resource_type(ResourceType::SUB_RESOURCE), "other");
-}
-
-#[test]
-fn banking_navigation_upgrades_plain_http_only_in_banking_main_frames() {
-    assert_eq!(
-        banking_navigation_action(false, true, Some(("GET", "http://example.com/login"))),
-        BankingNavigationAction::Continue
-    );
-    assert_eq!(
-        banking_navigation_action(true, false, Some(("GET", "http://example.com/login"))),
-        BankingNavigationAction::Continue
-    );
-    assert_eq!(
-        banking_navigation_action(true, true, Some(("GET", "https://example.com/login"))),
-        BankingNavigationAction::Continue
-    );
-    assert_eq!(
-        banking_navigation_action(true, true, Some(("GET", "http://Example.com:80/a?b=1"))),
-        BankingNavigationAction::Upgrade("https://example.com/a?b=1".to_string())
-    );
-    assert_eq!(
-        banking_navigation_action(true, true, Some(("GET", "HTTP://Bank.Example:80/a?b=1"))),
-        BankingNavigationAction::Upgrade("https://bank.example/a?b=1".to_string())
-    );
-    assert_eq!(
-        banking_navigation_action(true, true, Some(("GET", "http://bank.example:8080/path"))),
-        BankingNavigationAction::Upgrade("https://bank.example:8080/path".to_string())
-    );
-    assert_eq!(
-        banking_navigation_action(true, true, Some(("GET", "  http://bank.example/x  "))),
-        BankingNavigationAction::Upgrade("https://bank.example/x".to_string())
-    );
-    assert_banking_block(
-        banking_navigation_action(true, true, Some(("GET", "http://[invalid"))),
-        "malformed plain-HTTP",
-    );
-    assert_banking_block(
-        banking_navigation_action(true, true, Some(("GET", "http://"))),
-        "malformed plain-HTTP",
-    );
-}
-
-#[test]
-fn banking_navigation_blocks_missing_request_empty_url_and_non_get_http() {
-    assert_banking_block(
-        banking_navigation_action(true, true, None),
-        "missing request",
-    );
-    assert_banking_block(
-        banking_navigation_action(true, true, Some(("GET", "   \t "))),
-        "empty URL",
-    );
-    assert_banking_block(
-        banking_navigation_action(true, true, Some(("POST", "http://bank.example/transfer"))),
-        "non-GET plain-HTTP",
-    );
-    assert_banking_block(
-        banking_navigation_action(true, true, Some(("get", "http://bank.example/transfer"))),
-        "non-GET plain-HTTP",
-    );
-    assert_banking_block(
-        banking_navigation_action(true, true, Some(("", "http://bank.example/"))),
-        "non-GET plain-HTTP",
-    );
-    // HTTPS still permits non-GET methods (for example a login form POST).
-    assert_eq!(
-        banking_navigation_action(true, true, Some(("POST", "https://bank.example/transfer"))),
-        BankingNavigationAction::Continue
-    );
-}
-
-#[test]
-fn banking_navigation_scheme_allowlist_blocks_unapproved_and_view_source_http() {
-    for (url, method) in [
-        ("https://bank.example/", "GET"),
-        ("https://bank.example/transfer", "POST"),
-        ("  https://bank.example/  ", "GET"),
-        ("about:blank", "GET"),
-        ("ABOUT:BLANK", "GET"),
-        ("  about:blank  ", "GET"),
-        ("chrome-devtools://devtools/bundled/inspector.html", "GET"),
-        ("devtools://devtools/bundled/inspector.html", "GET"),
-        ("view-source:https://example.com/", "GET"),
-        ("view-source:HTTPS://Example.COM/", "GET"),
-    ] {
-        assert_eq!(
-            banking_navigation_action(true, true, Some((method, url))),
-            BankingNavigationAction::Continue,
-            "{method} {url} must be allowed in Banking"
-        );
-    }
-    for url in [
-        "file:///etc/passwd",
-        "data:text/html,<p>bank</p>",
-        "chrome://settings",
-        "about:srcdoc",
-        "about:blank?next=1",
-        "view-source:http://example.com",
-        "view-source:http://example.com:80/account",
-        "view-source:view-source:https://example.com/",
-        "view-source:file:///etc/passwd",
-        "view-source:not a url",
-        "view-source:",
-        "javascript:alert(1)",
-        "mailto:user@example.com",
-        "not a url",
-    ] {
-        assert_banking_block(
-            banking_navigation_action(true, true, Some(("GET", url))),
-            if url.starts_with("view-source:") {
-                "view-source"
-            } else if url == "not a url" {
-                "malformed"
-            } else {
-                "unapproved scheme"
-            },
-        );
-    }
-}
-
-#[test]
-fn banking_navigation_treats_missing_frame_as_main_frame() {
-    assert!(banking_frame_is_main(None));
-    assert!(banking_frame_is_main(Some(true)));
-    assert!(!banking_frame_is_main(Some(false)));
-    let is_main_frame = banking_frame_is_main(None);
-    assert_eq!(
-        banking_navigation_action(true, is_main_frame, Some(("GET", "http://bank.example/"))),
-        BankingNavigationAction::Upgrade("https://bank.example/".to_string())
-    );
-    assert_banking_block(
-        banking_navigation_action(true, is_main_frame, Some(("POST", "http://bank.example/"))),
-        "non-GET",
-    );
-}
-
-#[test]
-fn banking_navigation_outcome_seam_returns_event_and_return_code() {
-    // Normal tabs continue without any Banking event across every matrix row.
-    for request in [
-        None,
-        Some(("GET", "http://normal.example/")),
-        Some(("POST", "http://normal.example/")),
-        Some(("GET", "")),
-        Some(("GET", "file:///etc/passwd")),
-        Some(("GET", "view-source:http://normal.example/")),
-    ] {
-        let (code, event) = banking_navigation_outcome(false, true, 7, request);
-        assert_eq!(code, 0, "normal tab must continue for {request:?}");
-        assert!(
-            event.is_none(),
-            "normal tab must not emit a Banking event for {request:?}"
-        );
-        let (code, event) = banking_navigation_outcome(true, false, 7, request);
-        assert_eq!(code, 0, "non-main-frame must continue for {request:?}");
-        assert!(
-            event.is_none(),
-            "non-main-frame must not emit a Banking event for {request:?}"
-        );
-    }
-
-    let (code, event) = banking_navigation_outcome(
-        true,
-        true,
-        7,
-        Some(("GET", "http://bank.example:80/account")),
-    );
-    assert_eq!(code, 1);
-    match event {
-        Some(crate::events::BrowserEvent::BankingHttpsUpgrade { tab_id, url }) => {
-            assert_eq!(tab_id, 7);
-            assert_eq!(url, "https://bank.example/account");
-        }
-        other => panic!("expected banking upgrade event, got {other:?}"),
-    }
-
-    let (code, event) = banking_navigation_outcome(
-        true,
-        true,
-        7,
-        Some(("POST", "http://bank.example/transfer")),
-    );
-    assert_eq!(code, 1);
-    match event {
-        Some(crate::events::BrowserEvent::BankingConnectionBlocked {
-            tab_id,
-            url,
-            reason,
-        }) => {
-            assert_eq!(tab_id, 7);
-            assert_eq!(url, "http://bank.example/transfer");
-            assert!(reason.contains("non-GET"), "reason: {reason}");
-        }
-        other => panic!("expected banking blocked event, got {other:?}"),
-    }
-
-    let (code, event) = banking_navigation_outcome(true, true, 7, None);
-    assert_eq!(code, 1);
-    match event {
-        Some(crate::events::BrowserEvent::BankingConnectionBlocked {
-            tab_id,
-            url,
-            reason,
-        }) => {
-            assert_eq!(tab_id, 7);
-            assert!(url.is_empty());
-            assert!(reason.contains("missing request"), "reason: {reason}");
-        }
-        other => panic!("expected banking blocked event, got {other:?}"),
-    }
-
-    let (code, event) = banking_navigation_outcome(
-        true,
-        true,
-        7,
-        Some(("GET", "view-source:http://bank.example/")),
-    );
-    assert_eq!(code, 1);
-    match event {
-        Some(crate::events::BrowserEvent::BankingConnectionBlocked {
-            tab_id,
-            url,
-            reason,
-        }) => {
-            assert_eq!(tab_id, 7);
-            assert_eq!(url, "view-source:http://bank.example/");
-            assert!(
-                reason.contains("plain-HTTP view-source"),
-                "reason: {reason}"
-            );
-        }
-        other => panic!("expected banking blocked event, got {other:?}"),
-    }
-
-    let (code, event) =
-        banking_navigation_outcome(true, true, 7, Some(("GET", "https://bank.example/")));
-    assert_eq!(code, 0);
-    assert!(event.is_none());
-    let (code, event) = banking_navigation_outcome(
-        true,
-        true,
-        7,
-        Some(("GET", "view-source:https://bank.example/")),
-    );
-    assert_eq!(code, 0);
-    assert!(event.is_none());
-}
-
-#[test]
-fn upgrade_http_to_https_preserves_path_and_rejects_non_http() {
-    assert_eq!(
-        upgrade_http_to_https("http://bank.example/sign-in?next=1"),
-        Some("https://bank.example/sign-in?next=1".to_string())
-    );
-    assert_eq!(
-        upgrade_http_to_https("http://bank.example:8080/path"),
-        Some("https://bank.example:8080/path".to_string())
-    );
-    assert_eq!(upgrade_http_to_https("https://bank.example/"), None);
-    assert_eq!(upgrade_http_to_https("about:blank"), None);
-    assert_eq!(upgrade_http_to_https("not a url"), None);
 }
 
 #[test]
@@ -474,25 +199,6 @@ fn tab_request_handler_callbacks_fail_closed_for_missing_cef_inputs() {
             assert!(reason.contains("insecure connection"), "reason: {reason}");
         }
         other => panic!("expected banking blocked event, got {other:?}"),
-    }
-}
-
-#[test]
-fn certificate_error_event_only_blocks_banking_tabs() {
-    assert!(certificate_error_event(false, 7, "https://example.com", "reason").is_none());
-    let event = certificate_error_event(true, 7, "https://bank.example", "certificate error")
-        .expect("banking event");
-    match event {
-        crate::events::BrowserEvent::BankingConnectionBlocked {
-            tab_id,
-            url,
-            reason,
-        } => {
-            assert_eq!(tab_id, 7);
-            assert_eq!(url, "https://bank.example");
-            assert_eq!(reason, "certificate error");
-        }
-        other => panic!("unexpected event: {other:?}"),
     }
 }
 
@@ -969,4 +675,20 @@ fn first_party_url_concurrent_store_and_snapshot_is_safe_and_bounded() {
     assert_eq!(freed.load(Ordering::Relaxed), writer_iterations + 1);
     drop(url);
     assert_eq!(freed.load(Ordering::Relaxed), writer_iterations + 2);
+}
+
+#[test]
+fn tab_request_handler_suppresses_subresource_certificate_error_event() {
+    let (sender, rx) = handler_test_sender();
+    let bank = TabRequestHandler::for_test(26, sender, true);
+    let code = bank.decide_certificate_error_for_scope(
+        Errorcode::CERT_DATE_INVALID,
+        Some("https://cdn.bank.example/image.png"),
+        false,
+    );
+    assert_eq!(code, 0);
+    assert!(
+        drain_handler_events(&rx).is_empty(),
+        "a subresource certificate error must not emit a top-level Banking event or toast"
+    );
 }

@@ -2,6 +2,7 @@ use crate::browser::find::{
     parse_result as parse_find_result, shim_script as find_shim_script, FIND_RESULT_CONSOLE_PREFIX,
     MAX_PAYLOAD_BYTES,
 };
+use crate::browser::hibernation::banking;
 use crate::browser::notifications::{
     parse_close_message, parse_permission_message, parse_show_message,
     NOTIFICATION_CLOSE_CONSOLE_PREFIX, NOTIFICATION_PERMISSION_CONSOLE_PREFIX,
@@ -10,7 +11,7 @@ use crate::browser::notifications::{
 use crate::events::{
     normalize_permission_origin, BrowserEvent, BrowserEventSender, BrowserShortcut,
     ConnectionSecurity, DownloadEngine, DownloadInfo, DownloadState, MediaAccessPermissions,
-    MediaPermissionCallback, PrintOptions, TlsVersion, WebNotification,
+    MediaPermissionCallback, MixedContent, PrintOptions, TlsVersion, WebNotification,
     DISPLAY_MEDIA_ACK_CONSOLE_PREFIX, DISPLAY_MEDIA_CONSOLE_PREFIX,
 };
 use crate::workspace::ContextBucket;
@@ -34,7 +35,11 @@ const MAX_FIND_MESSAGE_BYTES: usize = MAX_PAYLOAD_BYTES + 64;
 /// connection security. Pure so unit tests can cover every mapping case:
 /// HTTP is `Http`; HTTPS requires an SSL summary, otherwise `Unknown`;
 /// absent/unparseable/non-HTTP URLs are `Unknown`.
-fn connection_security_for_entry(url: &str, ssl: Option<(TlsVersion, bool)>) -> ConnectionSecurity {
+fn connection_security_for_entry(
+    url: &str,
+    ssl: Option<(TlsVersion, bool)>,
+    mixed_content: MixedContent,
+) -> ConnectionSecurity {
     let Ok(parsed) = url::Url::parse(url) else {
         return ConnectionSecurity::Unknown;
     };
@@ -44,10 +49,41 @@ fn connection_security_for_entry(url: &str, ssl: Option<(TlsVersion, bool)>) -> 
             Some((tls_version, certificate_valid)) => ConnectionSecurity::Https {
                 tls_version,
                 certificate_valid,
+                mixed_content,
             },
             None => ConnectionSecurity::Unknown,
         },
         _ => ConnectionSecurity::Unknown,
+    }
+}
+
+/// Format a URL for client-handler logs, redacting Banking targets to
+/// scheme+host while leaving normal-workspace log text unchanged.
+fn loggable_connection_url(url: &str, is_bank: bool) -> String {
+    if is_bank {
+        banking::banking_log_target(url)
+    } else {
+        url.to_string()
+    }
+}
+
+fn loggable_favicon_urls(urls: &[String], is_bank: bool) -> Vec<String> {
+    if is_bank {
+        urls.iter()
+            .map(|url| banking::banking_log_target(url))
+            .collect()
+    } else {
+        urls.to_vec()
+    }
+}
+
+fn mixed_content_from_status(status: SslContentStatus) -> MixedContent {
+    if status.get_raw() == SslContentStatus::RAN_INSECURE_CONTENT.get_raw() {
+        MixedContent::Ran
+    } else if status.get_raw() == SslContentStatus::DISPLAYED_INSECURE_CONTENT.get_raw() {
+        MixedContent::Displayed
+    } else {
+        MixedContent::None
     }
 }
 
@@ -60,7 +96,9 @@ fn main_frame_or_missing(is_main: Option<bool>) -> bool {
 /// Read the active page's HTTPS/TLS connection status from CEF's visible
 /// navigation entry. Called only from UI-thread CEF callbacks with a borrowed
 /// browser handle; returns `Unknown` when the entry or SSL status is absent.
-fn connection_security_from_browser(browser: Option<&mut Browser>) -> ConnectionSecurity {
+pub(crate) fn connection_security_from_browser(
+    browser: Option<&mut Browser>,
+) -> ConnectionSecurity {
     let Some(browser) = browser else {
         return ConnectionSecurity::Unknown;
     };
@@ -71,6 +109,7 @@ fn connection_security_from_browser(browser: Option<&mut Browser>) -> Connection
         return ConnectionSecurity::Unknown;
     };
     let url = CefString::from(&entry.url()).to_string();
+    let mut mixed_content = MixedContent::None;
     let ssl = entry.sslstatus().map(|ssl| {
         let tls_version = match ssl.sslversion() {
             SslVersion::TLS1_3 => TlsVersion::Tls13,
@@ -80,9 +119,10 @@ fn connection_security_from_browser(browser: Option<&mut Browser>) -> Connection
         };
         let certificate_valid =
             is_cert_status_error(ssl.cert_status()) == 0 && ssl.is_secure_connection() != 0;
+        mixed_content = mixed_content_from_status(ssl.content_status());
         (tls_version, certificate_valid)
     });
-    connection_security_for_entry(&url, ssl)
+    connection_security_for_entry(&url, ssl, mixed_content)
 }
 
 fn send_connection_status(
@@ -983,6 +1023,7 @@ wrap_load_handler! {
         find_owner: u64,
         bridge_token: Arc<AtomicU64>,
         event_sender: BrowserEventSender,
+        is_bank: bool,
     }
 
     impl LoadHandler {
@@ -1036,10 +1077,11 @@ wrap_load_handler! {
             }
             send_connection_status(self.tab_id, self.generation, &self.event_sender, browser);
             let url = CefStringUtf16::from(&frame.url()).to_string();
+            let logged_url = loggable_connection_url(&url, self.is_bank);
             tracing::info!(
                 "CEF main-frame load ended for tab {}: {} (status {})",
                 self.tab_id,
-                url,
+                logged_url,
                 _http_status_code
             );
             if !(url.starts_with("http://")
@@ -1097,7 +1139,7 @@ wrap_load_handler! {
                 self.tab_id,
                 error_code,
                 error_text.map(|text| text.to_string()),
-                failed_url.map(|url| url.to_string())
+                failed_url.map(|url| loggable_connection_url(&url.to_string(), self.is_bank))
             );
             send_connection_status_reset(self.tab_id, self.generation, &self.event_sender);
         }
@@ -1142,6 +1184,7 @@ wrap_display_handler! {
         bridge_token: Arc<AtomicU64>,
         console_limiter: Arc<ConsoleRateLimiter>,
         progress_limiter: Arc<ConsoleRateLimiter>,
+        is_bank: bool,
     }
 
     impl DisplayHandler {
@@ -1198,7 +1241,8 @@ wrap_display_handler! {
         ) {
             if let Some(icon_urls) = icon_urls {
                 let urls: Vec<String> = icon_urls.clone().into_iter().collect();
-                tracing::info!("Favicon URLs for tab {}: {:?}", self.tab_id, urls);
+                let logged_urls = loggable_favicon_urls(&urls, self.is_bank);
+                tracing::info!("Favicon URLs for tab {}: {:?}", self.tab_id, logged_urls);
                 if !urls.is_empty() {
                     let _ = self.event_sender.send(BrowserEvent::FaviconUrlChanged {
                         tab_id: self.tab_id,
@@ -1813,12 +1857,14 @@ pub fn create_tab_client(
 ) -> Client {
     let life_span_handler =
         TabLifeSpanHandler::new(tab_id, generation, context_bucket, event_sender.clone());
+    let is_bank = matches!(context_bucket, ContextBucket::Bank);
     let load_handler = TabLoadHandler::new(
         tab_id,
         generation,
         find_owner,
         Arc::clone(&bridge_token),
         event_sender.clone(),
+        is_bank,
     );
     let display_handler = TabDisplayHandler::new(
         tab_id,
@@ -1827,6 +1873,7 @@ pub fn create_tab_client(
         bridge_token,
         Arc::new(ConsoleRateLimiter::new()),
         Arc::new(ConsoleRateLimiter::with_limit(PAGE_EVENTS_PER_SECOND)),
+        is_bank,
     );
     let find_handler = TabFindHandler::new(tab_id, event_sender.clone());
     let keyboard_handler = TabKeyboardHandler::new(tab_id, event_sender.clone());
@@ -1847,7 +1894,7 @@ pub fn create_tab_client(
         adblock_enabled,
         tab_adblock_enabled,
         first_party_url,
-        matches!(context_bucket, ContextBucket::Bank),
+        is_bank,
     );
 
     TabClient::new(
