@@ -1270,6 +1270,9 @@ pub struct TabManager {
     /// Pre-block tab URL/title remembered per tab so dismissing the
     /// interstitial can return to the previously displayed page.
     interstitial_return_targets: HashMap<u64, InterstitialReturnTarget>,
+    /// Previous displayed page captured when a UI navigation overwrites
+    /// `tab.url` before CEF requests the new URL.
+    pending_navigation_returns: HashMap<u64, InterstitialReturnTarget>,
     /// Reputation feed reload/update outcomes waiting for native toasts.
     reputation_toasts: VecDeque<(ToastKind, String, String)>,
 }
@@ -1719,6 +1722,7 @@ impl TabManager {
             pending_reputation_checks: HashMap::new(),
             interstitial_by_tab: HashMap::new(),
             interstitial_return_targets: HashMap::new(),
+            pending_navigation_returns: HashMap::new(),
             reputation_toasts: VecDeque::new(),
         };
         for event in startup_events {
@@ -4330,6 +4334,7 @@ impl TabManager {
         self.reputation_worker.request_shutdown();
         self.interstitial_by_tab.clear();
         self.interstitial_return_targets.clear();
+        self.pending_navigation_returns.clear();
         self.flush_pending_history_titles();
         self.pending_browser_spawns.clear();
         self.pending_navigation_checks.clear();
@@ -4592,6 +4597,7 @@ impl TabManager {
             self.cancel_pending_reputation_for_tab(tab_id);
             self.interstitial_by_tab.remove(&tab_id);
             self.interstitial_return_targets.remove(&tab_id);
+            self.pending_navigation_returns.remove(&tab_id);
             self.tab_browser_generations.remove(&tab_id);
             self.tab_bridge_tokens.remove(&tab_id);
             self.discard_media_permissions_for_tab(tab_id);
@@ -4777,6 +4783,7 @@ impl TabManager {
         self.cancel_pending_reputation_for_tab(id);
         self.interstitial_by_tab.remove(&id);
         self.interstitial_return_targets.remove(&id);
+        self.pending_navigation_returns.remove(&id);
         self.release_print_resources_for_tab(id);
         self.top_frame_urls.remove(&id);
         self.discard_media_permissions_for_tab(id);
@@ -4883,6 +4890,7 @@ impl TabManager {
         self.cancel_pending_reputation_for_tab(id);
         self.interstitial_by_tab.remove(&id);
         self.interstitial_return_targets.remove(&id);
+        self.pending_navigation_returns.remove(&id);
         self.tab_browser_generations.remove(&id);
         self.tab_bridge_tokens.remove(&id);
         let close_bucket = self.tab_context_buckets.remove(&id);
@@ -5445,6 +5453,13 @@ impl TabManager {
             .collect();
 
         for tab_id in due {
+            if self
+                .pending_reputation_checks
+                .values()
+                .any(|pending| pending.tab_id == tab_id)
+            {
+                continue;
+            }
             let Some(check) = self.pending_navigation_checks.get(&tab_id).cloned() else {
                 continue;
             };
@@ -6337,13 +6352,18 @@ impl TabManager {
         };
         let previous_url = tab.url.clone();
         let previous_title = tab.title.clone();
-        if !had_interstitial && previous_url != url && !is_blank_navigation_url(&previous_url) {
-            self.interstitial_return_targets
-                .entry(tab_id)
-                .or_insert(InterstitialReturnTarget {
+        if !had_interstitial {
+            let previous = self.pending_navigation_returns.remove(&tab_id).unwrap_or(
+                InterstitialReturnTarget {
                     url: previous_url,
                     title: previous_title,
-                });
+                },
+            );
+            if previous.url != url && !is_blank_navigation_url(&previous.url) {
+                self.interstitial_return_targets
+                    .entry(tab_id)
+                    .or_insert(previous);
+            }
         }
         // Keep the blocked target as the tab's URL so it is never persisted or
         // displayed as about:blank; history is intentionally not recorded.
@@ -6380,7 +6400,19 @@ impl TabManager {
                 continue;
             };
             pending.callback.cancel();
-            if !self.shutting_down && self.tabs.iter().any(|tab| tab.id == pending.tab_id) {
+            let installed = self.tab_browser_generations.get(&pending.tab_id).copied();
+            let active_spawn = self
+                .tab_active_spawn_generation
+                .get(&pending.tab_id)
+                .copied();
+            let live = !self.shutting_down
+                && self.tabs.iter().any(|tab| {
+                    tab.id == pending.tab_id
+                        && tab.state != TabState::Hibernated
+                        && (installed == Some(pending.generation)
+                            || active_spawn == Some(pending.generation))
+                });
+            if live {
                 tracing::warn!(
                     "Reputation check timed out for tab {}; blocking navigation fail-closed",
                     pending.tab_id
@@ -6406,6 +6438,7 @@ impl TabManager {
             return;
         }
         let previous = self.interstitial_return_targets.remove(&tab_id);
+        self.pending_navigation_returns.remove(&tab_id);
         let target = previous
             .as_ref()
             .map(|previous| previous.url.clone())
@@ -7302,6 +7335,7 @@ impl TabManager {
                     // about:blank/address update or record history.
                     return;
                 }
+                self.pending_navigation_returns.remove(&tab_id);
                 self.find_auth.remove(&tab_id);
                 self.discard_media_permissions_for_tab(tab_id);
                 let committed_initial = !is_blank_navigation_url(&url)
@@ -7477,12 +7511,23 @@ impl TabManager {
                 }
                 // A new main-frame navigation supersedes any earlier pending
                 // check for the same tab. Keep any existing interstitial until
-                // this check's verdict replaces or clears it.
+                // an explicit DismissInterstitial action clears it.
                 self.cancel_pending_reputation_for_tab(tab_id);
-                match self
-                    .reputation_worker
-                    .check(request_id, tab_id, url.clone(), generation)
-                {
+                let allow_remote =
+                    self.tabs
+                        .iter()
+                        .find(|tab| tab.id == tab_id)
+                        .is_some_and(|tab| {
+                            !Self::is_private_workspace(tab.workspace_id)
+                                && !Self::is_bank_workspace(tab.workspace_id)
+                        });
+                match self.reputation_worker.check_with_remote_policy(
+                    request_id,
+                    tab_id,
+                    url.clone(),
+                    generation,
+                    allow_remote,
+                ) {
                     Ok(()) => {
                         self.pending_reputation_checks.insert(
                             request_id,
@@ -7573,10 +7618,13 @@ impl TabManager {
                 if verdict.blocked {
                     pending.callback.block();
                     self.apply_reputation_block(tab_id, pending.url, verdict);
+                } else if self.interstitial_by_tab.contains_key(&tab_id) {
+                    // The underlying page must not navigate itself away while
+                    // the warning is displayed; only explicit dismissal clears it.
+                    pending.callback.block();
                 } else {
                     pending.callback.allow();
-                    self.interstitial_by_tab.remove(&tab_id);
-                    self.interstitial_return_targets.remove(&tab_id);
+                    self.pending_navigation_returns.remove(&tab_id);
                 }
             }
             BrowserEvent::ThreatFeedReloaded { count, error } => {
@@ -8916,6 +8964,16 @@ impl TabManager {
             }
             UiAction::Navigate { tab_id, url } => {
                 let mut live_navigation = false;
+                if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+                    if tab.url != url && !is_blank_navigation_url(&tab.url) {
+                        self.pending_navigation_returns.entry(tab_id).or_insert(
+                            InterstitialReturnTarget {
+                                url: tab.url.clone(),
+                                title: tab.title.clone(),
+                            },
+                        );
+                    }
+                }
                 if self.tabs.iter().any(|t| t.id == tab_id) {
                     self.set_top_frame_url(tab_id, &url);
                 }
@@ -8971,6 +9029,7 @@ impl TabManager {
                 }
             }
             UiAction::Stop { tab_id } => {
+                self.cancel_pending_reputation_for_tab(tab_id);
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     if let Some(ref browser) = tab.browser {
                         browser.stop_load();

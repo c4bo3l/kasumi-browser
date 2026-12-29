@@ -656,7 +656,9 @@ fn browser_preferences_debug_redacts_web_risk_api_key_in_actions() {
     .normalized();
     let debug = format!("{prefs:?}");
     assert!(!debug.contains("user-secret-key"));
+    assert!(!debug.contains("proxy.example.test"));
     assert!(debug.contains("<redacted>"));
+    assert!(debug.contains("<configured>"));
     let action = crate::events::UiAction::ApplyPreferences(prefs);
     let action_debug = format!("{action:?}");
     assert!(!action_debug.contains("user-secret-key"));

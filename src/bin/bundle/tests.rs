@@ -1633,7 +1633,8 @@ fn url_reputation_docs_and_roadmap_couple_to_release() {
     ));
     assert!(roadmap.contains("url-reputation-runtime-check.md"));
     assert!(!roadmap.contains("| Pending | P1 | URL reputation and malicious-domain blocking |"));
-    assert!(!roadmap.contains("| URL reputation and malicious-domain blocking | v0.28.0 (in progress) |"));
+    assert!(!roadmap
+        .contains("| URL reputation and malicious-domain blocking | v0.28.0 (in progress) |"));
     let done_section = roadmap
         .split("## Done")
         .nth(1)

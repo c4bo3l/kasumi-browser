@@ -2002,10 +2002,12 @@ fn shutdown_wait_ready(
     bank_cleanup_elapsed: Option<std::time::Duration>,
     reputation_shutdown_pending: bool,
 ) -> bool {
+    const REPUTATION_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     let browser_done = pending_browser_closes == 0 || ticks >= SHUTDOWN_MAX_WAIT_TICKS;
     let bank_done = !bank_cleanup_pending
         || bank_cleanup_elapsed.is_some_and(|elapsed| elapsed >= BANK_EXIT_CLEANUP_TIMEOUT);
-    let reputation_done = !reputation_shutdown_pending;
+    let reputation_done = !reputation_shutdown_pending
+        || bank_cleanup_elapsed.is_some_and(|elapsed| elapsed >= REPUTATION_SHUTDOWN_TIMEOUT);
     browser_done && bank_done && reputation_done
 }
 
@@ -3182,6 +3184,11 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                     tracing::info!(
                         "Proceeding to CEF shutdown with {} close callback(s) pending",
                         pending
+                    );
+                }
+                if reputation_pending {
+                    tracing::warn!(
+                        "Proceeding to CEF shutdown with reputation worker still draining"
                     );
                 }
                 if bank_pending {

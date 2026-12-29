@@ -553,7 +553,14 @@ impl std::fmt::Debug for BrowserPreferences {
                     "<redacted>"
                 },
             )
-            .field("web_risk_proxy", &self.web_risk_proxy)
+            .field(
+                "web_risk_proxy",
+                &if self.web_risk_proxy.is_empty() {
+                    "<empty>"
+                } else {
+                    "<configured>"
+                },
+            )
             .finish()
     }
 }

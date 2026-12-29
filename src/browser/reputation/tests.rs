@@ -167,6 +167,50 @@ fn parse_feed_text_supports_all_documented_entry_formats() {
     assert!(parse_feed_text("not a valid line with spaces", "x").is_empty());
     assert!(parse_feed_text("sha256:not-hex", "x").is_empty());
     assert!(parse_feed_text("://broken", "x").is_empty());
+    // Path/option-specific adblock rules must not widen into host blocks.
+    assert!(parse_feed_text("||path-specific.fixture.test/ads^", "x").is_empty());
+    assert!(parse_feed_text("||option.fixture.test^$third-party", "x").is_empty());
+}
+
+#[test]
+fn insecure_web_risk_proxy_configuration_fails_closed_to_local_feeds() {
+    let insecure = WebRiskConfig::new("user-secret-key", "http://proxy.example.test/hashes:search");
+    assert!(!insecure.remote_enabled());
+    assert!(insecure.api_key.is_empty());
+    assert!(insecure.proxy.is_empty());
+    let insecure_key_loopback =
+        WebRiskConfig::new("user-secret-key", "http://127.0.0.1:8080/hashes:search");
+    assert!(!insecure_key_loopback.remote_enabled());
+    let secure = WebRiskConfig::new(
+        "user-secret-key",
+        "https://proxy.example.test/hashes:search",
+    );
+    assert!(secure.remote_enabled());
+}
+
+#[test]
+fn private_banking_policy_skips_remote_lookup_but_keeps_local_feed_block() {
+    let remote = RecordingRemote::new(Ok(true));
+    let config = WebRiskConfig::new(
+        "user-secret-key",
+        "https://proxy.example.test/hashes:search",
+    );
+    let (worker, rx) = worker_with_remote(
+        Arc::clone(&remote),
+        config,
+        parse_feed_text("malware.fixture.test\n", "seed.txt"),
+        std::env::temp_dir().join("kasumi-unused-threat-feeds"),
+    );
+    worker
+        .check_with_remote_policy(1, 2, "https://safe.fixture.test/", 3, false)
+        .expect("private policy check");
+    assert!(!wait_for_verdict(&rx, 1).blocked);
+    assert!(remote.prefixes.lock().expect("prefix lock").is_empty());
+    worker
+        .check_with_remote_policy(2, 2, "https://malware.fixture.test/", 3, false)
+        .expect("private local block");
+    assert!(wait_for_verdict(&rx, 2).blocked);
+    assert!(remote.prefixes.lock().expect("prefix lock").is_empty());
 }
 
 #[test]

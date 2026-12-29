@@ -97,6 +97,24 @@ impl WebRiskConfig {
         if !raw_proxy.trim().is_empty() && self.proxy.is_empty() {
             tracing::warn!("Ignoring invalid Web Risk proxy configuration; using local feeds only");
         }
+        // Never transmit a user-supplied API key (or trust a verdict) over a
+        // cleartext non-loopback endpoint. An API key requires HTTPS; keyless
+        // proxy-only configuration may use loopback HTTP. Invalid insecure
+        // proxy settings fail closed to local feeds only.
+        let proxy_secure = if !self.api_key.is_empty() {
+            url::Url::parse(&self.proxy)
+                .ok()
+                .is_some_and(|parsed| parsed.scheme() == "https" && parsed.host().is_some())
+        } else {
+            endpoint_is_secure(&self.proxy)
+        };
+        if !self.proxy.is_empty() && !proxy_secure {
+            tracing::warn!(
+                "Ignoring insecure Web Risk proxy configuration; use https (or keyless loopback http) and local feeds only"
+            );
+            self.api_key.clear();
+            self.proxy.clear();
+        }
         self
     }
 
@@ -122,6 +140,27 @@ impl WebRiskConfig {
     /// a proxy endpoint. No shared key exists to enable it implicitly.
     pub fn remote_enabled(&self) -> bool {
         !self.api_key.is_empty() || !self.proxy.is_empty()
+    }
+}
+
+/// A configured Web Risk endpoint is acceptable only over HTTPS, except for a
+/// loopback HTTP proxy (commonly used as a local forwarding/test endpoint).
+fn endpoint_is_secure(endpoint: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    if parsed.scheme() == "https" {
+        return parsed.host().is_some();
+    }
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    match parsed.host_str() {
+        Some("localhost") | Some("LOCALHOST") => true,
+        Some(host) => host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback()),
+        None => false,
     }
 }
 
@@ -399,11 +438,12 @@ fn parse_feed_line(line: &str, source: &str) -> Vec<ThreatFeedEntry> {
     let mut entries = Vec::new();
     if line.starts_with("||") {
         let body = line.trim_start_matches("||");
-        let host = body
-            .split(['^', '$', '/', '|'])
-            .next()
-            .unwrap_or(body)
-            .trim();
+        let host = body.strip_suffix('^').unwrap_or(body).trim();
+        // Only host-scoped `||host^` entries are supported. Path/option rules
+        // are ignored rather than widening into a whole-domain block.
+        if host.contains(['/', '$', '*', '|', '?', '=']) {
+            return entries;
+        }
         if let Some(host) = normalize_host(host) {
             entries.push(ThreatFeedEntry {
                 key: format!("host:{host}"),
@@ -517,11 +557,34 @@ pub struct CurlRemoteLookup {
     program: String,
 }
 
+fn default_curl_program() -> String {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        root.join("System32")
+            .join("curl.exe")
+            .to_string_lossy()
+            .into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        for candidate in ["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"] {
+            if Path::new(candidate).is_file() {
+                return candidate.to_string();
+            }
+        }
+        "/usr/bin/curl".to_string()
+    }
+}
+
 impl CurlRemoteLookup {
     pub fn new(timeout: Duration) -> Self {
         Self {
             timeout,
-            program: "curl".to_string(),
+            program: default_curl_program(),
         }
     }
 
@@ -917,6 +980,7 @@ pub enum ReputationCommand {
         tab_id: u64,
         url: String,
         generation: u64,
+        allow_remote: bool,
     },
     UpdateFeeds {
         update: FeedUpdate,
@@ -937,12 +1001,14 @@ impl std::fmt::Debug for ReputationCommand {
                 request_id,
                 tab_id,
                 generation,
+                allow_remote,
                 ..
             } => f
                 .debug_struct("Check")
                 .field("request_id", request_id)
                 .field("tab_id", tab_id)
                 .field("generation", generation)
+                .field("allow_remote", allow_remote)
                 .finish(),
             Self::UpdateFeeds {
                 notify, persist, ..
@@ -1077,11 +1143,26 @@ impl ReputationWorker {
         url: impl Into<String>,
         generation: u64,
     ) -> Result<(), String> {
+        self.check_with_remote_policy(request_id, tab_id, url, generation, true)
+    }
+
+    /// Queue a check with the caller's remote-lookup policy. Private and
+    /// Banking tabs pass `allow_remote = false` so local feeds still block but
+    /// hash prefixes are never sent to a configured external endpoint.
+    pub fn check_with_remote_policy(
+        &self,
+        request_id: u64,
+        tab_id: u64,
+        url: impl Into<String>,
+        generation: u64,
+        allow_remote: bool,
+    ) -> Result<(), String> {
         self.send_command(ReputationCommand::Check {
             request_id,
             tab_id,
             url: url.into(),
             generation,
+            allow_remote,
         })
     }
 
@@ -1215,11 +1296,12 @@ fn run_worker_loop(
                 tab_id,
                 url,
                 generation,
+                allow_remote,
             } => {
                 if cancel.load(Ordering::Acquire) {
                     continue;
                 }
-                let verdict = evaluate_url(&mut state, &url, &cancel);
+                let verdict = evaluate_url(&mut state, &url, &cancel, allow_remote);
                 if cancel.load(Ordering::Acquire) {
                     continue;
                 }
@@ -1315,9 +1397,14 @@ fn run_worker_loop(
     let _ = done.send(());
 }
 
-fn evaluate_url(state: &WorkerState, url: &str, cancel: &AtomicBool) -> ReputationVerdict {
+fn evaluate_url(
+    state: &WorkerState,
+    url: &str,
+    cancel: &AtomicBool,
+    allow_remote: bool,
+) -> ReputationVerdict {
     let local = state.snapshot.check_url(url);
-    let remote = if state.config.remote_enabled() {
+    let remote = if allow_remote && state.config.remote_enabled() {
         match url_hash_prefix_base64url(url) {
             Some(prefix) => {
                 match state

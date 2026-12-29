@@ -4769,6 +4769,55 @@ fn dismissing_interstitial_restores_previous_page_url_and_title_when_available()
 }
 
 #[test]
+fn ui_navigate_to_blocked_url_returns_to_displayed_page_on_dismissal() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 88, "https://previous.example/omnibox");
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 88) {
+        tab.title = "Previous page".to_string();
+    }
+    seed_reputation_generation(&mut manager, 88, 23);
+    manager.update_threat_feed_text("malware.fixture.test\n", "fixture.txt");
+    assert!(wait_until(&mut manager, |manager| !manager
+        .reputation_toasts
+        .is_empty()));
+    let _ = manager.consume_reputation_toasts();
+    let target = "https://malware.fixture.test/omnibox";
+    manager.handle_ui_action(UiAction::Navigate {
+        tab_id: 88,
+        url: target.to_string(),
+    });
+    seed_reputation_generation(&mut manager, 88, 23);
+    let callback = send_reputation_request(&mut manager, 605, 88, target, 23);
+    assert!(wait_for_reputation_callback(&mut manager, &callback));
+    assert!(manager.interstitial_by_tab.contains_key(&88));
+    manager.handle_ui_action(UiAction::DismissInterstitial { tab_id: 88 });
+    let restored = manager.tabs.iter().find(|tab| tab.id == 88).expect("tab");
+    assert_eq!(restored.url, "https://previous.example/omnibox");
+    assert_eq!(restored.title, "Previous page");
+}
+
+#[test]
+fn allowed_navigation_does_not_clear_existing_interstitial_until_dismissal() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 89, "https://previous.example/page");
+    seed_reputation_generation(&mut manager, 89, 24);
+    manager.update_threat_feed_text("malware.fixture.test\n", "fixture.txt");
+    assert!(wait_until(&mut manager, |manager| !manager
+        .reputation_toasts
+        .is_empty()));
+    let _ = manager.consume_reputation_toasts();
+    let blocked_target = "https://malware.fixture.test/blocked";
+    let first = send_reputation_request(&mut manager, 606, 89, blocked_target, 24);
+    assert!(wait_for_reputation_callback(&mut manager, &first));
+    assert!(manager.interstitial_by_tab.contains_key(&89));
+    let allowed_target = "https://safe.fixture.test/next";
+    let second = send_reputation_request(&mut manager, 607, 89, allowed_target, 24);
+    assert!(wait_for_reputation_callback(&mut manager, &second));
+    assert_eq!(second.blocked_calls(), 1);
+    assert!(manager.interstitial_by_tab.contains_key(&89));
+}
+
+#[test]
 fn close_all_browsers_requests_reputation_shutdown_without_blocking() {
     let mut manager = permission_test_manager();
     add_reputation_test_tab(&mut manager, 86, "about:blank");
