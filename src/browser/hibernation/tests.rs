@@ -23,11 +23,11 @@ use crate::events::{
 };
 use crate::events::{FindSnippet, ParallelDownloadEvent};
 use crate::storage::db::{BookmarkItem, DbCommand, HistoryItem, SessionTabSnapshot};
-use crate::ui::chrome::{ChromeState, PermissionPromptKind};
+use crate::ui::chrome::{ChromeState, InterstitialState, PermissionPromptKind};
 use crate::ui::platform_view::ContentRect;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::browser::hibernation::test_support::*;
@@ -4210,4 +4210,608 @@ fn seed_downloads_normalizes_stale_scanning_rows_to_blocked() {
         manager.download_snapshot(47).map(|row| row.state),
         Some(DownloadState::Interrupted)
     );
+}
+
+#[test]
+fn reputation_block_shows_interstitial_keeps_blocked_url_and_never_records_history() {
+    let (mut manager, mut db_rx, _normal_tab) = test_manager_with_storage();
+    add_reputation_test_tab(&mut manager, 50, "about:blank");
+    seed_reputation_generation(&mut manager, 50, 5);
+    manager.seed_threat_feed(crate::browser::reputation::parse_feed_text(
+        "malware.fixture.test\n",
+        "fixture.txt",
+    ));
+
+    let target = "https://malware.fixture.test/landing";
+    let callback = send_reputation_request(&mut manager, 501, 50, target, 5);
+    assert!(
+        wait_for_reputation_callback(&mut manager, &callback),
+        "worker verdict should resolve callback"
+    );
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    assert_eq!(callback.allowed_calls(), 0);
+
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == 50)
+        .expect("blocked tab");
+    assert_eq!(tab.url, target);
+    assert_ne!(tab.url, "about:blank");
+    let interstitial = manager
+        .interstitial_by_tab
+        .get(&50)
+        .expect("interstitial state");
+    assert_eq!(interstitial.url, target);
+    assert!(interstitial.source.contains("Cached threat feed"));
+    assert!(interstitial.reason.contains("host:malware.fixture.test"));
+
+    let mut chrome = ChromeState::default();
+    manager.update_chrome_state(&mut chrome);
+    assert_eq!(
+        chrome.interstitial,
+        Some(InterstitialState {
+            tab_id: 50,
+            url: target.to_string(),
+            source: interstitial.source.clone(),
+            reason: interstitial.reason.clone(),
+        })
+    );
+    assert!(chrome.has_modal_overlay());
+    assert!(chrome.has_overlay());
+
+    // Stale about:blank address updates cannot overwrite the blocked target or
+    // record history while the interstitial owns the tab.
+    manager
+        .event_sender
+        .send(BrowserEvent::AddressChange {
+            tab_id: 50,
+            url: "about:blank".to_string(),
+            sequence: 0,
+        })
+        .expect("send stale address");
+    assert!(manager.pump_events());
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == 50)
+        .expect("blocked tab");
+    assert_eq!(tab.url, target);
+
+    let commands = drain_db_commands(&mut db_rx);
+    assert!(
+        commands.iter().all(|command| !matches!(
+            command,
+            DbCommand::RecordVisit { url, .. } if url == target || url == "about:blank"
+        )),
+        "blocked navigation must never record history: {commands:?}"
+    );
+    let snapshots = manager.session_snapshots();
+    assert!(snapshots
+        .iter()
+        .any(|snapshot| snapshot.url == target && snapshot.url != "about:blank"));
+}
+
+#[test]
+fn reputation_allow_continues_navigation_and_normal_history_recording() {
+    let (mut manager, mut db_rx, _normal_tab) = test_manager_with_storage();
+    add_reputation_test_tab(&mut manager, 51, "about:blank");
+    seed_reputation_generation(&mut manager, 51, 6);
+    manager.seed_threat_feed(crate::browser::reputation::parse_feed_text(
+        "malware.fixture.test\n",
+        "fixture.txt",
+    ));
+
+    let safe = "https://safe.fixture.test/page";
+    let callback = send_reputation_request(&mut manager, 502, 51, safe, 6);
+    assert!(wait_for_reputation_callback(&mut manager, &callback));
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.allowed_calls(), 1);
+    assert_eq!(callback.blocked_calls(), 0);
+    assert!(manager.interstitial_by_tab.get(&51).is_none());
+
+    manager
+        .event_sender
+        .send(BrowserEvent::AddressChange {
+            tab_id: 51,
+            url: safe.to_string(),
+            sequence: 1,
+        })
+        .expect("send safe address");
+    manager.pump_events();
+    let tab = manager.tabs.iter().find(|tab| tab.id == 51).expect("tab");
+    assert_eq!(tab.url, safe);
+    let commands = drain_db_commands(&mut db_rx);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, DbCommand::RecordVisit { url, .. } if url == safe)),
+        "allowed navigation should still record normal history every other flow uses"
+    );
+}
+
+#[test]
+fn blocked_tab_close_cancels_pending_callback_and_ignores_late_verdict() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 60, "about:blank");
+    seed_reputation_generation(&mut manager, 60, 7);
+    manager.update_threat_feed_text("malware.fixture.test\n", "fixture.txt");
+    assert!(wait_until(&mut manager, |manager| !manager
+        .reputation_toasts
+        .is_empty()));
+    let callback = send_reputation_request(
+        &mut manager,
+        503,
+        60,
+        "https://malware.fixture.test/closed",
+        7,
+    );
+    assert_eq!(manager.pending_reputation_checks.len(), 1);
+    manager.close_tab(60);
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    assert!(manager.pending_reputation_checks.is_empty());
+    // Pump any late verdict event; it must be ignored without a second callback.
+    let _ = manager.pump_events();
+    assert_eq!(callback.calls(), 1);
+    assert!(manager.interstitial_by_tab.get(&60).is_none());
+}
+
+#[test]
+fn hibernating_tab_cancels_pending_reputation_callback() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 61, "https://malware.fixture.test/hibernate");
+    seed_reputation_generation(&mut manager, 61, 8);
+    let callback = send_reputation_request(
+        &mut manager,
+        504,
+        61,
+        "https://malware.fixture.test/hibernate",
+        8,
+    );
+    assert_eq!(manager.pending_reputation_checks.len(), 1);
+    manager.active_tab_id = None;
+    assert!(manager.hibernate_tab(61));
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    let _ = manager.pump_events();
+    assert_eq!(callback.calls(), 1);
+    assert!(manager.interstitial_by_tab.get(&61).is_none());
+}
+
+#[test]
+fn rehoming_tab_across_buckets_cancels_pending_reputation_callback() {
+    let mut manager = permission_test_manager();
+    let mut isolated = Workspace::default_workspace();
+    isolated.id = 2;
+    isolated.name = "Isolated".to_string();
+    isolated.is_default = false;
+    isolated.is_active = false;
+    manager.workspaces.push(isolated);
+    manager
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    add_reputation_test_tab(&mut manager, 62, "https://malware.fixture.test/rehome");
+    manager
+        .tab_context_buckets
+        .insert(62, ContextBucket::Shared);
+    seed_reputation_generation(&mut manager, 62, 9);
+    manager.interstitial_by_tab.insert(
+        62,
+        InterstitialState {
+            tab_id: 62,
+            url: "https://stale.fixture.test/".to_string(),
+            source: "stale".to_string(),
+            reason: "stale".to_string(),
+        },
+    );
+    let callback = send_reputation_request(
+        &mut manager,
+        505,
+        62,
+        "https://malware.fixture.test/rehome",
+        9,
+    );
+    assert_eq!(manager.pending_reputation_checks.len(), 1);
+    manager.move_tab_to_workspace(62, 2);
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    let _ = manager.pump_events();
+    assert_eq!(callback.calls(), 1);
+    assert!(manager.interstitial_by_tab.get(&62).is_none());
+    let tab = manager.tabs.iter().find(|tab| tab.id == 62).expect("tab");
+    assert_eq!(tab.workspace_id, 2);
+}
+
+#[test]
+fn shutdown_cancels_all_pending_reputation_callbacks() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 63, "https://malware.fixture.test/shutdown");
+    seed_reputation_generation(&mut manager, 63, 10);
+    let callback = send_reputation_request(
+        &mut manager,
+        506,
+        63,
+        "https://malware.fixture.test/shutdown",
+        10,
+    );
+    assert_eq!(manager.pending_reputation_checks.len(), 1);
+    manager.close_all_browsers();
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    assert!(manager.pending_reputation_checks.is_empty());
+    let _ = manager.pump_events();
+    assert_eq!(callback.calls(), 1);
+    assert!(manager.interstitial_by_tab.is_empty());
+}
+
+#[test]
+fn queued_reputation_request_arriving_during_shutdown_is_cancelled() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 64, "https://malware.fixture.test/late");
+    seed_reputation_generation(&mut manager, 64, 18);
+    manager.close_all_browsers();
+    let callback = crate::events::TestReputationCheckCallback::default();
+    manager
+        .event_sender
+        .send(BrowserEvent::ReputationCheckRequested {
+            request_id: 940,
+            tab_id: 64,
+            url: "https://malware.fixture.test/late".to_string(),
+            generation: 18,
+            callback: crate::events::ReputationCheckCallback::Test(callback.clone()),
+        })
+        .expect("send late shutdown request");
+    manager.pump_events();
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    assert!(manager.pending_reputation_checks.is_empty());
+    assert!(manager.interstitial_by_tab.is_empty());
+}
+
+#[test]
+fn reputation_timeout_sweep_cancels_pending_and_shows_interstitial() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 70, "about:blank");
+    seed_reputation_generation(&mut manager, 70, 11);
+    let callback = crate::events::TestReputationCheckCallback::default();
+    let url = "https://slow.fixture.test/";
+    seed_pending_reputation_check(
+        &mut manager,
+        901,
+        70,
+        url,
+        11,
+        Instant::now() - super::REPUTATION_CHECK_TIMEOUT - Duration::from_secs(1),
+        callback.clone(),
+    );
+    manager.sys = None;
+    let now = Instant::now();
+    manager.last_ram_check = now + Duration::from_secs(60);
+    manager.last_tick = now;
+    let changed = manager.tick();
+    assert!(changed);
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    assert!(manager.pending_reputation_checks.is_empty());
+    assert_eq!(
+        manager.interstitial_by_tab.get(&70).map(|i| i.url.as_str()),
+        Some(url)
+    );
+    let tab = manager.tabs.iter().find(|tab| tab.id == 70).expect("tab");
+    assert_eq!(tab.url, url);
+    assert_ne!(tab.url, "about:blank");
+}
+
+#[test]
+fn unavailable_reputation_worker_fails_closed_with_interstitial() {
+    let mut manager = permission_test_manager();
+    install_failed_reputation_worker(&mut manager, "worker spawn failed");
+    add_reputation_test_tab(&mut manager, 71, "about:blank");
+    seed_reputation_generation(&mut manager, 71, 12);
+    let target = "https://malware.fixture.test/unavailable";
+    let callback = send_reputation_request(&mut manager, 507, 71, target, 12);
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    let interstitial = manager
+        .interstitial_by_tab
+        .get(&71)
+        .expect("fail-closed interstitial");
+    assert_eq!(interstitial.url, target);
+    assert!(interstitial.reason.contains("unavailable"));
+    let tab = manager.tabs.iter().find(|tab| tab.id == 71).expect("tab");
+    assert_eq!(tab.url, target);
+}
+
+#[test]
+fn feed_update_and_local_reload_action_apply_to_next_navigation() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 72, "about:blank");
+    seed_reputation_generation(&mut manager, 72, 13);
+
+    let first = "https://updated.fixture.test/";
+    let allowed = send_reputation_request(&mut manager, 508, 72, first, 13);
+    assert!(wait_for_reputation_callback(&mut manager, &allowed));
+    assert_eq!(allowed.allowed_calls(), 1);
+
+    manager.update_threat_feed_text("updated.fixture.test\n", "update.txt");
+    assert!(wait_until(&mut manager, |manager| !manager
+        .reputation_toasts
+        .is_empty()));
+    let toasts = manager.consume_reputation_toasts();
+    assert!(
+        toasts.iter().any(|(kind, _, message)| matches!(
+            kind,
+            crate::ui::chrome::ToastKind::Success
+        ) && message.contains('1')),
+        "update toast should report entry count: {toasts:?}"
+    );
+    let blocked = send_reputation_request(&mut manager, 509, 72, first, 13);
+    assert!(wait_for_reputation_callback(&mut manager, &blocked));
+    assert_eq!(blocked.blocked_calls(), 1);
+
+    // User-triggered local reload scans the manager's threat-feeds directory.
+    let feed_dir = manager.threat_feeds_dir();
+    std::fs::create_dir_all(&feed_dir).expect("create threat feeds dir");
+    std::fs::write(feed_dir.join("local.txt"), b"reloaded.fixture.test\n")
+        .expect("write local feed");
+    manager.handle_ui_action(UiAction::ReloadThreatFeeds);
+    assert!(wait_until(&mut manager, |manager| !manager
+        .reputation_toasts
+        .is_empty()));
+    let toasts = manager.consume_reputation_toasts();
+    assert!(toasts
+        .iter()
+        .any(|(kind, _, _)| matches!(kind, crate::ui::chrome::ToastKind::Success)));
+    let target = "https://reloaded.fixture.test/";
+    let callback = send_reputation_request(&mut manager, 510, 72, target, 13);
+    assert!(wait_for_reputation_callback(&mut manager, &callback));
+    assert_eq!(callback.blocked_calls(), 1);
+    assert_eq!(
+        manager.interstitial_by_tab.get(&72).map(|i| i.url.as_str()),
+        Some(target)
+    );
+    let _ = std::fs::remove_dir_all(&feed_dir);
+}
+
+#[test]
+fn reputation_lookup_runs_on_worker_thread_and_ui_pump_stays_responsive() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let wake_thread = Arc::new(Mutex::new(None::<String>));
+    let recorded = Arc::clone(&wake_thread);
+    let sender = BrowserEventSender::new(tx, move || {
+        if let Ok(mut guard) = recorded.lock() {
+            *guard = std::thread::current().name().map(|name| name.to_string());
+        }
+    });
+    let mut manager = TabManager::new(
+        sender,
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        test_workspace_cache_root(),
+        &BrowserPreferences::default(),
+        vec![Workspace::default_workspace()],
+        vec![],
+    );
+    add_reputation_test_tab(&mut manager, 80, "about:blank");
+    seed_reputation_generation(&mut manager, 80, 14);
+    manager.update_threat_feed_text("thread.fixture.test\n", "thread.txt");
+    assert!(wait_until(&mut manager, |manager| !manager
+        .reputation_toasts
+        .is_empty()));
+    let _ = manager.consume_reputation_toasts();
+    *wake_thread.lock().expect("wake lock") = None;
+
+    let target = "https://thread.fixture.test/";
+    let started = Instant::now();
+    let callback = send_reputation_request(&mut manager, 511, 80, target, 14);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(wait_for_reputation_callback(&mut manager, &callback));
+    assert_eq!(callback.blocked_calls(), 1);
+    assert_eq!(
+        wake_thread.lock().expect("wake lock").as_deref(),
+        Some(crate::browser::reputation::REPUTATION_WORKER_THREAD_NAME)
+    );
+}
+
+#[test]
+fn stale_generation_verdict_is_cancelled_and_ignored() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 81, "about:blank");
+    seed_reputation_generation(&mut manager, 81, 15);
+    let callback = crate::events::TestReputationCheckCallback::default();
+    manager.pending_reputation_checks.insert(
+        950,
+        super::PendingReputationCheck {
+            tab_id: 81,
+            url: "https://malware.fixture.test/stale".to_string(),
+            generation: 15,
+            callback: crate::events::ReputationCheckCallback::Test(callback.clone()),
+            created_at: Instant::now(),
+        },
+    );
+    // Simulate the browser generation changing before the verdict arrives.
+    manager.tab_active_spawn_generation.insert(81, 16);
+    manager
+        .event_sender
+        .send(BrowserEvent::ReputationVerdictReady {
+            request_id: 950,
+            tab_id: 81,
+            generation: 15,
+            verdict: crate::events::ReputationVerdict {
+                blocked: true,
+                source: "Cached threat feed".to_string(),
+                reason: "stale".to_string(),
+            },
+        })
+        .expect("send stale verdict");
+    manager.pump_events();
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    assert!(manager.interstitial_by_tab.get(&81).is_none());
+}
+
+#[test]
+fn dismissing_interstitial_clears_overlay_and_returns_home_without_history() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 82, "about:blank");
+    seed_reputation_generation(&mut manager, 82, 17);
+    manager.update_threat_feed_text("malware.fixture.test\n", "fixture.txt");
+    assert!(wait_until(&mut manager, |manager| !manager
+        .reputation_toasts
+        .is_empty()));
+    let _ = manager.consume_reputation_toasts();
+    let target = "https://malware.fixture.test/blocked";
+    let callback = send_reputation_request(&mut manager, 512, 82, target, 17);
+    assert!(wait_for_reputation_callback(&mut manager, &callback));
+    assert!(manager.interstitial_by_tab.contains_key(&82));
+
+    manager.handle_ui_action(UiAction::DismissInterstitial { tab_id: 82 });
+    assert!(manager.interstitial_by_tab.get(&82).is_none());
+    let tab = manager.tabs.iter().find(|tab| tab.id == 82).expect("tab");
+    assert_eq!(tab.url, manager.home_url);
+    assert_ne!(tab.url, target);
+    let mut chrome = ChromeState::default();
+    manager.update_chrome_state(&mut chrome);
+    assert!(chrome.interstitial.is_none());
+}
+
+#[test]
+fn reputation_block_clears_pending_initial_navigation_and_keeps_interstitial_on_new_request() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 84, "about:blank");
+    seed_reputation_generation(&mut manager, 84, 19);
+    manager.pending_navigation_checks.insert(
+        84,
+        super::PendingNavigationCheck {
+            target_url: "https://malware.fixture.test/initial".to_string(),
+            deadline: Instant::now() + Duration::from_secs(1),
+            attempt: 0,
+        },
+    );
+    manager.update_threat_feed_text("malware.fixture.test\n", "fixture.txt");
+    assert!(wait_until(&mut manager, |manager| !manager
+        .reputation_toasts
+        .is_empty()));
+    let _ = manager.consume_reputation_toasts();
+
+    let target = "https://malware.fixture.test/initial";
+    let callback = send_reputation_request(&mut manager, 601, 84, target, 19);
+    assert!(wait_for_reputation_callback(&mut manager, &callback));
+    assert!(
+        !manager.pending_navigation_checks.contains_key(&84),
+        "blocking must clear the initial-navigation watchdog so load_url is not reissued"
+    );
+    assert!(manager.interstitial_by_tab.contains_key(&84));
+
+    // A new reputation check request for the tab must not clear the existing
+    // interstitial before its verdict replaces or clears it.
+    let next_callback = crate::events::TestReputationCheckCallback::default();
+    manager.handle_browser_event(BrowserEvent::ReputationCheckRequested {
+        request_id: 602,
+        tab_id: 84,
+        url: "https://malware.fixture.test/next".to_string(),
+        generation: 19,
+        callback: crate::events::ReputationCheckCallback::Test(next_callback.clone()),
+    });
+    assert!(
+        manager.interstitial_by_tab.contains_key(&84),
+        "a new check request must keep the existing interstitial until the verdict"
+    );
+    assert_eq!(
+        manager
+            .interstitial_by_tab
+            .get(&84)
+            .map(|state| state.url.as_str()),
+        Some(target)
+    );
+    assert_eq!(manager.pending_reputation_checks.len(), 1);
+    // Clean up the worker callback deterministically.
+    manager.close_tab(84);
+    let _ = manager.pump_events();
+}
+
+#[test]
+fn dismissing_interstitial_restores_previous_page_url_and_title_when_available() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 85, "https://previous.example/page");
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 85) {
+        tab.title = "Previous page".to_string();
+    }
+    seed_reputation_generation(&mut manager, 85, 20);
+    manager.update_threat_feed_text("malware.fixture.test\n", "fixture.txt");
+    assert!(wait_until(&mut manager, |manager| !manager
+        .reputation_toasts
+        .is_empty()));
+    let _ = manager.consume_reputation_toasts();
+    let target = "https://malware.fixture.test/blocked";
+    let callback = send_reputation_request(&mut manager, 603, 85, target, 20);
+    assert!(wait_for_reputation_callback(&mut manager, &callback));
+    assert!(manager.interstitial_by_tab.contains_key(&85));
+    let blocked = manager.tabs.iter().find(|tab| tab.id == 85).expect("tab");
+    assert_eq!(blocked.url, target);
+    assert_eq!(blocked.title, "Blocked site");
+
+    manager.handle_ui_action(UiAction::DismissInterstitial { tab_id: 85 });
+    assert!(manager.interstitial_by_tab.get(&85).is_none());
+    let restored = manager.tabs.iter().find(|tab| tab.id == 85).expect("tab");
+    assert_eq!(restored.url, "https://previous.example/page");
+    assert_eq!(restored.title, "Previous page");
+}
+
+#[test]
+fn close_all_browsers_requests_reputation_shutdown_without_blocking() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 86, "about:blank");
+    seed_reputation_generation(&mut manager, 86, 21);
+    let callback = send_reputation_request(&mut manager, 604, 86, "https://slow.fixture.test/", 21);
+    let started = Instant::now();
+    manager.close_all_browsers();
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "close_all_browsers must not block waiting for worker shutdown: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while manager.reputation_shutdown_pending() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(manager.poll_reputation_shutdown());
+    assert!(!manager.reputation_shutdown_pending());
+}
+
+#[test]
+fn fail_closed_reputation_event_shows_interstitial_without_blank_navigation() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 87, "about:blank");
+    seed_reputation_generation(&mut manager, 87, 22);
+    manager
+        .event_sender
+        .send(BrowserEvent::ReputationFailClosed {
+            tab_id: 87,
+            url: "https://malware.fixture.test/fail-closed".to_string(),
+            generation: 22,
+            reason: "The navigation was blocked because no CEF callback was available".to_string(),
+        })
+        .expect("send fail-closed event");
+    assert!(manager.pump_events());
+    let tab = manager.tabs.iter().find(|tab| tab.id == 87).expect("tab");
+    assert_eq!(tab.url, "https://malware.fixture.test/fail-closed");
+    let interstitial = manager
+        .interstitial_by_tab
+        .get(&87)
+        .expect("fail-closed interstitial");
+    assert!(interstitial.reason.contains("no CEF callback"));
+    assert_eq!(interstitial.url, tab.url);
 }

@@ -1,13 +1,17 @@
 use super::{
-    adblock_applies_to, create_adblock_engine, effective_tab_adblock_enabled,
-    filter_list_candidates, filter_list_hash_matches, load_filter_list_from_candidates,
-    map_resource_type, read_filter_list_limited, route_open_url, FirstPartyUrl, TabRequestHandler,
-    MAX_FILTER_LIST_BYTES, STARTER_RULES,
+    adblock_applies_to, begin_reputation_check_request, create_adblock_engine,
+    effective_tab_adblock_enabled, filter_list_candidates, filter_list_hash_matches,
+    load_filter_list_from_candidates, map_resource_type, read_filter_list_limited, route_open_url,
+    should_defer_main_frame_to_reputation, FirstPartyUrl, TabRequestHandler, MAX_FILTER_LIST_BYTES,
+    STARTER_RULES,
 };
-use crate::events::{BrowserEvent, BrowserEventSender, QueuedBrowserEvent};
+use crate::events::{
+    BrowserEvent, BrowserEventSender, QueuedBrowserEvent, ReputationCheckCallback,
+    TestReputationCheckCallback,
+};
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
-use cef::{Errorcode, ImplRequestHandler, ResourceType, WindowOpenDisposition};
+use cef::{Errorcode, ImplRequestHandler, ResourceType, ReturnValue, WindowOpenDisposition};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
@@ -691,4 +695,148 @@ fn tab_request_handler_suppresses_subresource_certificate_error_event() {
         drain_handler_events(&rx).is_empty(),
         "a subresource certificate error must not emit a top-level Banking event or toast"
     );
+}
+
+#[test]
+fn only_main_frame_http_s_navigations_defer_to_reputation() {
+    assert!(should_defer_main_frame_to_reputation(
+        ResourceType::MAIN_FRAME,
+        "https://malware.fixture.test/path"
+    ));
+    assert!(should_defer_main_frame_to_reputation(
+        ResourceType::MAIN_FRAME,
+        "http://malware.fixture.test/path"
+    ));
+    assert!(!should_defer_main_frame_to_reputation(
+        ResourceType::MAIN_FRAME,
+        "about:blank"
+    ));
+    assert!(!should_defer_main_frame_to_reputation(
+        ResourceType::MAIN_FRAME,
+        "chrome://settings"
+    ));
+    assert!(!should_defer_main_frame_to_reputation(
+        ResourceType::MAIN_FRAME,
+        "view-source:https://example.test/"
+    ));
+    assert!(!should_defer_main_frame_to_reputation(
+        ResourceType::MAIN_FRAME,
+        "not a url"
+    ));
+    assert!(!should_defer_main_frame_to_reputation(
+        ResourceType::SUB_FRAME,
+        "https://malware.fixture.test/frame"
+    ));
+    assert!(!should_defer_main_frame_to_reputation(
+        ResourceType::SCRIPT,
+        "https://malware.fixture.test/script.js"
+    ));
+    assert!(!should_defer_main_frame_to_reputation(
+        ResourceType::XHR,
+        "https://malware.fixture.test/api"
+    ));
+}
+
+#[test]
+fn main_frame_reputation_handler_emits_async_request_with_generation() {
+    let (sender, rx) = handler_test_sender();
+    let callback = TestReputationCheckCallback::default();
+    let value = begin_reputation_check_request(
+        41,
+        1,
+        &sender,
+        "https://malware.fixture.test/path",
+        Some(ReputationCheckCallback::Test(callback.clone())),
+    );
+    assert_eq!(value.get_raw(), ReturnValue::CONTINUE_ASYNC.get_raw());
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrowserEvent::ReputationCheckRequested {
+            request_id,
+            tab_id,
+            url,
+            generation,
+            callback: event_callback,
+        } => {
+            assert!(*request_id >= 1);
+            assert_eq!(*tab_id, 41);
+            assert_eq!(url, "https://malware.fixture.test/path");
+            assert_eq!(*generation, 1);
+            assert!(format!("{event_callback:?}").contains("Test"));
+        }
+        other => panic!("expected reputation check request, got {other:?}"),
+    }
+    if let BrowserEvent::ReputationCheckRequested { callback, .. } =
+        events.into_iter().next().expect("event")
+    {
+        callback.block();
+    }
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    assert_eq!(callback.allowed_calls(), 0);
+}
+
+#[test]
+fn reputation_handler_cancels_fail_closed_when_event_channel_closed() {
+    let (sender, rx) = handler_test_sender();
+    let callback = TestReputationCheckCallback::default();
+    drop(rx);
+    let value = begin_reputation_check_request(
+        42,
+        2,
+        &sender,
+        "https://malware.fixture.test/path",
+        Some(ReputationCheckCallback::Test(callback.clone())),
+    );
+    assert_eq!(value.get_raw(), ReturnValue::CANCEL.get_raw());
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+}
+
+#[test]
+fn missing_reputation_callback_emits_fail_closed_block_event() {
+    let (sender, rx) = handler_test_sender();
+    let value = begin_reputation_check_request(
+        43,
+        5,
+        &sender,
+        "https://malware.fixture.test/no-callback",
+        None,
+    );
+    assert_eq!(value.get_raw(), ReturnValue::CANCEL.get_raw());
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrowserEvent::ReputationFailClosed {
+            tab_id,
+            url,
+            generation,
+            reason,
+        } => {
+            assert_eq!(*tab_id, 43);
+            assert_eq!(url, "https://malware.fixture.test/no-callback");
+            assert_eq!(*generation, 5);
+            assert!(reason.contains("no CEF callback"));
+            assert!(!reason.is_empty());
+        }
+        other => panic!("expected fail-closed reputation event, got {other:?}"),
+    }
+}
+
+#[test]
+fn closed_channel_reputation_request_emits_nothing_and_cancels_once() {
+    let (sender, rx) = handler_test_sender();
+    let callback = TestReputationCheckCallback::default();
+    drop(rx);
+    let value = begin_reputation_check_request(
+        44,
+        6,
+        &sender,
+        "https://malware.fixture.test/send-failure",
+        Some(ReputationCheckCallback::Test(callback.clone())),
+    );
+    assert_eq!(value.get_raw(), ReturnValue::CANCEL.get_raw());
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
 }

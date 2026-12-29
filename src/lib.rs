@@ -1696,12 +1696,19 @@ impl KasumiBrowserHandler {
             self.chrome_state.preferences.rail_expanded != preferences.rail_expanded;
         self.chrome_state.set_preferences(preferences.clone());
         tracing::info!(
-            "Applied preferences: search={}, home={}, adblock={}, idle={}m, workspace_storage={}",
+            "Applied preferences: search={}, home={}, adblock={}, idle={}m, workspace_storage={}, url_reputation_remote={}",
             preferences.search_engine.label(),
             preferences.home_url(),
             preferences.adblock_enabled,
             preferences.idle_timeout_minutes,
-            preferences.workspace_storage_default.label()
+            preferences.workspace_storage_default.label(),
+            if preferences.web_risk_api_key.is_empty()
+                && preferences.web_risk_proxy.is_empty()
+            {
+                "local-only"
+            } else {
+                "configured"
+            }
         );
 
         if let Some(storage) = self.storage_handle.as_ref() {
@@ -1993,11 +2000,13 @@ fn shutdown_wait_ready(
     ticks: u32,
     bank_cleanup_pending: bool,
     bank_cleanup_elapsed: Option<std::time::Duration>,
+    reputation_shutdown_pending: bool,
 ) -> bool {
     let browser_done = pending_browser_closes == 0 || ticks >= SHUTDOWN_MAX_WAIT_TICKS;
     let bank_done = !bank_cleanup_pending
         || bank_cleanup_elapsed.is_some_and(|elapsed| elapsed >= BANK_EXIT_CLEANUP_TIMEOUT);
-    browser_done && bank_done
+    let reputation_done = !reputation_shutdown_pending;
+    browser_done && bank_done && reputation_done
 }
 
 /// Decide whether the shared overlay may show and take focus. macOS and
@@ -2566,6 +2575,11 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         let restored_downloads = StorageManager::load_downloads(&db_path).unwrap_or_default();
         let restored_permissions =
             StorageManager::load_site_permissions(&db_path).unwrap_or_default();
+        let restored_threat_feed =
+            StorageManager::load_threat_feed(&db_path).unwrap_or_else(|error| {
+                tracing::warn!("Could not load cached threat feed entries: {error}");
+                Vec::new()
+            });
 
         let (tx, rx) = crossbeam_channel::unbounded();
         let wake_proxy = self.wake_proxy.clone();
@@ -2592,6 +2606,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         tab_manager.request_history_refresh();
         tab_manager.seed_downloads(restored_downloads);
         tab_manager.seed_site_permissions(restored_permissions);
+        tab_manager.seed_threat_feed(restored_threat_feed);
         tab_manager.restore_session(restored_tabs);
 
         self.window = Some(Arc::clone(&window));
@@ -3038,9 +3053,8 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                 tm.shutdown_downloads();
                 tm.close_all_browsers();
             }
-            if let Some(storage) = self.storage_handle.as_ref() {
-                storage.flush_wal();
-            }
+            // The reputation worker drains queued feed persistence off-thread;
+            // WAL flush waits until that worker stops in the shutdown tick loop.
         }
 
         let mut redraw_needed = std::mem::take(&mut self.needs_redraw);
@@ -3063,6 +3077,9 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                 self.chrome_state.show_toast(kind, title, message);
             }
             for (kind, title, message) in tm.consume_bank_toasts() {
+                self.chrome_state.show_toast(kind, title, message);
+            }
+            for (kind, title, message) in tm.consume_reputation_toasts() {
                 self.chrome_state.show_toast(kind, title, message);
             }
             if let Some(profiles) = tm.consume_browser_profiles() {
@@ -3144,7 +3161,23 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                 .as_ref()
                 .is_some_and(|tm| tm.bank_cleanup_pending());
             let bank_elapsed = self.shutdown_started_at.map(|started| started.elapsed());
-            if shutdown_wait_ready(pending, self.shutdown_ticks, bank_pending, bank_elapsed) {
+            let reputation_pending = if let Some(tm) = self.tab_manager.as_mut() {
+                if tm.reputation_shutdown_pending() {
+                    true
+                } else {
+                    tm.poll_reputation_shutdown();
+                    false
+                }
+            } else {
+                false
+            };
+            if shutdown_wait_ready(
+                pending,
+                self.shutdown_ticks,
+                bank_pending,
+                bank_elapsed,
+                reputation_pending,
+            ) {
                 if pending > 0 {
                     tracing::info!(
                         "Proceeding to CEF shutdown with {} close callback(s) pending",
@@ -3163,10 +3196,11 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                     self.shutdown_ticks
                 );
                 self.shutdown_finalization_requested = true;
-                // Wait for the SQLite worker to apply queued writes and
-                // checkpoint the WAL before tearing down / exiting. No new
-                // writes are accepted once shutdown_requested is set.
+                // The reputation worker has stopped; wait for the SQLite
+                // worker to apply queued writes (including feed persistence)
+                // and checkpoint the WAL before tearing down / exiting.
                 if let Some(storage) = self.storage_handle.as_ref() {
+                    storage.flush_wal();
                     if let Err(error) =
                         storage.flush_wal_blocking(std::time::Duration::from_secs(5))
                     {

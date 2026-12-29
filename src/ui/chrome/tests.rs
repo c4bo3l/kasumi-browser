@@ -15,16 +15,17 @@ use super::{
     rail_menu_click_outside, rail_menu_items, rail_menu_metrics, rail_menu_ui_action,
     rail_status_icon_size, rail_tooltip_enabled, rail_tooltip_metrics, recover_surface_frame,
     register_material_icon_font, repaint_deadline, resolve_omnibox, resolve_omnibox_with_search,
-    sanitize_chrome_text, surface_skip_policy, tab_close_center, tab_status_center,
-    take_due_repaint, tooltip_size_for_text, top_hud_tooltip_anchor, truncate_title,
-    workspace_form_actions, workspace_rail_entries, BookmarkInfo, ChromePalette, ChromeRenderer,
-    ChromeState, ChromeTheme, CommandAction, DevToolsHudAction, DownloadBadge, DownloadSummary,
-    OverlayPaintOutcome, PermissionPrompt, PermissionPromptKind, PrintDialogState, RailEntry,
-    RailIcon, RailMenuAction, SettingsTab, SurfaceRecovery, SurfaceRecoveryTarget,
-    SurfaceSkipPolicy, SurfaceSkipStatus, TabDisplayState, TabInfo, ToastKind, TopHudNav,
-    WorkspaceInfo, RAIL_STATUS_HEIGHT, RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED,
-    SURFACE_RETRY_INITIAL_DELAY, SURFACE_RETRY_MAX_DELAY, TOOLTIP_HEIGHT_COLLAPSED,
-    TOOLTIP_HEIGHT_EXPANDED, TOOLTIP_MAX_WIDTH, TOP_HUD_BUTTON_SIZE,
+    sanitize_chrome_text, sanitize_interstitial_field, surface_skip_policy, tab_close_center,
+    tab_status_center, take_due_repaint, threat_feeds_reload_action, tooltip_size_for_text,
+    top_hud_tooltip_anchor, truncate_title, workspace_form_actions, workspace_rail_entries,
+    BookmarkInfo, ChromePalette, ChromeRenderer, ChromeState, ChromeTheme, CommandAction,
+    DevToolsHudAction, DownloadBadge, DownloadSummary, InterstitialState, OverlayPaintOutcome,
+    PermissionPrompt, PermissionPromptKind, PrintDialogState, RailEntry, RailIcon, RailMenuAction,
+    SettingsTab, SurfaceRecovery, SurfaceRecoveryTarget, SurfaceSkipPolicy, SurfaceSkipStatus,
+    TabDisplayState, TabInfo, ToastKind, TopHudNav, WorkspaceInfo, RAIL_STATUS_HEIGHT,
+    RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED, SURFACE_RETRY_INITIAL_DELAY,
+    SURFACE_RETRY_MAX_DELAY, TOOLTIP_HEIGHT_COLLAPSED, TOOLTIP_HEIGHT_EXPANDED, TOOLTIP_MAX_WIDTH,
+    TOP_HUD_BUTTON_SIZE,
 };
 use crate::config::{
     BrowserPreferences, SearchEngine, Workspace, WorkspaceColor, WorkspaceIcon,
@@ -3835,4 +3836,276 @@ fn toast_geometry_stays_inside_narrow_windows() {
     assert!(width >= 1.0);
     assert!(pos.x >= screen.left());
     assert!(pos.x + width <= screen.right() + 0.01);
+}
+
+fn collect_rendered_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Rect, String)> {
+    fn visit(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                out.push((rect, text.galley.text().to_string()));
+            }
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    visit(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in shapes {
+        visit(&clipped.shape, &mut out);
+    }
+    out
+}
+
+#[test]
+fn interstitial_state_is_modal_and_sanitizes_fields() {
+    let mut state = ChromeState::default();
+    state.interstitial = Some(InterstitialState {
+        tab_id: 4,
+        url: "https://malware.fixture.test/\u{202e}spoof\npath".to_string(),
+        source: "Cached threat feed (fixture.txt)".to_string(),
+        reason: "Matched local threat entry host:malware.fixture.test".to_string(),
+    });
+    assert!(state.has_modal_overlay());
+    assert!(state.has_overlay());
+    assert!(!state.is_toast_only());
+    state.show_toast(
+        ToastKind::Success,
+        "Threat feeds",
+        "Loaded 1 threat feed entries",
+    );
+    assert!(
+        state.toast.is_none(),
+        "toasts must queue behind the interstitial modal"
+    );
+    assert_eq!(state.pending_toasts.len(), 1);
+    state.interstitial = None;
+    assert!(!state.has_modal_overlay());
+    state.promote_pending_toast();
+    assert!(state.toast.is_some());
+
+    assert_eq!(
+        sanitize_interstitial_field("  https://a.test/\u{202e}x\n  ", 80),
+        "https://a.test/ x"
+    );
+    assert!(
+        sanitize_interstitial_field(&"a".repeat(500), 120)
+            .chars()
+            .count()
+            <= 120
+    );
+}
+
+#[test]
+fn interstitial_renders_opaque_card_and_escape_dismisses() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 760.0));
+    let mut state = ChromeState::default();
+    state.interstitial = Some(InterstitialState {
+        tab_id: 12,
+        url: "https://malware.fixture.test/path".to_string(),
+        source: "Cached threat feed (fixture.txt)".to_string(),
+        reason: "Matched local threat entry host:malware.fixture.test".to_string(),
+    });
+    let mut actions = Vec::new();
+    let mut output = None;
+    for _ in 0..2 {
+        clear_textures(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ChromeRenderer::build_interstitial(ui.ctx(), &state, &mut actions);
+            },
+        );
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let frame = ctx.run_ui(raw, |ui| {
+            ChromeRenderer::build_interstitial(ui.ctx(), &state, &mut actions);
+        });
+        output = Some(frame);
+    }
+    let frame = output.expect("interstitial frame");
+    let texts = collect_rendered_texts(&frame.shapes);
+    let joined: String = texts
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("Dangerous site blocked"));
+    assert!(joined.contains("https://malware.fixture.test/path"));
+    assert!(joined.contains("Cached threat feed (fixture.txt)"));
+    assert!(joined.contains("host:malware.fixture.test"));
+    assert!(joined.contains("Back to safety"));
+
+    let ctx = egui::Context::default();
+    let mut actions = Vec::new();
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        ChromeRenderer::build_interstitial(ui.ctx(), &state, &mut actions);
+    });
+    out.textures_delta.clear();
+    assert_eq!(actions, vec![UiAction::DismissInterstitial { tab_id: 12 }]);
+}
+
+#[test]
+fn settings_privacy_section_masks_api_key_and_renders_reload_control() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 760.0));
+    let mut state = ChromeState::default();
+    state.workspaces = vec![WorkspaceInfo {
+        id: 1,
+        name: "Personal".to_string(),
+        icon: WorkspaceIcon::Work,
+        color: WorkspaceColor::Blue,
+        storage_mode: None,
+        is_default: true,
+        is_active: true,
+    }];
+    state.active_workspace_id = 1;
+    state.preferences.web_risk_api_key = "user-secret-key".to_string();
+    state.preferences.web_risk_proxy = "https://proxy.example.test/hashes:search".to_string();
+    state.open_settings();
+    let mut actions = Vec::new();
+    let mut output = None;
+    for _ in 0..3 {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut frame = ctx.run_ui(raw, |ui| {
+            ChromeRenderer::build_settings(ui.ctx(), &mut state, &mut actions);
+        });
+        frame.textures_delta.clear();
+        output = Some(frame);
+    }
+    let frame = output.expect("settings frame");
+    let texts = collect_rendered_texts(&frame.shapes);
+    let joined: String = texts
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("PRIVACY"));
+    assert!(joined.contains("URL REPUTATION"));
+    assert!(joined.contains("Reload local threat feeds"));
+    assert!(joined.contains("Web Risk API key"));
+    assert!(joined.contains("Proxy endpoint"));
+    assert!(
+        !joined.contains("user-secret-key"),
+        "password-masked API key must not render as plain text"
+    );
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn settings_reload_threat_feeds_button_action_maps_only_on_click() {
+    assert_eq!(
+        threat_feeds_reload_action(true),
+        Some(UiAction::ReloadThreatFeeds)
+    );
+    assert_eq!(threat_feeds_reload_action(false), None);
+}
+
+#[test]
+fn chrome_state_debug_redacts_web_risk_api_key_drafts() {
+    let mut state = ChromeState::default();
+    state.preferences.web_risk_api_key = "user-secret-key".to_string();
+    state.settings_draft.web_risk_api_key = "user-secret-key".to_string();
+    state.settings_web_risk_api_key_draft = "user-secret-key".to_string();
+    let debug = format!("{state:?}");
+    assert!(!debug.contains("user-secret-key"));
+    assert!(debug.contains("<redacted>"));
+}
+
+#[test]
+fn settings_preserves_partial_proxy_draft_and_applies_valid_values() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 760.0));
+    let mut state = ChromeState::default();
+    state.workspaces = vec![WorkspaceInfo {
+        id: 1,
+        name: "Personal".to_string(),
+        icon: WorkspaceIcon::Work,
+        color: WorkspaceColor::Blue,
+        storage_mode: None,
+        is_default: true,
+        is_active: true,
+    }];
+    state.active_workspace_id = 1;
+    state.open_settings();
+
+    // Simulate intermediate typing in the proxy and key fields.
+    state.settings_web_risk_proxy_draft = "https://".to_string();
+    state.settings_web_risk_api_key_draft = "  ".to_string();
+    let mut actions = Vec::new();
+    for _ in 0..2 {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut frame = ctx.run_ui(raw, |ui| {
+            ChromeRenderer::build_settings(ui.ctx(), &mut state, &mut actions);
+        });
+        frame.textures_delta.clear();
+    }
+    assert_eq!(state.settings_web_risk_proxy_draft, "https://");
+    assert_eq!(state.settings_web_risk_api_key_draft, "  ");
+    assert_eq!(state.preferences.web_risk_proxy, "");
+    assert_eq!(state.preferences.web_risk_api_key, "");
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, UiAction::ApplyPreferences(_))),
+        "partial/invalid drafts must not apply or wipe the draft: {actions:?}"
+    );
+
+    // A complete valid proxy and trimmed key apply through autosave.
+    state.settings_web_risk_proxy_draft = "https://proxy.example.test/hashes:search".to_string();
+    state.settings_web_risk_api_key_draft = " user-key ".to_string();
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let mut frame = ctx.run_ui(raw, |ui| {
+        ChromeRenderer::build_settings(ui.ctx(), &mut state, &mut actions);
+    });
+    frame.textures_delta.clear();
+    assert_eq!(
+        state.preferences.web_risk_proxy,
+        "https://proxy.example.test/hashes:search"
+    );
+    assert_eq!(state.preferences.web_risk_api_key, "user-key");
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            UiAction::ApplyPreferences(prefs)
+                if prefs.web_risk_api_key == "user-key"
+                    && prefs.web_risk_proxy == "https://proxy.example.test/hashes:search"
+        )),
+        "valid values must emit ApplyPreferences: {actions:?}"
+    );
+    // Raw draft text is preserved while editing.
+    assert_eq!(
+        state.settings_web_risk_proxy_draft,
+        "https://proxy.example.test/hashes:search"
+    );
+    assert_eq!(state.settings_web_risk_api_key_draft, " user-key ");
 }

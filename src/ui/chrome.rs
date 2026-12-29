@@ -1097,6 +1097,35 @@ pub enum RailMenuOutcome {
     Action(UiAction),
 }
 
+/// State for the native malicious-navigation interstitial. One tab at a time
+/// shows its blocked target, verdict source, and reason; the tab's URL stays on
+/// the blocked target until the user chooses Back to safety.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterstitialState {
+    pub tab_id: u64,
+    pub url: String,
+    pub source: String,
+    pub reason: String,
+}
+
+const INTERSTITIAL_WIDTH: f32 = 560.0;
+
+/// Map the Settings "Reload local threat feeds" button click to its UI action.
+pub fn threat_feeds_reload_action(clicked: bool) -> Option<UiAction> {
+    clicked.then_some(UiAction::ReloadThreatFeeds)
+}
+
+/// Sanitize and truncate one interstitial field so page-controlled text cannot
+/// spoof chrome or overflow the native card.
+pub fn sanitize_interstitial_field(value: &str, max_chars: usize) -> String {
+    sanitize_chrome_text(value)
+        .chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// Page selected inside the native Settings dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -1192,6 +1221,9 @@ pub struct ChromeState {
     /// Main-window rect of the top HUD Downloads button, used to anchor its
     /// bubble directly beneath the button.
     pub downloads_button_rect: Option<egui::Rect>,
+    /// Native malicious-navigation interstitial. Modal and highest priority so
+    /// a blocked main-frame navigation never renders as about:blank.
+    pub interstitial: Option<InterstitialState>,
     /// Highest-priority modal: a CEF WebRTC permission request awaiting a reply.
     pub permission_prompt: Option<PermissionPrompt>,
     /// Native display/window picker for a `getDisplayMedia` request.
@@ -1253,6 +1285,10 @@ pub struct ChromeState {
     pub bookmark_manager_open: bool,
     /// Working copy edited by the Settings overlay; committed on every change.
     pub settings_draft: BrowserPreferences,
+    /// Raw URL-reputation text drafts preserved while editing so partial or
+    /// temporarily invalid proxy/key input is never wiped by normalization.
+    pub settings_web_risk_api_key_draft: String,
+    pub settings_web_risk_proxy_draft: String,
     /// Workspace currently selected in the Settings editor.
     pub selected_workspace_id: Option<u64>,
     /// Separate draft for renaming/recolouring the selected workspace.
@@ -1282,6 +1318,27 @@ pub struct ChromeState {
     pub browser_import_progress: String,
     /// Outcome of the most recent import attempt.
     pub browser_import_report: Option<ImportReport>,
+}
+
+impl std::fmt::Debug for ChromeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChromeState")
+            .field("active_tab_id", &self.active_tab_id)
+            .field("active_workspace_id", &self.active_workspace_id)
+            .field("tabs", &self.tabs.len())
+            .field("settings_open", &self.settings_open)
+            .field("preferences", &self.preferences)
+            .field("settings_draft", &self.settings_draft)
+            .field(
+                "web_risk_key_draft",
+                &if self.settings_web_risk_api_key_draft.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ChromeState {
@@ -1328,6 +1385,7 @@ impl Default for ChromeState {
             menu_selection: 0,
             downloads_open: false,
             downloads_button_rect: None,
+            interstitial: None,
             permission_prompt: None,
             display_media_picker: None,
             print_dialog: None,
@@ -1359,6 +1417,8 @@ impl Default for ChromeState {
             settings_tab: SettingsTab::General,
             bookmark_manager_open: false,
             settings_draft: BrowserPreferences::default(),
+            settings_web_risk_api_key_draft: String::new(),
+            settings_web_risk_proxy_draft: String::new(),
             selected_workspace_id: None,
             workspace_edit_name_draft: String::new(),
             workspace_edit_icon_draft: WorkspaceIcon::default(),
@@ -1572,7 +1632,8 @@ impl ChromeState {
 
     /// True when the shared overlay must capture pointer/keyboard input.
     pub fn has_modal_overlay(&self) -> bool {
-        self.permission_prompt.is_some()
+        self.interstitial.is_some()
+            || self.permission_prompt.is_some()
             || self.print_dialog.is_some()
             || self.display_media_picker.is_some()
             || self.find_bar_open
@@ -1601,6 +1662,9 @@ impl ChromeState {
 
     /// Open the find bar and focus its input on the next overlay frame.
     pub fn open_find_bar(&mut self) {
+        if self.interstitial.is_some() {
+            return;
+        }
         self.find_bar_open = true;
         self.find_focus_requested = true;
         // Find and the modal palette never share the overlay at once.
@@ -1661,6 +1725,9 @@ impl ChromeState {
 
     /// Open the command palette seeded with the active tab's current address.
     pub fn open_command_palette(&mut self) {
+        if self.interstitial.is_some() {
+            return;
+        }
         self.dismiss_find_for_overlay();
         if !self.command_palette_open {
             self.command_palette_query = self.omnibox_text.clone();
@@ -1695,6 +1762,9 @@ impl ChromeState {
 
     /// Open the top HUD workspace dropdown in the shared transparent overlay.
     pub fn open_workspace_menu(&mut self) {
+        if self.interstitial.is_some() {
+            return;
+        }
         self.dismiss_find_for_overlay();
         self.command_palette_open = false;
         self.command_palette_query.clear();
@@ -1740,6 +1810,9 @@ impl ChromeState {
     }
 
     pub fn open_tab_menu(&mut self, tab_id: u64, anchor: egui::Pos2) {
+        if self.interstitial.is_some() {
+            return;
+        }
         self.dismiss_find_for_overlay();
         // The palette and menu share one transparent overlay window and must
         // never both claim it. Clearing the palette here also avoids a stale
@@ -1818,6 +1891,9 @@ impl ChromeState {
 
     /// Open the Arc/Edge-style downloads bubble in the shared overlay.
     pub fn open_downloads(&mut self) {
+        if self.interstitial.is_some() {
+            return;
+        }
         self.dismiss_find_for_overlay();
         self.command_palette_open = false;
         self.command_palette_query.clear();
@@ -1885,6 +1961,9 @@ impl ChromeState {
     /// committed preferences. Workspace controls get their own page so the
     /// dialog stays manageable as features are added.
     pub fn open_settings_tab(&mut self, tab: SettingsTab) {
+        if self.interstitial.is_some() {
+            return;
+        }
         self.command_palette_open = false;
         self.command_palette_query.clear();
         self.command_selection = 0;
@@ -1898,6 +1977,8 @@ impl ChromeState {
         self.downloads_open = false;
         self.settings_tab = tab;
         self.settings_draft = self.preferences.clone();
+        self.settings_web_risk_api_key_draft = self.preferences.web_risk_api_key.clone();
+        self.settings_web_risk_proxy_draft = self.preferences.web_risk_proxy.clone();
         self.workspace_create_mode = false;
         self.reset_workspace_create_draft();
         self.sync_workspace_draft();
@@ -1939,6 +2020,8 @@ impl ChromeState {
     pub fn close_settings(&mut self) {
         self.settings_open = false;
         self.settings_draft = self.preferences.clone();
+        self.settings_web_risk_api_key_draft = self.preferences.web_risk_api_key.clone();
+        self.settings_web_risk_proxy_draft = self.preferences.web_risk_proxy.clone();
         self.workspace_create_mode = false;
         self.reset_workspace_create_draft();
         self.reset_bookmark_editor();
@@ -1947,6 +2030,9 @@ impl ChromeState {
     /// Open the standalone bookmark manager dialog on the shared native
     /// overlay. It has its own shortcut and never requires opening Settings.
     pub fn open_bookmark_manager(&mut self) {
+        if self.interstitial.is_some() {
+            return;
+        }
         self.dismiss_find_for_overlay();
         self.command_palette_open = false;
         self.command_palette_query.clear();
@@ -1970,6 +2056,9 @@ impl ChromeState {
 
     /// Open the standalone history manager on the shared native overlay.
     pub fn open_history(&mut self) {
+        if self.interstitial.is_some() {
+            return;
+        }
         self.history_clear_confirm = false;
         self.history_visible_count = HISTORY_VISIBLE_PAGE_SIZE;
         self.dismiss_find_for_overlay();
@@ -4745,6 +4834,150 @@ impl ChromeRenderer {
         let _ = rail.response.rect;
     }
 
+    /// Draw the native malicious-navigation interstitial in the shared overlay.
+    /// It is an opaque modal surface (full-screen backdrop + centered card) so
+    /// the blocked target is always visible instead of a blank page.
+    pub fn build_interstitial(
+        ctx: &egui::Context,
+        state: &ChromeState,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let Some(interstitial) = state.interstitial.as_ref() else {
+            return;
+        };
+        let tab_id = interstitial.tab_id;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            actions.push(UiAction::DismissInterstitial { tab_id });
+            return;
+        }
+        let palette = state.palette();
+        let screen = ctx.viewport_rect();
+        let url_text = sanitize_interstitial_field(&interstitial.url, 180);
+        let source_text = sanitize_interstitial_field(&interstitial.source, 120);
+        let reason_text = sanitize_interstitial_field(&interstitial.reason, 220);
+        let width = INTERSTITIAL_WIDTH.min((screen.width() - 24.0).max(280.0));
+
+        egui::Area::new(egui::Id::new("kasumi_interstitial_backdrop"))
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .movable(false)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::ZERO, palette.palette_bg);
+            });
+
+        let mut back_clicked = false;
+        let mut card_rect = egui::Rect::from_center_size(screen.center(), vec2(width, 0.0));
+        egui::Area::new(egui::Id::new("kasumi_interstitial"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_pos(screen.center())
+            .movable(false)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                card_rect = Frame::NONE
+                    .fill(palette.palette_bg)
+                    .stroke(Stroke::new(1.5_f32, palette.shield_disabled))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(22, 20))
+                    .show(ui, |ui| {
+                        ui.style_mut().text_styles.insert(
+                            egui::TextStyle::Body,
+                            FontId::new(14.0, FontFamily::Proportional),
+                        );
+                        ui.style_mut().text_styles.insert(
+                            egui::TextStyle::Button,
+                            FontId::new(13.5, FontFamily::Proportional),
+                        );
+                        ui.style_mut().text_styles.insert(
+                            egui::TextStyle::Heading,
+                            FontId::new(19.0, FontFamily::Proportional),
+                        );
+                        ui.style_mut().text_styles.insert(
+                            egui::TextStyle::Small,
+                            FontId::new(12.0, FontFamily::Proportional),
+                        );
+                        let visuals = ui.visuals_mut();
+                        visuals.override_text_color = Some(palette.text_strong);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Dangerous site blocked")
+                                    .size(19.0)
+                                    .strong()
+                                    .color(palette.text_strong),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Kasumi blocked this page based on its URL reputation.")
+                                .size(13.5)
+                                .color(palette.text),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("BLOCKED URL")
+                                .size(11.5)
+                                .strong()
+                                .color(palette.rail_accent),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&url_text)
+                                    .size(12.5)
+                                    .color(palette.text_strong),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("SOURCE")
+                                .size(11.5)
+                                .strong()
+                                .color(palette.rail_accent),
+                        );
+                        ui.label(
+                            RichText::new(&source_text)
+                                .size(12.5)
+                                .color(palette.palette_subtext),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("REASON")
+                                .size(11.5)
+                                .strong()
+                                .color(palette.rail_accent),
+                        );
+                        ui.label(
+                            RichText::new(&reason_text)
+                                .size(12.5)
+                                .color(palette.palette_subtext),
+                        );
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                back_clicked = material_button(
+                                    ui,
+                                    RailIcon::ArrowBack,
+                                    "Back to safety",
+                                    MaterialButtonStyle::Filled,
+                                    &palette,
+                                    true,
+                                )
+                                .clicked();
+                            });
+                        });
+                    })
+                    .response
+                    .rect
+                    .expand(8.0);
+            });
+        let _ = card_rect;
+        if back_clicked {
+            actions.push(UiAction::DismissInterstitial { tab_id });
+        }
+    }
+
     /// Draw a native WebRTC permission prompt above the page. Unlike a browser
     /// dialog, this lives in Kasumi's transparent native overlay so it can be
     /// keyboard-driven and keeps the page visible behind it.
@@ -7299,6 +7532,8 @@ impl ChromeRenderer {
         actions: &mut Vec<UiAction>,
     ) {
         let mut draft = state.settings_draft.clone();
+        let mut web_risk_api_key_draft = state.settings_web_risk_api_key_draft.clone();
+        let mut web_risk_proxy_draft = state.settings_web_risk_proxy_draft.clone();
         let mut edit_name = state.workspace_edit_name_draft.clone();
         let mut edit_icon = state.workspace_edit_icon_draft;
         let mut edit_color = state.workspace_edit_color_draft;
@@ -7484,6 +7719,56 @@ impl ChromeRenderer {
                                 ui.checkbox(
                                     &mut draft.adblock_enabled,
                                     "Block ads and trackers before page scripts load",
+                                );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("URL REPUTATION")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette.rail_accent),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Cached local threat feeds are always checked for main-frame navigations. Optional Safe Browsing/Web Risk hashed-prefix lookup uses only a user-supplied key or proxy; no shared API key is embedded.",
+                                    )
+                                    .size(12.5)
+                                    .color(palette.text),
+                                );
+                                ui.label("Web Risk API key (optional; stored locally and never logged):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut web_risk_api_key_draft)
+                                        .id(egui::Id::new("kasumi_settings_web_risk_api_key"))
+                                        .password(true)
+                                        .desired_width(320.0)
+                                        .hint_text("User-supplied key"),
+                                );
+                                ui.label(
+                                    "Proxy endpoint (optional; absolute http/https URL replacing the default Web Risk endpoint):",
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut web_risk_proxy_draft)
+                                        .id(egui::Id::new("kasumi_settings_web_risk_proxy"))
+                                        .desired_width(320.0)
+                                        .hint_text("https://webrisk.googleapis.com/v1/hashes:search"),
+                                );
+                                let reload_clicked = material_button(
+                                    ui,
+                                    RailIcon::Retry,
+                                    "Reload local threat feeds",
+                                    MaterialButtonStyle::Outlined,
+                                    palette,
+                                    true,
+                                )
+                                .clicked();
+                                if let Some(action) = threat_feeds_reload_action(reload_clicked) {
+                                    actions.push(action);
+                                }
+                                ui.label(
+                                    RichText::new(
+                                        "Local feed files: <data dir>/threat-feeds/*.txt (host lists, hosts-file lines, ||host^, URLs or sha256:<hex>).",
+                                    )
+                                    .size(12.5)
+                                    .color(palette.text),
                                 );
 
                                 ui.add_space(10.0);
@@ -7961,6 +8246,8 @@ impl ChromeRenderer {
                                 .clicked()
                                 {
                                     draft = BrowserPreferences::default();
+                                    web_risk_api_key_draft.clear();
+                                    web_risk_proxy_draft.clear();
                                 }
                             });
                         });
@@ -7979,7 +8266,24 @@ impl ChromeRenderer {
         }
         state.settings_tab = settings_tab;
 
-        let next = draft.normalized();
+        state.settings_web_risk_api_key_draft = web_risk_api_key_draft.clone();
+        state.settings_web_risk_proxy_draft = web_risk_proxy_draft.clone();
+        let api_key_acceptable = web_risk_api_key_draft.trim().is_empty()
+            || crate::config::web_risk_api_key_is_valid(&web_risk_api_key_draft);
+        let proxy_acceptable = web_risk_proxy_draft.trim().is_empty()
+            || crate::config::web_risk_proxy_is_valid(&web_risk_proxy_draft);
+        let mut candidate = draft.clone();
+        candidate.web_risk_api_key = if api_key_acceptable {
+            crate::config::normalize_web_risk_api_key(&web_risk_api_key_draft)
+        } else {
+            state.preferences.web_risk_api_key.clone()
+        };
+        candidate.web_risk_proxy = if proxy_acceptable {
+            crate::config::normalize_web_risk_proxy(&web_risk_proxy_draft)
+        } else {
+            state.preferences.web_risk_proxy.clone()
+        };
+        let next = candidate.normalized();
         state.settings_draft = next.clone();
         if next != state.preferences {
             actions.push(UiAction::ApplyPreferences(next.clone()));
@@ -8969,11 +9273,14 @@ impl ChromeOverlayRenderer {
         // prompt always wins because a WebRTC request must not be hidden behind
         // Settings or the palette. Linux's print panel and the display picker
         // also own CEF callbacks, so they take priority over ordinary chrome.
-        let permission_open = state.permission_prompt.is_some();
-        let print_open = state.print_dialog.is_some() && !permission_open;
-        let display_picker_open =
-            state.display_media_picker.is_some() && !permission_open && !print_open;
-        let modal_open = permission_open || print_open || display_picker_open;
+        let interstitial_open = state.interstitial.is_some();
+        let permission_open = state.permission_prompt.is_some() && !interstitial_open;
+        let print_open = state.print_dialog.is_some() && !permission_open && !interstitial_open;
+        let display_picker_open = state.display_media_picker.is_some()
+            && !permission_open
+            && !print_open
+            && !interstitial_open;
+        let modal_open = interstitial_open || permission_open || print_open || display_picker_open;
         if modal_open {
             state.dismiss_find_for_overlay();
         }
@@ -9049,7 +9356,9 @@ impl ChromeOverlayRenderer {
         let egui_ctx = self.egui_ctx.clone();
         let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
             let ctx = ui.ctx().clone();
-            if permission_open {
+            if interstitial_open {
+                ChromeRenderer::build_interstitial(&ctx, state, &mut actions);
+            } else if permission_open {
                 ChromeRenderer::build_permission_prompt(&ctx, state, &mut actions);
             } else if print_open {
                 ChromeRenderer::build_print_dialog(&ctx, state, &mut actions);

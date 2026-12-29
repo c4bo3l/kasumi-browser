@@ -1214,7 +1214,7 @@ fn connection_safety_threat_model_docs_and_links_couple_to_release() {
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
     assert!(roadmap.contains(
-        "**Latest:** v0.27.0 delivers story [#58 Download quarantine and scanning](https://github.com/c4bo3l/kasumi-browser/issues/58)"
+        "**Latest:** v0.28.0 implements story [#65](https://github.com/c4bo3l/kasumi-browser/issues/65)"
     ));
     assert!(roadmap.contains(
         "v0.26.10 adds source-level handling for the Windows native chrome blank-out report"
@@ -1535,7 +1535,7 @@ fn download_quarantine_docs_and_roadmap_couple_to_release() {
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
     assert!(roadmap.contains(
-        "**Latest:** v0.27.0 delivers story [#58 Download quarantine and scanning](https://github.com/c4bo3l/kasumi-browser/issues/58)"
+        "v0.27.0 delivered story [#58 Download quarantine and scanning](https://github.com/c4bo3l/kasumi-browser/issues/58)"
     ));
     let done_row = roadmap
         .lines()
@@ -1548,7 +1548,7 @@ fn download_quarantine_docs_and_roadmap_couple_to_release() {
     assert!(!roadmap.contains("| Pending | P1 | Download quarantine and scanning |"));
 
     let readme = repo_file("README.md");
-    assert!(readme.contains("Current version: **0.27.0**"));
+    assert!(readme.contains(&format!("Current version: **{version}**")));
     assert!(readme.contains("Quarantine and scan verdicts"));
     assert!(readme.contains("docs/verification/download-quarantine-runtime-check.md"));
     assert!(readme.contains("unrun/owner-required"));
@@ -1562,4 +1562,125 @@ fn download_quarantine_docs_and_roadmap_couple_to_release() {
     assert!(notes.contains("source-level"));
     assert!(notes.contains("unrun/owner-required"));
     assert!(notes.contains("Download quarantine and asynchronous scan verdicts"));
+}
+
+#[test]
+fn url_reputation_docs_and_roadmap_couple_to_release() {
+    // Source-string coupling checks only: these assertions pin documentation
+    // wording, links, and the source-level/unrun evidence boundary. They are
+    // not live CEF runtime verification.
+    let cargo_toml = repo_file("Cargo.toml");
+    let version = cargo_toml_package_version(&cargo_toml);
+    assert_eq!(version, PACKAGE_VERSION, "package version must be current");
+
+    let checklist = repo_file("docs/verification/url-reputation-runtime-check.md");
+    for needle in [
+        "URL reputation runtime check",
+        "Unrun / owner-required",
+        "No PASS claim is recorded",
+        "source-level",
+        "E06-REQ-01",
+        "E06-REQ-02",
+        "E06-REQ-03",
+        "E06-REQ-04",
+        "E06-REQ-05",
+        "E06-REQ-06",
+        "E06-REQ-07",
+        "E06-REQ-08",
+        "E06-REQ-09",
+        "INV-2",
+        "INV-5",
+        "INV-11",
+        "CONTINUE_ASYNC",
+        "kasumi-reputation",
+        "about:blank",
+        "interstitial",
+        "threat_feed_entries",
+        "threat-feeds",
+        "hashPrefix",
+        "base64url",
+        "Web Risk",
+        "Safe Browsing",
+        "no shared key is embedded",
+        "Back to safety",
+        "Reload local threat feeds",
+        "password-masked",
+        "url-reputation-runtime-check.md",
+        "v0.28.0",
+    ] {
+        assert!(
+            checklist.contains(needle),
+            "URL reputation runtime checklist missing {needle:?}"
+        );
+    }
+    for row in 1..=8 {
+        let prefix = format!("| {row} |");
+        let line = checklist
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("URL reputation checklist missing row {row}"));
+        assert!(
+            line.contains("Unrun / owner-required"),
+            "URL reputation row {row} must stay unrun/owner-required: {line}"
+        );
+    }
+
+    let roadmap = repo_file("ROADMAP.md");
+    assert!(roadmap.contains(&format!("Current release line: **{version}**")));
+    assert!(roadmap.contains("**In progress:** URL reputation and malicious-domain blocking"));
+    assert!(roadmap
+        .contains("Story [#65](https://github.com/c4bo3l/kasumi-browser/issues/65) in progress"));
+    assert!(roadmap.contains("url-reputation-runtime-check.md"));
+    assert!(!roadmap.contains("| Pending | P1 | URL reputation and malicious-domain blocking |"));
+    let progress_section = roadmap
+        .split("## In progress")
+        .nth(1)
+        .and_then(|rest| rest.split("## Pending").next())
+        .expect("ROADMAP missing In progress section");
+    let progress_row = progress_section
+        .lines()
+        .find(|line| line.starts_with("| URL reputation and malicious-domain blocking | v0.28.0"))
+        .expect("ROADMAP missing URL reputation progress row in In progress");
+    assert!(progress_row.contains("unrun/owner-required"));
+    assert!(progress_row.contains("source-level"));
+    assert!(progress_row.contains("url-reputation-runtime-check.md"));
+    let done_section = roadmap
+        .split("## Done")
+        .nth(1)
+        .and_then(|rest| rest.split("## In progress").next())
+        .expect("ROADMAP missing Done section");
+    assert!(!done_section.contains("| URL reputation and malicious-domain blocking | v0.28.0"));
+
+    let readme = repo_file("README.md");
+    assert!(readme.contains(&format!("Current version: **{version}**")));
+    assert!(readme.contains("URL reputation and malicious-navigation blocking"));
+    assert!(readme.contains("docs/verification/url-reputation-runtime-check.md"));
+    assert!(readme.contains("url-reputation-runtime-check.md"));
+    assert!(readme.contains("kasumi-reputation"));
+    assert!(readme.contains("CONTINUE_ASYNC"));
+    assert!(readme.contains("source-level evidence only"));
+    assert!(readme.contains("remain unrun/owner-required"));
+
+    let notes = repo_file("RELEASE_NOTES.md");
+    assert!(notes.contains("## v0.28.0"));
+    assert!(notes.contains("url-reputation-runtime-check.md"));
+    assert!(notes.contains("kasumi-reputation"));
+    assert!(notes.contains("source-level evidence only"));
+    assert!(notes.contains("unrun/owner-required"));
+
+    let threat_model = repo_file("docs/connection-safety-threat-model.md");
+    assert!(threat_model.contains(&format!("v{version}")));
+    assert!(threat_model.contains("URL reputation and threat feeds"));
+    assert!(threat_model.contains("url-reputation-runtime-check.md"));
+    assert!(threat_model.contains("kasumi-reputation"));
+
+    let connection_checklist = repo_file("docs/verification/connection-safety-runtime-check.md");
+    assert!(connection_checklist.contains(&format!("v{version}")));
+    assert!(connection_checklist.contains("url-reputation-runtime-check.md"));
+    assert!(connection_checklist.contains("unrun/owner-required"));
+
+    let agents = repo_file("AGENTS.md");
+    assert!(agents.contains(&format!("version = \"{version}\"")));
+    let installer = repo_file("installer/kasumi-browser.nsi");
+    assert!(installer.contains(&format!("!define APPVERSION \"{version}\"")));
 }

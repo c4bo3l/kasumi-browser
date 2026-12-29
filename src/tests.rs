@@ -1690,32 +1690,38 @@ fn stale_workspace_overrides_are_pruned_against_existing_workspaces() {
 
 #[test]
 fn bounded_shutdown_wait_requires_browser_and_bank_cleanup_completion() {
-    assert!(!super::shutdown_wait_ready(1, 0, false, None));
+    assert!(!super::shutdown_wait_ready(1, 0, false, None, false));
     assert!(super::shutdown_wait_ready(
         1,
         super::SHUTDOWN_MAX_WAIT_TICKS,
         false,
-        None
+        None,
+        false
     ));
     assert!(!super::shutdown_wait_ready(
         0,
         super::SHUTDOWN_MAX_WAIT_TICKS,
         true,
-        None
+        None,
+        false
     ));
     assert!(!super::shutdown_wait_ready(
         0,
         1,
         true,
-        Some(super::BANK_EXIT_CLEANUP_TIMEOUT - Duration::from_millis(1))
+        Some(super::BANK_EXIT_CLEANUP_TIMEOUT - Duration::from_millis(1)),
+        false
     ));
     assert!(super::shutdown_wait_ready(
         0,
         1,
         true,
-        Some(super::BANK_EXIT_CLEANUP_TIMEOUT)
+        Some(super::BANK_EXIT_CLEANUP_TIMEOUT),
+        false
     ));
-    assert!(super::shutdown_wait_ready(0, 0, false, None));
+    assert!(super::shutdown_wait_ready(0, 0, false, None, false));
+    assert!(!super::shutdown_wait_ready(0, 0, false, None, true));
+    assert!(super::shutdown_wait_ready(0, 0, false, None, false));
 }
 
 #[test]

@@ -1,4 +1,7 @@
-use super::{ParallelRuntime, ParallelSegment, PendingMediaPermission, Tab, TabManager, TabState};
+use super::{
+    ParallelRuntime, ParallelSegment, PendingMediaPermission, PendingReputationCheck, Tab,
+    TabManager, TabState,
+};
 use crate::browser::download_scan::{
     DownloadScanPolicy, DownloadScanWorker, PlatformScanMode, ScanBackend, ScanDecision,
     ScanFinding,
@@ -8,7 +11,8 @@ use crate::browser::workspace_context::{BankClearBackend, BankClearStep, Context
 use crate::config::{BrowserPreferences, Workspace};
 use crate::events::{
     BrowserEvent, BrowserEventSender, DownloadEngine, DownloadInfo, DownloadState,
-    MediaAccessPermissions, MediaPermissionCallback, TestPermissionCallback,
+    MediaAccessPermissions, MediaPermissionCallback, ReputationCheckCallback,
+    TestPermissionCallback, TestReputationCheckCallback,
 };
 use crate::storage::db::{DbCommand, StorageHandle};
 use crate::ui::platform_view::ContentRect;
@@ -663,4 +667,106 @@ pub(super) fn effective_tab_adblock(manager: &TabManager, tab_id: u64) -> bool {
         manager.adblock_enabled.load(Ordering::Acquire),
         tab_adblock_enabled(manager, tab_id),
     )
+}
+
+pub(super) fn add_reputation_test_tab(manager: &mut TabManager, id: u64, url: &str) {
+    manager.tabs.push(Tab {
+        id,
+        workspace_id: Workspace::DEFAULT_ID,
+        url: url.to_string(),
+        title: "Reputation fixture".to_string(),
+        is_loading: false,
+        can_go_back: false,
+        can_go_forward: false,
+        blocked_requests: 0,
+        adblock_enabled: Arc::new(AtomicBool::new(true)),
+        connection_security: crate::events::ConnectionSecurity::Unknown,
+        pinned: false,
+        state: TabState::Active,
+        browser: None,
+        favicon: None,
+        devtools: super::TabDevTools::default(),
+    });
+    manager.active_tab_id = Some(id);
+    manager.active_workspace_id = Workspace::DEFAULT_ID;
+    manager
+        .active_tab_by_workspace
+        .insert(Workspace::DEFAULT_ID, id);
+}
+
+pub(super) fn seed_reputation_generation(manager: &mut TabManager, tab_id: u64, generation: u64) {
+    manager
+        .tab_active_spawn_generation
+        .insert(tab_id, generation);
+}
+
+pub(super) fn send_reputation_request(
+    manager: &mut TabManager,
+    request_id: u64,
+    tab_id: u64,
+    url: &str,
+    generation: u64,
+) -> TestReputationCheckCallback {
+    let callback = TestReputationCheckCallback::default();
+    manager
+        .event_sender
+        .send(BrowserEvent::ReputationCheckRequested {
+            request_id,
+            tab_id,
+            url: url.to_string(),
+            generation,
+            callback: ReputationCheckCallback::Test(callback.clone()),
+        })
+        .expect("send reputation check request");
+    manager.pump_events();
+    callback
+}
+
+pub(super) fn wait_until(
+    manager: &mut TabManager,
+    mut predicate: impl FnMut(&TabManager) -> bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let _ = manager.pump_events();
+        if predicate(manager) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = manager.pump_events();
+    predicate(manager)
+}
+
+pub(super) fn wait_for_reputation_callback(
+    manager: &mut TabManager,
+    callback: &TestReputationCheckCallback,
+) -> bool {
+    wait_until(manager, |_| callback.calls() > 0)
+}
+
+pub(super) fn install_failed_reputation_worker(manager: &mut TabManager, reason: &str) {
+    manager.reputation_worker =
+        crate::browser::reputation::ReputationWorker::spawn_failed_for_tests(reason);
+}
+
+pub(super) fn seed_pending_reputation_check(
+    manager: &mut TabManager,
+    request_id: u64,
+    tab_id: u64,
+    url: &str,
+    generation: u64,
+    created_at: Instant,
+    callback: TestReputationCheckCallback,
+) {
+    manager.pending_reputation_checks.insert(
+        request_id,
+        PendingReputationCheck {
+            tab_id,
+            url: url.to_string(),
+            generation,
+            callback: ReputationCheckCallback::Test(callback),
+            created_at,
+        },
+    );
 }

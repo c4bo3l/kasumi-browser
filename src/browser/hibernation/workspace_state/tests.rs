@@ -2445,3 +2445,106 @@ fn close_all_browsers_production_path_captures_and_clears_bucket_tracking() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn deleting_workspace_rehome_cancels_pending_reputation_and_clears_interstitial_state() {
+    let root = test_workspace_cache_root();
+    let mut prefs = BrowserPreferences::default();
+    prefs
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut manager = TabManager::new(
+        BrowserEventSender::new(tx, || {}),
+        rx,
+        std::ptr::null_mut(),
+        ContentRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        },
+        None,
+        root,
+        &prefs,
+        vec![
+            Workspace::default_workspace(),
+            Workspace {
+                id: 2,
+                name: "Work".to_string(),
+                icon: WorkspaceIcon::Code,
+                color: WorkspaceColor::Green,
+                storage_mode: None,
+                is_default: false,
+                is_active: true,
+            },
+        ],
+        vec![],
+    );
+    manager.active_workspace_id = 2;
+    manager
+        .workspace_storage_overrides
+        .insert(2, WorkspaceStorageMode::Isolated);
+    let tab_id = manager.insert_tab_in_workspace(
+        Some("https://rehome.fixture.test/".to_string()),
+        None,
+        None,
+        true,
+        false,
+        2,
+    );
+    manager
+        .tab_context_buckets
+        .insert(tab_id, ContextBucket::Isolated(2));
+    manager.tab_browser_generations.insert(tab_id, 5);
+    manager
+        .tab_bridge_tokens
+        .insert(tab_id, Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    manager.status_event_sequences.insert(tab_id, 9);
+    manager.interstitial_by_tab.insert(
+        tab_id,
+        crate::ui::chrome::InterstitialState {
+            tab_id,
+            url: "https://malware.fixture.test/".to_string(),
+            source: "Cached threat feed".to_string(),
+            reason: "fixture".to_string(),
+        },
+    );
+    manager.interstitial_return_targets.insert(
+        tab_id,
+        super::super::InterstitialReturnTarget {
+            url: "https://rehome.fixture.test/".to_string(),
+            title: "Rehome".to_string(),
+        },
+    );
+    let callback = crate::events::TestReputationCheckCallback::default();
+    seed_pending_reputation_check(
+        &mut manager,
+        990,
+        tab_id,
+        "https://rehome.fixture.test/",
+        5,
+        Instant::now(),
+        callback.clone(),
+    );
+    manager.pending_browser_spawns.clear();
+
+    manager.delete_workspace(2);
+
+    assert_eq!(callback.calls(), 1);
+    assert_eq!(callback.blocked_calls(), 1);
+    assert!(manager.pending_reputation_checks.is_empty());
+    assert!(!manager.interstitial_by_tab.contains_key(&tab_id));
+    assert!(!manager.interstitial_return_targets.contains_key(&tab_id));
+    assert!(!manager.tab_browser_generations.contains_key(&tab_id));
+    assert!(!manager.tab_bridge_tokens.contains_key(&tab_id));
+    assert!(!manager.status_event_sequences.contains_key(&tab_id));
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("tab");
+    assert_eq!(tab.workspace_id, Workspace::DEFAULT_ID);
+    assert!(manager.recently_closed.is_empty());
+}

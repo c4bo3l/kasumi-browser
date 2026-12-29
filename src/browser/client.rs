@@ -1894,6 +1894,7 @@ pub fn create_tab_client(
     );
     let request_handler = super::adblocker::create_tab_request_handler(
         tab_id,
+        generation,
         event_sender,
         adblock_engine,
         adblock_enabled,

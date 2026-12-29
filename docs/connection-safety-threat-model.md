@@ -1,6 +1,6 @@
 # Connection-safety threat model
 
-Applies to Kasumi Browser v0.27.0. This document consolidates trust boundaries,
+Applies to Kasumi Browser v0.28.0. This document consolidates trust boundaries,
 evidence scope, probe limits, log exposure, unrun runtime checks, and the
 security review record for connection safety: native HTTPS/TLS status, the
 Banking connection gate, Chromium hybrid post-quantum key exchange
@@ -54,6 +54,21 @@ no browser, CEF, navigation, TLS, log output, or redaction behavior.
   failures log, show one deduped toast (`queue_bank_toast`, `banking.rs`),
   stay fail-closed, and persist a next-launch report with nonzero exit
   (`fail_incomplete_bank_cleanup_on_exit`, `banking.rs`).
+- **URL reputation and threat feeds.** Cached threat-feed entries live in SQLite
+  `threat_feed_entries` and are mirrored into an immutable snapshot owned by the
+  dedicated `kasumi-reputation` worker thread (`src/browser/reputation.rs`,
+  `src/browser/adblocker.rs` main-frame deferral, `src/browser/hibernation.rs`
+  pending callback/interstitial lifecycle). Local feeds come from cached entries
+  or `<data_dir>/threat-feeds/*.txt` scanned on the worker with a per-file size
+  bound; no feed parsing, SQLite, or network work runs on CEF UI/IO threads.
+  Optional hashed-prefix lookup is disabled unless the user supplies a Web Risk
+  / Safe Browsing API key or proxy endpoint; it sends only the first four
+  SHA-256 bytes as base64url plus fixed threat types. The user API key is
+  attached only in curl config on stdin, never argv or logs, and no shared key
+  is embedded in shipped source/build/config (INV-11). Remote failures/timeouts
+  keep the local verdict and log a host-only target plus a key-redacted short
+  error. A matched main-frame navigation is canceled into a native interstitial
+  (never a visible `about:blank`) and does not record history (INV-5).
 - **OS trust store.** CEF/Chromium certificate trust and revocation decisions
   use platform trust configuration (macOS Keychain, Windows certificate store,
   or a Linux CA bundle if Linux support is enabled later). Kasumi adds no
@@ -250,6 +265,12 @@ as passed:
   unrun items in the
   [workspace/Banking runtime checklist](verification/workspace-banking-runtime-check.md);
   keep that checklist's markers authoritative.
+- **URL reputation live CEF/runtime checks** — the dedicated
+  `kasumi-reputation` worker, main-frame `CONTINUE_ASYNC` interception, native
+  malicious-navigation interstitial, feed reload, optional real hashed-prefix
+  lookup, and thread/pump observation are recorded as **unrun / owner-required**
+  in the [URL reputation runtime checklist](verification/url-reputation-runtime-check.md);
+  automated tests are source-level evidence only.
 - **Executed evidence that does exist:** the owner-executed macOS v0.26.8
   manual runtime checklist rows 1–13 (PASS, 2026-12-27; live Banking gate and
   native URL-bar/status checks), the macOS host OpenSSL endpoint probe (v0.25.0),
@@ -331,6 +352,18 @@ as passed:
   platform runtime smoke remains unrun/owner-required in
   [docs/verification/download-quarantine-runtime-check.md](verification/download-quarantine-runtime-check.md)
   and its automated tests are source-level evidence only.
+- **v0.28.0 version sync (2026-12-29, story #65):** URL reputation and cached
+  threat feeds were added (`src/browser/reputation.rs`,
+  SQLite `threat_feed_entries`, main-frame `CONTINUE_ASYNC` deferral, native
+  malicious-navigation interstitial, optional user-key/proxy hashed-prefix
+  lookup, and Settings privacy controls). This adds a new threat-data boundary
+  (local cached feeds plus opt-in remote hash-prefix lookup) without changing
+  connection-safety TLS, Banking gating, probes, or the executed v0.26.8 owner
+  checklist rows; live CEF/runtime URL-reputation checks remain
+  unrun/owner-required in
+  [docs/verification/url-reputation-runtime-check.md](verification/url-reputation-runtime-check.md)
+  and automated tests are source-level evidence only. No shared API key is
+  embedded; user keys are redacted from Debug/logs and never placed in argv.
 - **Security-owner sign-off:** accepted for epic closure by the project
   owner's recorded confirmation (2026-12-27) after reviewing the documented gaps
   — no Banking URL redaction at the listed trace sites, main-frame-only Banking

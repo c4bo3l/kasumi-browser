@@ -8,12 +8,12 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::browser::client::new_tab_disposition;
 use crate::browser::hibernation::banking;
-use crate::events::{BrowserEvent, BrowserEventSender};
+use crate::events::{BrowserEvent, BrowserEventSender, ReputationCheckCallback};
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use adblock::Engine;
@@ -337,6 +337,20 @@ pub fn effective_tab_adblock_enabled(global_enabled: bool, tab_enabled: bool) ->
     global_enabled && tab_enabled
 }
 
+/// Only parseable main-frame HTTP(S) navigations are deferred for reputation
+/// checks. Subresources keep the adblock path and non-HTTP(S) schemes continue
+/// normally.
+pub fn should_defer_main_frame_to_reputation(resource_type: ResourceType, url: &str) -> bool {
+    if resource_type != ResourceType::MAIN_FRAME {
+        return false;
+    }
+    url::Url::parse(url)
+        .ok()
+        .is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+}
+
+static NEXT_REPUTATION_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
 fn map_resource_type(rt: ResourceType) -> &'static str {
     match rt {
         ResourceType::SCRIPT => "script",
@@ -356,6 +370,7 @@ fn map_resource_type(rt: ResourceType) -> &'static str {
 wrap_resource_request_handler! {
     pub struct TabResourceRequestHandler {
         tab_id: u64,
+        generation: u64,
         event_sender: BrowserEventSender,
         engine: Arc<Engine>,
         enabled: Arc<AtomicBool>,
@@ -370,14 +385,8 @@ wrap_resource_request_handler! {
             _browser: Option<&mut cef::Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut cef::Request>,
-            _callback: Option<&mut Callback>,
+            callback: Option<&mut Callback>,
         ) -> ReturnValue {
-            let global_enabled = self.enabled.load(Ordering::Acquire);
-            let tab_enabled = self.tab_enabled.load(Ordering::Acquire);
-            if !effective_tab_adblock_enabled(global_enabled, tab_enabled) {
-                return ReturnValue::CONTINUE;
-            }
-
             let req = match request {
                 Some(r) => r,
                 None => return ReturnValue::CONTINUE,
@@ -385,6 +394,37 @@ wrap_resource_request_handler! {
 
             let url = CefString::from(&req.url()).to_string();
             if url.is_empty() {
+                return ReturnValue::CONTINUE;
+            }
+
+            // Main-frame HTTP(S) navigations are deferred asynchronously to the
+            // dedicated reputation worker before any adblock/feed/network work.
+            // This runs before the adblock gate so disabling adblocking never
+            // bypasses malicious-navigation blocking, while subresources keep
+            // the existing adblock path below unchanged.
+            if should_defer_main_frame_to_reputation(req.resource_type(), &url) {
+                let callback = match callback {
+                    Some(callback) => Some(ReputationCheckCallback::Cef(callback.clone())),
+                    None => {
+                        tracing::warn!(
+                            "Main-frame reputation check for tab {} lacked a CEF callback; canceling fail-closed",
+                            self.tab_id
+                        );
+                        None
+                    }
+                };
+                return begin_reputation_check_request(
+                    self.tab_id,
+                    self.generation,
+                    &self.event_sender,
+                    &url,
+                    callback,
+                );
+            }
+
+            let global_enabled = self.enabled.load(Ordering::Acquire);
+            let tab_enabled = self.tab_enabled.load(Ordering::Acquire);
+            if !effective_tab_adblock_enabled(global_enabled, tab_enabled) {
                 return ReturnValue::CONTINUE;
             }
 
@@ -425,6 +465,72 @@ wrap_resource_request_handler! {
             ReturnValue::CONTINUE
         }
     }
+}
+
+/// Emit one async reputation check request and return `CONTINUE_ASYNC`.
+/// On channel failure the pending CEF callback is canceled fail-closed so the
+/// navigation cannot hang or load unchecked. Extracted from the CEF handler
+/// wrapper so handler-seam tests can exercise the exact decision path without
+/// constructing live CEF objects.
+pub(crate) fn begin_reputation_check_request(
+    tab_id: u64,
+    generation: u64,
+    event_sender: &BrowserEventSender,
+    url: &str,
+    callback: Option<ReputationCheckCallback>,
+) -> ReturnValue {
+    let Some(callback) = callback else {
+        emit_reputation_fail_closed(
+            event_sender,
+            tab_id,
+            generation,
+            url,
+            "The navigation was blocked because no CEF callback was available for the reputation check",
+        );
+        return ReturnValue::CANCEL;
+    };
+    let request_id = NEXT_REPUTATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    let event = BrowserEvent::ReputationCheckRequested {
+        request_id,
+        tab_id,
+        url: url.to_string(),
+        generation,
+        callback,
+    };
+    match event_sender.send(event) {
+        Ok(()) => ReturnValue::CONTINUE_ASYNC,
+        Err(error) => {
+            if let BrowserEvent::ReputationCheckRequested { callback, .. } = error.0 {
+                callback.cancel();
+            }
+            tracing::error!(
+                "Could not queue reputation check for tab {tab_id}; canceling navigation fail-closed"
+            );
+            emit_reputation_fail_closed(
+                event_sender,
+                tab_id,
+                generation,
+                url,
+                "The navigation was blocked because the reputation check could not be queued",
+            );
+            ReturnValue::CANCEL
+        }
+    }
+}
+
+fn emit_reputation_fail_closed(
+    event_sender: &BrowserEventSender,
+    tab_id: u64,
+    generation: u64,
+    url: &str,
+    reason: &str,
+) {
+    let _ = event_sender.send(BrowserEvent::ReputationFailClosed {
+        tab_id,
+        url: url.to_string(),
+        generation,
+        reason: reason.to_string(),
+    });
 }
 
 /// Translate an `on_open_urlfrom_tab` request into a Kasumi tab event.
@@ -579,6 +685,7 @@ impl TabRequestHandler {
         let engine = Arc::new(Engine::new_with_filter_set(FilterSet::default()));
         let resource_request_handler = TabResourceRequestHandler::new(
             tab_id,
+            1,
             event_sender.clone(),
             engine,
             Arc::new(AtomicBool::new(false)),
@@ -614,6 +721,7 @@ pub(crate) fn take_created_request_handler_bank_flag(tab_id: u64) -> Option<bool
 
 pub fn create_tab_request_handler(
     tab_id: u64,
+    generation: u64,
     event_sender: BrowserEventSender,
     engine: Arc<Engine>,
     enabled: Arc<AtomicBool>,
@@ -631,6 +739,7 @@ pub fn create_tab_request_handler(
     }
     let res_handler = TabResourceRequestHandler::new(
         tab_id,
+        generation,
         event_sender.clone(),
         engine,
         enabled,

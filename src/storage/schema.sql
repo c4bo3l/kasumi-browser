@@ -76,3 +76,10 @@ CREATE TABLE IF NOT EXISTS site_permissions (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (origin, permission)
 );
+
+-- Cached malicious main-frame navigation threat-feed entries (host:... or
+-- urlhash:sha256 hex) with a source label. Replaced atomically on updates.
+CREATE TABLE IF NOT EXISTS threat_feed_entries (
+    key TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT ''
+);

@@ -75,6 +75,9 @@ fn default_preferences_match_shipped_behavior() {
     assert!(prefs.workspace_storage_overrides.is_empty());
     assert!(prefs.download_directory.is_empty());
     assert!(!prefs.ask_where_to_save);
+    assert!(prefs.web_risk_api_key.is_empty());
+    assert!(prefs.web_risk_proxy.is_empty());
+    assert!(!prefs.web_risk_config().remote_enabled());
     assert!(prefs.download_directory().is_absolute());
 }
 
@@ -196,6 +199,8 @@ fn preferences_json_round_trip_and_normalize_values() {
         },
         download_directory: downloads_text.clone(),
         ask_where_to_save: true,
+        web_risk_api_key: "  user-key  ".to_string(),
+        web_risk_proxy: "https://proxy.example.test/hashes:search".to_string(),
     };
     let json = prefs.to_json().unwrap_or_default();
     assert!(json.contains("\"workspace_startup\":\"default_workspace\""));
@@ -538,4 +543,141 @@ fn banking_preferences_reject_workspace_storage_overrides() {
         expected.insert(2, WorkspaceStorageMode::Isolated);
         expected
     });
+}
+
+#[test]
+fn web_risk_preferences_normalize_trim_bound_and_never_log_secret() {
+    let prefs = BrowserPreferences {
+        web_risk_api_key: "  user-secret-key  ".to_string(),
+        web_risk_proxy: "  https://proxy.example.test/hashes:search  ".to_string(),
+        ..BrowserPreferences::default()
+    }
+    .normalized();
+    assert_eq!(prefs.web_risk_api_key, "user-secret-key");
+    assert_eq!(
+        prefs.web_risk_proxy,
+        "https://proxy.example.test/hashes:search"
+    );
+
+    let config = prefs.web_risk_config();
+    assert_eq!(config.api_key, "user-secret-key");
+    assert_eq!(
+        config.endpoint(),
+        "https://proxy.example.test/hashes:search"
+    );
+    assert!(config.remote_enabled());
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("user-secret-key"));
+    assert!(debug.contains("<redacted>"));
+
+    for invalid in [
+        "",
+        "   ",
+        "key with spaces",
+        "key\0with-nul",
+        &"a".repeat(MAX_WEB_RISK_API_KEY_LEN + 1),
+    ] {
+        let normalized = BrowserPreferences {
+            web_risk_api_key: invalid.to_string(),
+            ..BrowserPreferences::default()
+        }
+        .normalized();
+        assert!(
+            normalized.web_risk_api_key.is_empty(),
+            "invalid api key survived: {invalid:?}"
+        );
+    }
+
+    for invalid_proxy in [
+        "relative/path",
+        "ftp://proxy.example.test/hashes:search",
+        "javascript:alert(1)",
+        "https://proxy.example.test/has space",
+        "https://proxy.example.test/\0",
+        &format!(
+            "https://proxy.example.test/{}",
+            "a".repeat(MAX_WEB_RISK_PROXY_LEN)
+        ),
+    ] {
+        let normalized = BrowserPreferences {
+            web_risk_proxy: invalid_proxy.to_string(),
+            ..BrowserPreferences::default()
+        }
+        .normalized();
+        assert!(
+            normalized.web_risk_proxy.is_empty(),
+            "invalid proxy survived: {invalid_proxy:?}"
+        );
+    }
+
+    // Empty key with a valid absolute proxy endpoint stays allowed.
+    let proxy_only = BrowserPreferences {
+        web_risk_api_key: String::new(),
+        web_risk_proxy: "http://127.0.0.1:8080/hashes:search".to_string(),
+        ..BrowserPreferences::default()
+    }
+    .normalized();
+    assert!(proxy_only.web_risk_config().remote_enabled());
+    assert_eq!(
+        proxy_only.web_risk_config().endpoint(),
+        "http://127.0.0.1:8080/hashes:search"
+    );
+
+    // Legacy preference JSON without the new fields defaults to empty/local-only.
+    let legacy = BrowserPreferences::from_json("{}").unwrap_or_default();
+    assert!(legacy.web_risk_api_key.is_empty());
+    assert!(legacy.web_risk_proxy.is_empty());
+}
+
+#[test]
+fn web_risk_preferences_round_trip_through_json() {
+    let prefs = BrowserPreferences {
+        web_risk_api_key: "user-key".to_string(),
+        web_risk_proxy: "https://proxy.example.test/hashes:search".to_string(),
+        ..BrowserPreferences::default()
+    }
+    .normalized();
+    let json = prefs.to_json().expect("serialize preferences");
+    let loaded = BrowserPreferences::from_json(&json).expect("deserialize preferences");
+    assert_eq!(loaded.web_risk_api_key, "user-key");
+    assert_eq!(
+        loaded.web_risk_proxy,
+        "https://proxy.example.test/hashes:search"
+    );
+}
+
+#[test]
+fn browser_preferences_debug_redacts_web_risk_api_key_in_actions() {
+    let prefs = BrowserPreferences {
+        web_risk_api_key: "user-secret-key".to_string(),
+        web_risk_proxy: "https://proxy.example.test/hashes:search".to_string(),
+        ..BrowserPreferences::default()
+    }
+    .normalized();
+    let debug = format!("{prefs:?}");
+    assert!(!debug.contains("user-secret-key"));
+    assert!(debug.contains("<redacted>"));
+    let action = crate::events::UiAction::ApplyPreferences(prefs);
+    let action_debug = format!("{action:?}");
+    assert!(!action_debug.contains("user-secret-key"));
+    assert!(action_debug.contains("<redacted>"));
+}
+
+#[test]
+fn web_risk_validators_accept_complete_values_only() {
+    assert!(web_risk_api_key_is_valid("user-key"));
+    assert!(!web_risk_api_key_is_valid(""));
+    assert!(!web_risk_api_key_is_valid("   "));
+    assert!(!web_risk_api_key_is_valid("user key"));
+    assert!(web_risk_proxy_is_valid(
+        "https://proxy.example.test/hashes:search"
+    ));
+    assert!(web_risk_proxy_is_valid(
+        "http://127.0.0.1:8080/hashes:search"
+    ));
+    assert!(!web_risk_proxy_is_valid(""));
+    assert!(!web_risk_proxy_is_valid("https://"));
+    assert!(!web_risk_proxy_is_valid("http://"));
+    assert!(!web_risk_proxy_is_valid("ftp://proxy.example.test/"));
+    assert!(!web_risk_proxy_is_valid("relative/path"));
 }

@@ -43,6 +43,12 @@ impl TabManager {
         self.adblock_enabled
             .store(preferences.adblock_enabled, Ordering::Release);
         self.download_preferences.apply(&preferences);
+        if let Err(error) = self
+            .reputation_worker
+            .configure(preferences.web_risk_config())
+        {
+            tracing::warn!("Could not apply URL reputation preferences: {error}");
+        }
         self.idle_timeout = preferences.idle_timeout();
         self.home_url = preferences.home_url().to_string();
         self.workspace_storage_default = preferences.workspace_storage_default;
@@ -829,6 +835,12 @@ impl TabManager {
         }
         for tab_id in &rehomed_ids {
             self.invalidate_tab_spawn(*tab_id);
+            self.cancel_pending_reputation_for_tab(*tab_id);
+            self.interstitial_by_tab.remove(tab_id);
+            self.interstitial_return_targets.remove(tab_id);
+            self.tab_browser_generations.remove(tab_id);
+            self.tab_bridge_tokens.remove(tab_id);
+            self.status_event_sequences.remove(tab_id);
             self.discard_media_permissions_for_tab(*tab_id);
             self.release_print_resources_for_tab(*tab_id);
         }
