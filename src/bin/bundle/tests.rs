@@ -1214,7 +1214,7 @@ fn connection_safety_threat_model_docs_and_links_couple_to_release() {
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
     assert!(roadmap.contains(
-        "**Latest:** v0.28.0 implements story [#65](https://github.com/c4bo3l/kasumi-browser/issues/65)"
+        "**Latest:** v0.28.0 delivers story [#65 Malicious main-frame navigations show an interstitial from cached threat feeds](https://github.com/c4bo3l/kasumi-browser/issues/65)"
     ));
     assert!(roadmap.contains(
         "v0.26.10 adds source-level handling for the Windows native chrome blank-out report"
@@ -1627,29 +1627,29 @@ fn url_reputation_docs_and_roadmap_couple_to_release() {
 
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
-    assert!(roadmap.contains("**In progress:** URL reputation and malicious-domain blocking"));
-    assert!(roadmap
-        .contains("Story [#65](https://github.com/c4bo3l/kasumi-browser/issues/65) in progress"));
+    assert!(roadmap.contains("**In progress:** None."));
+    assert!(roadmap.contains(
+        "**Latest:** v0.28.0 delivers story [#65 Malicious main-frame navigations show an interstitial from cached threat feeds](https://github.com/c4bo3l/kasumi-browser/issues/65)"
+    ));
     assert!(roadmap.contains("url-reputation-runtime-check.md"));
     assert!(!roadmap.contains("| Pending | P1 | URL reputation and malicious-domain blocking |"));
-    let progress_section = roadmap
-        .split("## In progress")
-        .nth(1)
-        .and_then(|rest| rest.split("## Pending").next())
-        .expect("ROADMAP missing In progress section");
-    let progress_row = progress_section
-        .lines()
-        .find(|line| line.starts_with("| URL reputation and malicious-domain blocking | v0.28.0"))
-        .expect("ROADMAP missing URL reputation progress row in In progress");
-    assert!(progress_row.contains("unrun/owner-required"));
-    assert!(progress_row.contains("source-level"));
-    assert!(progress_row.contains("url-reputation-runtime-check.md"));
+    assert!(!roadmap.contains("| URL reputation and malicious-domain blocking | v0.28.0 (in progress) |"));
     let done_section = roadmap
         .split("## Done")
         .nth(1)
         .and_then(|rest| rest.split("## In progress").next())
         .expect("ROADMAP missing Done section");
-    assert!(!done_section.contains("| URL reputation and malicious-domain blocking | v0.28.0"));
+    let done_row = done_section
+        .lines()
+        .find(|line| line.starts_with("| URL reputation and malicious-domain blocking | v0.28.0 |"))
+        .expect("ROADMAP missing URL reputation done row in Done");
+    assert!(done_row.contains("Story [#65]"));
+    assert!(done_row.contains("done"));
+    assert!(done_row.contains("Epic [#34]"));
+    assert!(done_row.contains("PR [#110]"));
+    assert!(done_row.contains("unrun/owner-required"));
+    assert!(done_row.contains("source-level"));
+    assert!(done_row.contains("url-reputation-runtime-check.md"));
 
     let readme = repo_file("README.md");
     assert!(readme.contains(&format!("Current version: **{version}**")));
