@@ -1,4 +1,8 @@
 use super::{ParallelRuntime, ParallelSegment, PendingMediaPermission, Tab, TabManager, TabState};
+use crate::browser::download_scan::{
+    DownloadScanPolicy, DownloadScanWorker, PlatformScanMode, ScanBackend, ScanDecision,
+    ScanFinding,
+};
 use crate::browser::parallel_download::SegmentRange;
 use crate::browser::workspace_context::{BankClearBackend, BankClearStep, ContextBucket};
 use crate::config::{BrowserPreferences, Workspace};
@@ -12,14 +16,144 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 pub(super) fn test_workspace_cache_root() -> PathBuf {
-    crate::config::create_private_temp_dir("kasumi-test-workspace-cache")
-        .unwrap_or_else(|error| panic!("create workspace cache root: {error}"))
+    // A unique data dir keeps the sibling `<data_dir>/quarantine` root isolated
+    // per test while still matching production's `<data_dir>/cache` layout.
+    let data_root = crate::config::create_private_temp_dir("kasumi-test-data")
+        .unwrap_or_else(|error| panic!("create test data root: {error}"));
+    let cache = data_root.join("cache");
+    crate::config::create_private_dir_all(&cache)
+        .unwrap_or_else(|error| panic!("create workspace cache root: {error}"));
+    cache
+}
+
+pub(super) struct ControlledScanBackend {
+    pub(super) finding: Mutex<ScanFinding>,
+    pub(super) hook_error: Mutex<Option<String>>,
+    pub(super) scan_calls: AtomicUsize,
+    pub(super) hook_calls: AtomicUsize,
+    started: Mutex<Option<std::sync::mpsc::Sender<PathBuf>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl ControlledScanBackend {
+    pub(super) fn new(finding: ScanFinding) -> Arc<Self> {
+        Arc::new(Self {
+            finding: Mutex::new(finding),
+            hook_error: Mutex::new(None),
+            scan_calls: AtomicUsize::new(0),
+            hook_calls: AtomicUsize::new(0),
+            started: Mutex::new(None),
+            release: Mutex::new(None),
+        })
+    }
+
+    pub(super) fn gated(
+        finding: ScanFinding,
+    ) -> (
+        Arc<Self>,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<PathBuf>,
+    ) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(Self {
+            finding: Mutex::new(finding),
+            hook_error: Mutex::new(None),
+            scan_calls: AtomicUsize::new(0),
+            hook_calls: AtomicUsize::new(0),
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        (backend, release_tx, started_rx)
+    }
+
+    pub(super) fn scan_calls(&self) -> usize {
+        self.scan_calls.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn hook_calls(&self) -> usize {
+        self.hook_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl ScanBackend for ControlledScanBackend {
+    fn scan(&self, path: &std::path::Path) -> ScanFinding {
+        self.scan_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(started) = self.started.lock().expect("started lock").take() {
+            let _ = started.send(path.to_path_buf());
+        }
+        if let Some(release) = self.release.lock().expect("release lock").take() {
+            let _ = release.recv_timeout(Duration::from_secs(10));
+        }
+        self.finding.lock().expect("finding lock").clone()
+    }
+
+    fn apply_hook(&self, _path: &std::path::Path) -> Result<(), String> {
+        self.hook_calls.fetch_add(1, Ordering::SeqCst);
+        match self.hook_error.lock().expect("hook lock").clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+pub(super) fn test_scan_policy() -> DownloadScanPolicy {
+    DownloadScanPolicy {
+        timeout: Duration::from_secs(2),
+        max_scan_bytes: 1024 * 1024,
+        timeout_verdict: ScanDecision::Block,
+        large_file_verdict: ScanDecision::Block,
+        platform_mode: PlatformScanMode::None,
+    }
+}
+
+pub(super) fn install_test_scan_backend(
+    manager: &mut TabManager,
+    backend: Arc<ControlledScanBackend>,
+    policy: DownloadScanPolicy,
+) {
+    manager.download_scan_policy = policy;
+    manager.download_scan_worker = DownloadScanWorker::new_with_backend(
+        manager.event_sender.clone(),
+        Some(backend as Arc<dyn ScanBackend>),
+    );
+}
+
+pub(super) fn wait_for_download_state(
+    manager: &mut TabManager,
+    download_id: u32,
+    expected: DownloadState,
+) -> bool {
+    manager.sys = None;
+    let now = Instant::now();
+    manager.last_ram_check = now + Duration::from_secs(60);
+    manager.last_tick = now;
+    for _ in 0..800 {
+        let _ = manager.tick();
+        let _ = manager.pump_events();
+        if manager
+            .downloads
+            .iter()
+            .find(|item| item.id == download_id)
+            .map(|item| item.state)
+            == Some(expected)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    manager
+        .downloads
+        .iter()
+        .find(|item| item.id == download_id)
+        .map(|item| item.state)
+        == Some(expected)
 }
 
 pub(super) fn permission_test_manager() -> TabManager {
@@ -251,19 +385,20 @@ pub(super) fn poll_until_download_finished(manager: &mut TabManager, download_id
     let now = Instant::now();
     manager.last_ram_check = now + Duration::from_secs(60);
     manager.last_tick = now;
-    for _ in 0..400 {
+    for _ in 0..800 {
         let _ = manager.tick();
+        let _ = manager.pump_events();
         let state = manager
             .downloads
             .iter()
             .find(|item| item.id == download_id)
             .map(|item| item.state);
-        if !matches!(state, Some(DownloadState::InProgress)) {
+        if state.is_none() || state.is_some_and(DownloadState::is_finished) {
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    panic!("download {download_id} did not finish after writer acknowledgement");
+    panic!("download {download_id} did not finish after writer acknowledgement and scan");
 }
 
 pub(super) fn seed_pending_display_ack(

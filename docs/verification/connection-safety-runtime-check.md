@@ -253,3 +253,9 @@ Rows 1–13 are recorded as PASS from the owner-executed macOS v0.26.8 runtime c
   only: live CEF verification of the new mixed-content tooltip, certificate-
   toast scoping, and Banking log redaction remains unrun/owner-required, and
   existing owner macOS v0.26.8 rows 1–13 evidence is not extended or replaced.
+- v0.27.0 adds download quarantine and asynchronous scan verdicts (story #58);
+  see [download-quarantine-runtime-check.md](download-quarantine-runtime-check.md).
+  Connection-safety behavior, Banking gating, probes, logs, and the owner
+  macOS v0.26.8 rows 1–13 evidence are unchanged; download platform manual
+  smoke remains unrun/owner-required and automated download scan tests are
+  source-level evidence only.

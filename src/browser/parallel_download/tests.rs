@@ -410,3 +410,96 @@ fn writer_cancel_removes_part_and_shutdown_flushes_partial_data() {
     assert!(writer.take_finalized().is_empty());
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn cross_device_finalize_fallback_preserves_no_overwrite_and_replace_semantics() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let directory = std::env::temp_dir().join(format!(
+        "kasumi-cross-device-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).expect("test dir");
+
+    let source = directory.join("quarantine.bin");
+    let destination = directory.join("final.bin");
+    std::fs::write(&source, b"DATA").unwrap();
+    finalize_cross_device_copy(&source, &destination, false).expect("copy finalize");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"DATA");
+    assert!(!source.exists());
+    for entry in std::fs::read_dir(&directory).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".kasumi-finalize-"), "stale temp {name}");
+    }
+
+    std::fs::write(&source, b"NEW!").unwrap();
+    std::fs::write(&destination, b"OLD").unwrap();
+    let error = finalize_cross_device_copy(&source, &destination, false)
+        .expect_err("no-overwrite must reject existing destination");
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&destination).unwrap(), b"OLD");
+    assert_eq!(std::fs::read(&source).unwrap(), b"NEW!");
+
+    finalize_cross_device_copy(&source, &destination, true).expect("replace finalize");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"NEW!");
+    assert!(!source.exists());
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn cross_device_finalize_reapplies_hook_to_staged_destination_and_fails_closed() {
+    use std::sync::Mutex;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let directory = std::env::temp_dir().join(format!(
+        "kasumi-cross-device-hook-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).expect("test dir");
+    let source = directory.join("quarantine.bin");
+    let destination = directory.join("hooked.bin");
+    std::fs::write(&source, b"HOOKED").unwrap();
+    let calls = Mutex::new(Vec::new());
+    let hook = |path: &Path| {
+        calls.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    };
+    finalize_cross_device_copy_with_hook(&source, &destination, false, Some(&hook))
+        .expect("cross-device finalize with hook");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"HOOKED");
+    let recorded = calls.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_ne!(recorded[0], source);
+    assert!(recorded[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .contains("kasumi-finalize"));
+    assert!(!source.exists());
+
+    std::fs::write(&source, b"FAILHOOK").unwrap();
+    let fail_hook = |_path: &Path| Err("xattr failed".to_string());
+    let failed =
+        finalize_cross_device_copy_with_hook(&source, &destination, true, Some(&fail_hook));
+    assert!(matches!(failed, Err(StagedFinalizeError::Hook(_))));
+    assert_eq!(std::fs::read(&destination).unwrap(), b"HOOKED");
+    assert_eq!(std::fs::read(&source).unwrap(), b"FAILHOOK");
+    for entry in std::fs::read_dir(&directory).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".kasumi-finalize-"), "stale temp {name}");
+    }
+
+    let missing = directory.join("does-not-exist.bin");
+    let missing_dest = directory.join("missing-dest.bin");
+    assert!(finalize_cross_device_copy_with_hook(&missing, &missing_dest, false, None).is_err());
+    assert!(!missing_dest.exists());
+    for entry in std::fs::read_dir(&directory).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".kasumi-finalize-"), "leaked temp {name}");
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}

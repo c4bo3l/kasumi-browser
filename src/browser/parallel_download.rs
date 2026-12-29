@@ -686,6 +686,12 @@ fn replace_destination(part_path: &Path, final_path: &Path) -> std::io::Result<(
         Ok(()) => Ok(()),
         #[cfg(windows)]
         Err(error) => {
+            // Cross-device rename must be handed to the copy fallback before
+            // touching an existing destination; deleting it first would lose
+            // the user's file when the fallback later fails.
+            if is_cross_device_error(&error) {
+                return Err(error);
+            }
             // Windows rename does not replace an existing destination file.
             if final_path.is_file() {
                 std::fs::remove_file(final_path)?;
@@ -697,6 +703,180 @@ fn replace_destination(part_path: &Path, final_path: &Path) -> std::io::Result<(
         #[cfg(not(windows))]
         Err(error) => Err(error),
     }
+}
+
+fn is_cross_device_error(error: &std::io::Error) -> bool {
+    match error.raw_os_error() {
+        #[cfg(unix)]
+        Some(code) if code == 18 => true,
+        #[cfg(windows)]
+        Some(code) if code == 17 => true,
+        _ => false,
+    }
+}
+
+/// Failure from staged finalization, distinguishing a platform-hook failure
+/// (fail closed, file remains quarantined) from an I/O/finalize race failure.
+#[derive(Debug)]
+pub(crate) enum StagedFinalizeError {
+    Hook(String),
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for StagedFinalizeError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Copy a quarantined file onto the destination filesystem through a sibling
+/// staging file, then apply the same no-overwrite/replace semantics without
+/// ever exposing a partially written final path. Used when the quarantine
+/// directory and the user's destination are on different volumes. The platform
+/// hook is re-applied to the staged destination before publishing because a
+/// byte copy alone drops xattrs/alternate data streams.
+fn finalize_cross_device_copy_with_hook(
+    source_path: &Path,
+    destination_path: &Path,
+    allow_replace: bool,
+    reapply_hook: Option<&dyn Fn(&Path) -> Result<(), String>>,
+) -> Result<(), StagedFinalizeError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COPY_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let Some(parent) = destination_path.parent() else {
+        return Err(StagedFinalizeError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "final destination {} has no parent directory",
+                destination_path.display()
+            ),
+        )));
+    };
+    // Open the source before creating a destination-side candidate so an
+    // source-open error can never leak a `.kasumi-finalize-*.tmp` file.
+    let mut source = File::open(source_path)?;
+    let mut staged = None;
+    for _ in 0..100 {
+        let token = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".kasumi-finalize-{}-{token}.tmp",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let copy_result = std::io::copy(&mut source, &mut file).and_then(|_| {
+                    file.flush()?;
+                    file.sync_all()
+                });
+                if let Err(error) = copy_result {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error.into());
+                }
+                drop(file);
+                if let Some(hook) = reapply_hook {
+                    if let Err(error) = hook(&candidate) {
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(StagedFinalizeError::Hook(error));
+                    }
+                }
+                staged = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = source.seek(std::io::SeekFrom::Start(0));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let Some(staged) = staged else {
+        return Err(StagedFinalizeError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a temporary finalization path",
+        )));
+    };
+    let publish = if allow_replace {
+        replace_destination(&staged, destination_path)
+    } else {
+        std::fs::hard_link(&staged, destination_path).map(|_| {
+            let _ = std::fs::remove_file(&staged);
+        })
+    };
+    if let Err(error) = publish {
+        let _ = std::fs::remove_file(&staged);
+        return Err(error.into());
+    }
+    if let Err(error) = std::fs::remove_file(source_path) {
+        tracing::warn!(
+            "Finalized {:?} across volumes but could not remove quarantined source {:?}: {error}",
+            destination_path,
+            source_path
+        );
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn finalize_cross_device_copy(
+    source_path: &Path,
+    destination_path: &Path,
+    allow_replace: bool,
+) -> std::io::Result<()> {
+    finalize_cross_device_copy_with_hook(source_path, destination_path, allow_replace, None)
+        .map_err(|error| match error {
+            StagedFinalizeError::Io(error) => error,
+            StagedFinalizeError::Hook(error) => std::io::Error::other(error),
+        })
+}
+
+/// Finalize a staged file (already inside quarantine) by moving it to the
+/// requested destination. Implicit downloads refuse to overwrite an existing
+/// destination via hard-link semantics; explicit Save-As downloads replace the
+/// user-chosen path. A cross-volume failure falls back to a sibling staged copy
+/// and re-applies the platform hook to that staged destination before
+/// publishing. Callers must invoke this from a background worker, never a CEF
+/// handler or the winit UI thread.
+pub(crate) fn finalize_staged_file_with_hook(
+    source_path: &Path,
+    destination_path: &Path,
+    allow_replace: bool,
+    reapply_hook: Option<&dyn Fn(&Path) -> Result<(), String>>,
+) -> Result<(), StagedFinalizeError> {
+    let result = if allow_replace {
+        replace_destination(source_path, destination_path)
+    } else {
+        finalize_without_overwrite(source_path, destination_path)
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if is_cross_device_error(&error) => finalize_cross_device_copy_with_hook(
+            source_path,
+            destination_path,
+            allow_replace,
+            reapply_hook,
+        ),
+        Err(error) => Err(StagedFinalizeError::Io(error)),
+    }
+}
+
+/// Compatibility wrapper for callers/tests without a platform hook callback.
+#[allow(dead_code)]
+pub(crate) fn finalize_staged_file(
+    source_path: &Path,
+    destination_path: &Path,
+    allow_replace: bool,
+) -> std::io::Result<()> {
+    finalize_staged_file_with_hook(source_path, destination_path, allow_replace, None).map_err(
+        |error| match error {
+            StagedFinalizeError::Io(error) => error,
+            StagedFinalizeError::Hook(error) => std::io::Error::other(error),
+        },
+    )
 }
 
 fn run_writer(receiver: Receiver<WriterCommand>, done: Sender<()>, finalized: Sender<(u32, bool)>) {

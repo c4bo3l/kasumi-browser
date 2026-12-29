@@ -1,8 +1,9 @@
 use super::{
     normalize_permission_origin, permission_prompt_result_for_decision, sanitize_chrome_text,
-    BrowserEvent, BrowserEventSender, DownloadEngine, DownloadInfo, DownloadState, FindOptions,
-    MediaAccessPermissions, MixedContent,
+    BrowserEvent, BrowserEventSender, DownloadEngine, DownloadInfo, DownloadNotificationKind,
+    DownloadState, FindOptions, MediaAccessPermissions, MixedContent,
 };
+use crate::browser::download_scan::DownloadScanOutcome;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -59,9 +60,13 @@ fn download_state_round_trips_through_storage_keys() {
         DownloadState::Completed,
         DownloadState::Canceled,
         DownloadState::Interrupted,
+        DownloadState::Scanning,
+        DownloadState::Blocked,
     ] {
         assert_eq!(DownloadState::from_str(state.as_str()), state);
     }
+    assert_eq!(DownloadState::Scanning.as_str(), "scanning");
+    assert_eq!(DownloadState::Blocked.as_str(), "blocked");
     assert_eq!(
         DownloadState::from_str("unknown"),
         DownloadState::InProgress
@@ -83,6 +88,47 @@ fn only_finished_downloads_are_cleared() {
     assert!(info(DownloadState::Completed).is_finished());
     assert!(info(DownloadState::Canceled).is_finished());
     assert!(info(DownloadState::Interrupted).is_finished());
+    assert!(!info(DownloadState::Scanning).is_finished());
+    assert!(info(DownloadState::Blocked).is_finished());
+}
+
+#[test]
+fn download_scan_completed_event_has_owned_debug_and_round_trip_fields() {
+    let events = [
+        DownloadScanOutcome::Allowed,
+        DownloadScanOutcome::Blocked {
+            reason: "infected".to_string(),
+        },
+        DownloadScanOutcome::FinalizeFailed {
+            reason: "race".to_string(),
+        },
+    ];
+    for outcome in events {
+        let event = BrowserEvent::DownloadScanCompleted {
+            download_id: 7,
+            generation: 42,
+            outcome: outcome.clone(),
+        };
+        let debug = format!("{event:?}");
+        assert!(debug.contains("DownloadScanCompleted"));
+        assert!(debug.contains("download_id: 7"));
+        assert!(debug.contains("generation: 42"));
+        match event {
+            BrowserEvent::DownloadScanCompleted {
+                download_id,
+                generation,
+                outcome: decoded,
+            } => {
+                assert_eq!((download_id, generation), (7, 42));
+                assert_eq!(decoded, outcome);
+            }
+            _ => panic!("wrong event variant"),
+        }
+    }
+    assert_eq!(
+        DownloadNotificationKind::Blocked,
+        DownloadNotificationKind::Blocked
+    );
 }
 
 #[test]

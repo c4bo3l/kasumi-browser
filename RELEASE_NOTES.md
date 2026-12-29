@@ -4,6 +4,36 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.27.0 — Unreleased
+
+### Added
+
+- Download quarantine and asynchronous scan verdicts (epic #33, story [#58](https://github.com/c4bo3l/kasumi-browser/issues/58)): completed transfers now stage under the owner-only sibling directory `<data_dir>/quarantine` and show the new **Scanning** download state while the intended final destination stays absent. `DownloadScanPolicy` carries the scan deadline, maximum scan bytes, timeout/large-file verdicts (fail-closed Block by default), and platform mode; the dedicated `kasumi-download-scan` worker evaluates each job off CEF UI/IO threads, applies the configured verdict, and emits owned `BrowserEvent::DownloadScanCompleted { download_id, generation, outcome }` events guarded by generation ids.
+- Platform hooks selected by policy: macOS writes `com.apple.quarantine` via `/usr/bin/xattr -w com.apple.quarantine <payload> <file>` with a valid flags/timestamp/agent/UUID payload; Windows writes Mark-of-the-Web `[ZoneTransfer]\r\nZoneId=3\r\n` to `<file>:Zone.Identifier` or invokes Defender `MpCmdRun.exe -Scan -ScanType 3 -File <path>` and maps exit code `0`/`2`/other to clean/infected/failure; Linux submits files with `zINSTREAM` over a configured local `clamd` TCP/Unix endpoint and parses `OK`/`FOUND`/errors (unconfigured, unreachable, or malformed responses fail closed).
+- New `Scanning` and `Blocked` download states, `DownloadNotificationKind::Blocked`, blocked native toast text, `Scanning`/`Blocked` labels/colors, in-flight summary/badge treatment for Scanning, failed summary treatment for Blocked, no progress bar for Scanning/Blocked, and no Open file/Show in folder controls for Blocked (Retry remains available).
+
+### Changed
+
+- Auto-save CEF destinations are redirected to a quarantine file in the `DownloadBefore` UI continuation while the intended final destination stays recorded as `full_path` and the quarantine location is mirrored in `temp_path`; Save-As captures the dialog-chosen path as the final destination. Parallel segmented transfers write their part file and finalize inside quarantine, and only the scan worker performs the quarantine-to-final move (`finalize_staged_file` reusing hard-link no-overwrite and explicit Save-As replace semantics, with a sibling-staged copy fallback when the quarantine and destination are on different volumes). Non-segmentable Save-As completions move the CEF-written file into quarantine through the worker (`source_at_final`) before scanning so a blocked file never remains at its final destination.
+- Clean verdicts apply the platform hook and move the file to its final destination (Completed + completion toast); infected, timeout-blocked, oversized-blocked, backend-failure, worker-spawn-failure, hook-failure, and metadata-error verdicts keep the file quarantined and mark the row Blocked + blocked toast (never Completed); final-destination race/finalize failures demote to Interrupted + Failed as before. Shutdown stops the scan worker before any final move, marks in-memory scanning rows Blocked, and startup normalizes stale `scanning` rows to `blocked` (and clear-finished includes `blocked`). Private/Banking SQLite privacy, segmented HTTP pause/resume/cancel/retry, and Banking cleanup are preserved.
+- Review remediation: Save-As source-at-final transfers now stay InProgress until the worker confirms the quarantine move (`DownloadScanQuarantined`) before entering Scanning, and move/cancel failures remove leftover final/quarantine paths fail-closed; blocked CEF completions clean written paths off-thread; cross-volume finalization re-applies the platform hook to the staged destination before publish; quarantine root preflight and Banking/quarantine file cleanup run before the UI loop or on the background worker rather than the UI thread; Banking cleanup cancels in-flight scans with per-job tokens and removes quarantined/final paths for every Banking row state; shutdown polls/joins the coordinator and gates finalization so no scan finalizes after shutdown; rejected quarantine paths are never passed to CEF; per-download Save-As mode is captured at `DownloadBefore`; Windows cross-device replacement checks the error before deleting an existing destination; clamd uses the configured policy timeout; and failed cross-volume source opens clean up staging temp files.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+- Updated `README.md` and added [docs/verification/download-quarantine-runtime-check.md](docs/verification/download-quarantine-runtime-check.md) with an automated source-level evidence inventory and per-platform manual smoke rows (clean/infected/oversized/timeout, final-destination withholding, Scanning/Blocked UI, macOS xattr, Windows MOTW/Defender, Linux `clamd`) all explicitly **unrun/owner-required**; synced `ROADMAP.md` to move Download quarantine and scanning to In progress with story #58 evidence; bumped package, canonical `AGENTS.md` snippet, README, release notes, installer default, lockfile, threat-model applies-to version, and connection-safety checklist evidence note from `0.26.11` to `0.27.0`.
+
+### Verification
+
+- `cargo fmt --all -- --check` — clean.
+- `cargo test --lib --offline browser::download_scan` — 21 passed, 0 failed (policy/verdict/platform/worker/protocol fixture tests, including a macOS filesystem read-back check of the written `com.apple.quarantine` xattr, source-at-final cancellation cleanup, and shutdown move-into-quarantine/no-finalize coverage).
+- `cargo test --lib --offline browser::hibernation` — 208 passed, 0 failed (existing tests plus new quarantine/scan integration, CEF interception, Save-As source-at-final, captured Save-As mode, shutdown, worker-spawn-failure, unusable-quarantine-directory, and stale-seed tests).
+- `cargo test --lib --offline events::tests` — 26 passed, 0 failed.
+- `cargo test --lib --offline storage::db::tests` — 29 passed, 0 failed.
+- `cargo test --lib --offline ui::chrome::tests` — 147 passed, 0 failed.
+- `cargo check --all-targets --offline` — passed with no warnings.
+- `cargo test --lib --offline browser::parallel_download` — 20 passed, 0 failed (includes the cross-volume finalize hook-preservation/no-overwrite/replace tests).
+- `cargo test --all-targets --offline` — 711 lib tests and 38 bundle tests passed, 0 failed (21 new `browser::download_scan` tests, 10 new `browser::hibernation` tests, extended events/storage/chrome coverage, and new cross-volume finalize helper tests).
+- Version consistency check from `.github/workflows/pr.yml` at `0.27.0` — passed (`Cargo.toml`, `AGENTS.md`, `README.md`, `RELEASE_NOTES.md`, installer default, `Cargo.lock`, and release-line docs all match).
+- Manual platform smoke (E05-REQ-13) remains explicitly unrun/owner-required in [docs/verification/download-quarantine-runtime-check.md](docs/verification/download-quarantine-runtime-check.md); automated tests are source-level evidence only and no PASS claim is recorded for macOS xattr, Windows MOTW/Defender, or Linux `clamd` app runtime behavior.
+
 ## v0.26.11 — Unreleased
 
 ### Changed

@@ -1664,7 +1664,12 @@ wrap_download_handler! {
             }
             // Resolve the destination on the main UI thread so no filesystem
             // existence/symlink checks run inside a CEF callback. The callback
-            // is retained only by the UI event and continued on that thread.
+            // is retained only by the UI event and continued on that thread:
+            // auto-save destinations are redirected to the app quarantine path
+            // there while the intended final destination is preserved on the
+            // download row; Save-As keeps the dialog-chosen path as the final
+            // destination and the scan worker moves completed bytes into
+            // quarantine before scanning. No scan/filesystem work runs here.
             let directory_text = if ask {
                 String::new()
             } else {

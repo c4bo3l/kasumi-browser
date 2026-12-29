@@ -9,7 +9,7 @@ ${StrStr}
 ${UnStrStr}
 
 !ifndef APPVERSION
-  !define APPVERSION "0.26.11"
+  !define APPVERSION "0.27.0"
 !endif
 !ifndef STAGING_DIR
   !define STAGING_DIR "target/windows-staging"
