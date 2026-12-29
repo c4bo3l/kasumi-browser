@@ -52,6 +52,64 @@ pub const DEVTOOLS_MIN_HEIGHT: f32 = 140.0;
 /// SQLite key under which the full preferences JSON document is stored.
 pub const PREFERENCES_DB_KEY: &str = "browser_preferences";
 
+/// Upper bounds for optional user-supplied URL-reputation lookup settings.
+/// Secrets are trimmed, bounded, NUL/control/whitespace-free, and never logged.
+pub const MAX_WEB_RISK_API_KEY_LEN: usize = 512;
+pub const MAX_WEB_RISK_PROXY_LEN: usize = 2048;
+
+/// Non-empty API key validation without logging or revealing the value.
+pub fn web_risk_api_key_is_valid(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= MAX_WEB_RISK_API_KEY_LEN
+        && !trimmed
+            .chars()
+            .any(|ch| ch == '\0' || ch.is_control() || ch.is_whitespace())
+}
+
+/// Non-empty proxy validation without logging or mutating the input. Only
+/// absolute http/https URLs with a host and no whitespace/control characters
+/// are accepted.
+pub fn web_risk_proxy_is_valid(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() <= MAX_WEB_RISK_PROXY_LEN
+        && !trimmed.is_empty()
+        && !trimmed
+            .chars()
+            .any(|ch| ch == '\0' || ch.is_control() || ch.is_whitespace())
+        && url::Url::parse(trimmed).ok().is_some_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()
+        })
+}
+
+/// Normalize an optional user-supplied Safe Browsing/Web Risk API key. Empty
+/// or malformed values become an empty string (which still allows a proxy
+/// endpoint with no key). Secrets are never logged here.
+pub fn normalize_web_risk_api_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !web_risk_api_key_is_valid(trimmed) {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+/// Normalize an optional proxy/Safe Browsing endpoint. Invalid values are
+/// ignored (empty) with a non-secret warning; only absolute http/https URLs
+/// with a host are accepted.
+pub fn normalize_web_risk_proxy(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !web_risk_proxy_is_valid(trimmed) {
+        tracing::warn!(
+            "Ignoring invalid Web Risk proxy configuration; enter an absolute http/https URL"
+        );
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
 /// Range accepted by the hibernation timeout setting.
 pub const MIN_IDLE_TIMEOUT_MINUTES: u32 = 1;
 pub const MAX_IDLE_TIMEOUT_MINUTES: u32 = 60;
@@ -446,7 +504,7 @@ impl WorkspaceStartupBehavior {
 /// User-configurable browser preferences. The whole document is persisted as
 /// JSON by the background SQLite worker so adding a field never requires a
 /// schema migration or writes from a CEF callback.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowserPreferences {
     pub rail_expanded: bool,
@@ -464,6 +522,47 @@ pub struct BrowserPreferences {
     pub download_directory: String,
     /// Show the native save dialog for each download instead of auto-saving.
     pub ask_where_to_save: bool,
+    /// Optional user-supplied Safe Browsing/Web Risk API key for hashed-prefix
+    /// URL reputation lookups. Empty by default; no shared key is embedded.
+    pub web_risk_api_key: String,
+    /// Optional absolute http/https proxy/endpoint replacing the default Web
+    /// Risk `hashes:search` endpoint. Empty means the default endpoint.
+    pub web_risk_proxy: String,
+}
+
+impl std::fmt::Debug for BrowserPreferences {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserPreferences")
+            .field("rail_expanded", &self.rail_expanded)
+            .field("adblock_enabled", &self.adblock_enabled)
+            .field("idle_timeout_minutes", &self.idle_timeout_minutes)
+            .field("search_engine", &self.search_engine)
+            .field("workspace_startup", &self.workspace_startup)
+            .field("workspace_storage_default", &self.workspace_storage_default)
+            .field(
+                "workspace_storage_overrides",
+                &self.workspace_storage_overrides,
+            )
+            .field("download_directory", &self.download_directory)
+            .field("ask_where_to_save", &self.ask_where_to_save)
+            .field(
+                "web_risk_api_key",
+                &if self.web_risk_api_key.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field(
+                "web_risk_proxy",
+                &if self.web_risk_proxy.is_empty() {
+                    "<empty>"
+                } else {
+                    "<configured>"
+                },
+            )
+            .finish()
+    }
 }
 
 impl Default for BrowserPreferences {
@@ -478,6 +577,8 @@ impl Default for BrowserPreferences {
             workspace_storage_overrides: BTreeMap::new(),
             download_directory: String::new(),
             ask_where_to_save: false,
+            web_risk_api_key: String::new(),
+            web_risk_proxy: String::new(),
         }
     }
 }
@@ -506,7 +607,22 @@ impl BrowserPreferences {
         } else {
             String::new()
         };
+        self.web_risk_api_key = normalize_web_risk_api_key(&self.web_risk_api_key);
+        self.web_risk_proxy = normalize_web_risk_proxy(&self.web_risk_proxy);
+        let reputation = crate::browser::reputation::WebRiskConfig {
+            api_key: std::mem::take(&mut self.web_risk_api_key),
+            proxy: std::mem::take(&mut self.web_risk_proxy),
+        }
+        .normalized();
+        self.web_risk_api_key = reputation.api_key;
+        self.web_risk_proxy = reputation.proxy;
         self
+    }
+
+    /// Convert URL-reputation settings into the worker's configuration without
+    /// logging secret values. The API key is redacted by `Debug`.
+    pub fn web_risk_config(&self) -> crate::browser::reputation::WebRiskConfig {
+        crate::browser::reputation::WebRiskConfig::from_preferences(self)
     }
 
     pub fn idle_timeout(&self) -> Duration {

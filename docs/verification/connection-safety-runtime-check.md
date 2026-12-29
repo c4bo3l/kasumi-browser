@@ -259,3 +259,10 @@ Rows 1–13 are recorded as PASS from the owner-executed macOS v0.26.8 runtime c
   macOS v0.26.8 rows 1–13 evidence are unchanged; download platform manual
   smoke remains unrun/owner-required and automated download scan tests are
   source-level evidence only.
+- v0.28.0 adds main-frame URL reputation and cached threat feeds (story #65):
+  see [url-reputation-runtime-check.md](url-reputation-runtime-check.md).
+  Connection-safety TLS behavior, Banking gating, probes, logs, and the owner
+  macOS v0.26.8 rows 1–13 evidence are unchanged; live CEF URL-reputation,
+  interstitial, feed reload, optional hashed-prefix lookup, and thread/pump
+  checks remain unrun/owner-required and automated reputation tests are
+  source-level evidence only.

@@ -65,6 +65,7 @@ fn init_db_creates_schema_in_wal_mode() {
             "preferences",
             "session_tabs",
             "site_permissions",
+            "threat_feed_entries",
             "workspaces",
         ]
     );
@@ -368,6 +369,8 @@ fn preferences_save_and_load_with_fallback() {
         workspace_storage_overrides: Default::default(),
         download_directory: downloads.to_string_lossy().into_owned(),
         ask_where_to_save: true,
+        web_risk_api_key: String::new(),
+        web_risk_proxy: String::new(),
     };
     apply_command(
         &mut conn,
@@ -1307,4 +1310,183 @@ fn storage_handle_flush_ack_fails_when_worker_is_gone() {
     assert!(handle
         .flush_wal_blocking(Duration::from_millis(20))
         .is_err());
+}
+
+#[test]
+fn threat_feed_entries_replace_atomically_and_reload() {
+    use crate::browser::reputation::ThreatFeedEntry;
+
+    let (path, mut conn) = fresh_db("threat-feed");
+    assert!(StorageManager::load_threat_feed(&path)
+        .expect("empty threat feed")
+        .is_empty());
+
+    apply_command(
+        &mut conn,
+        DbCommand::SaveThreatFeed {
+            entries: vec![
+                ThreatFeedEntry {
+                    key: "host:malware.fixture.test".to_string(),
+                    source: "local.txt".to_string(),
+                },
+                ThreatFeedEntry {
+                    key: format!("urlhash:{}", "a".repeat(64)),
+                    source: "hashes.txt".to_string(),
+                },
+            ],
+            reply: None,
+        },
+    );
+    let loaded = StorageManager::load_threat_feed(&path).expect("saved threat feed");
+    assert_eq!(loaded.len(), 2);
+    assert!(loaded
+        .iter()
+        .any(|entry| entry.key == "host:malware.fixture.test" && entry.source == "local.txt"));
+    assert!(loaded
+        .iter()
+        .any(|entry| entry.key == format!("urlhash:{}", "a".repeat(64))));
+
+    apply_command(
+        &mut conn,
+        DbCommand::SaveThreatFeed {
+            entries: vec![ThreatFeedEntry {
+                key: "host:new-malware.fixture.test".to_string(),
+                source: "reload.txt".to_string(),
+            }],
+            reply: None,
+        },
+    );
+    let replaced = StorageManager::load_threat_feed(&path).expect("replaced threat feed");
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].key, "host:new-malware.fixture.test");
+    assert_eq!(replaced[0].source, "reload.txt");
+
+    apply_command(&mut conn, DbCommand::FlushWal);
+    drop(conn);
+    remove_test_db(&path);
+}
+
+#[test]
+fn threat_feed_save_rolls_back_when_a_row_fails() {
+    use crate::browser::reputation::ThreatFeedEntry;
+
+    let (path, mut conn) = fresh_db("threat-feed-rollback");
+    apply_command(
+        &mut conn,
+        DbCommand::SaveThreatFeed {
+            entries: vec![ThreatFeedEntry {
+                key: "host:existing.fixture.test".to_string(),
+                source: "seed.txt".to_string(),
+            }],
+            reply: None,
+        },
+    );
+    conn.execute_batch(
+        "CREATE TRIGGER abort_threat_feed_insert
+             BEFORE INSERT ON threat_feed_entries
+             WHEN NEW.key = 'host:blocked.fixture.test'
+             BEGIN
+                 SELECT RAISE(ABORT, 'forced threat feed failure');
+             END;",
+    )
+    .expect("create failure trigger");
+    apply_command(
+        &mut conn,
+        DbCommand::SaveThreatFeed {
+            entries: vec![
+                ThreatFeedEntry {
+                    key: "host:new.fixture.test".to_string(),
+                    source: "new.txt".to_string(),
+                },
+                ThreatFeedEntry {
+                    key: "host:blocked.fixture.test".to_string(),
+                    source: "new.txt".to_string(),
+                },
+            ],
+            reply: None,
+        },
+    );
+    let loaded = StorageManager::load_threat_feed(&path).expect("rolled back threat feed");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].key, "host:existing.fixture.test");
+    drop(conn);
+    remove_test_db(&path);
+}
+
+#[test]
+fn threat_feed_save_confirmation_reports_success_and_failure() {
+    use crate::browser::reputation::ThreatFeedEntry;
+
+    let (path, mut conn) = fresh_db("threat-feed-ack");
+    let (tx, rx) = sync_channel(1);
+    apply_command(
+        &mut conn,
+        DbCommand::SaveThreatFeed {
+            entries: vec![ThreatFeedEntry {
+                key: "host:ack.fixture.test".to_string(),
+                source: "ack.txt".to_string(),
+            }],
+            reply: Some(tx),
+        },
+    );
+    assert_eq!(rx.try_recv().expect("save ack"), Ok(()));
+    assert_eq!(
+        StorageManager::load_threat_feed(&path)
+            .expect("saved feed")
+            .len(),
+        1
+    );
+
+    conn.execute_batch(
+        "CREATE TRIGGER abort_threat_feed_ack_failure
+             BEFORE INSERT ON threat_feed_entries
+             WHEN NEW.key = 'host:fail.fixture.test'
+             BEGIN
+                 SELECT RAISE(ABORT, 'forced ack failure');
+             END;",
+    )
+    .expect("create failure trigger");
+    let (tx, rx) = sync_channel(1);
+    apply_command(
+        &mut conn,
+        DbCommand::SaveThreatFeed {
+            entries: vec![ThreatFeedEntry {
+                key: "host:fail.fixture.test".to_string(),
+                source: "ack.txt".to_string(),
+            }],
+            reply: Some(tx),
+        },
+    );
+    let result = rx.try_recv().expect("failure ack");
+    assert!(result.is_err());
+    assert_eq!(
+        StorageManager::load_threat_feed(&path)
+            .expect("prior feed kept")
+            .len(),
+        1
+    );
+    drop(conn);
+    remove_test_db(&path);
+}
+
+#[test]
+fn storage_handle_confirmed_threat_feed_save_round_trips_through_worker() {
+    use crate::browser::reputation::ThreatFeedEntry;
+
+    let path = test_db_path("threat-feed-worker-ack");
+    let handle = StorageManager::new(path.clone())
+        .start_worker()
+        .expect("worker should start");
+    let entries = vec![ThreatFeedEntry {
+        key: "host:worker.fixture.test".to_string(),
+        source: "worker.txt".to_string(),
+    }];
+    handle
+        .save_threat_feed_confirmed(entries, Duration::from_secs(5))
+        .expect("confirmed save");
+    let loaded = StorageManager::load_threat_feed(&path).expect("loaded from worker db");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].key, "host:worker.fixture.test");
+    drop(handle);
+    remove_test_db(&path);
 }

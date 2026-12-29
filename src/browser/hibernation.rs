@@ -43,6 +43,7 @@ use crate::browser::find;
 use crate::browser::parallel_download::{
     self, part_path_for_id, safe_file_name, DownloadWriter, SegmentRange,
 };
+use crate::browser::reputation::{self, ReputationWorker, ThreatFeedEntry};
 use crate::browser::workspace_context::{
     bank_clear_retry_delay, BankCleanupCoordinator, BankClearBackend, BankClearStep, ContextBucket,
     ContextCache, ContextSpec,
@@ -58,8 +59,8 @@ use crate::events::{
     normalize_permission_origin, sanitize_chrome_text, BrowserEvent, BrowserEventSender,
     BrowserShortcut, ConnectionSecurity, DownloadEngine, DownloadInfo, DownloadNotification,
     DownloadNotificationKind, DownloadState, FindOptions, FindSnippet, MediaAccessPermissions,
-    MediaPermissionCallback, ParallelDownloadEvent, PrintOptions, QueuedBrowserEvent, UiAction,
-    WebNotification,
+    MediaPermissionCallback, ParallelDownloadEvent, PrintOptions, QueuedBrowserEvent,
+    ReputationCheckCallback, ReputationVerdict, UiAction, WebNotification,
 };
 
 /// Sanitize and bound page-controlled console payload text before it is
@@ -114,8 +115,8 @@ use crate::storage::db::{
 use crate::storage::export::export_data;
 use crate::storage::import::{read_profile, BrowserProfile, ImportReport, ImportedBrowserData};
 use crate::ui::chrome::{
-    BookmarkInfo, ChromeState, DisplayMediaPicker, Favicon, PermissionPrompt, PermissionPromptKind,
-    PrintDialogState, TabDisplayState, TabInfo, ToastKind, WorkspaceInfo,
+    BookmarkInfo, ChromeState, DisplayMediaPicker, Favicon, InterstitialState, PermissionPrompt,
+    PermissionPromptKind, PrintDialogState, TabDisplayState, TabInfo, ToastKind, WorkspaceInfo,
 };
 use crate::ui::platform_view::{self, ContentRect};
 
@@ -926,6 +927,26 @@ struct PendingFindRequest {
     options: FindOptions,
 }
 
+/// Timeout for one pending main-frame reputation check. The worker bounds
+/// remote curl lookups far below this; reaching this deadline means the worker
+/// stalled or its channel closed, so the pending CEF callback is canceled
+/// fail-closed and the interstitial explains the timeout.
+const REPUTATION_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct PendingReputationCheck {
+    tab_id: u64,
+    url: String,
+    generation: u64,
+    callback: ReputationCheckCallback,
+    created_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InterstitialReturnTarget {
+    url: String,
+    title: String,
+}
+
 pub struct TabManager {
     pub tabs: Vec<Tab>,
     pub active_tab_id: Option<u64>,
@@ -1235,6 +1256,25 @@ pub struct TabManager {
     resolved_favicons: HashSet<u64>,
     last_favicon_urls: HashMap<u64, Vec<String>>,
     favicon_preferences: HashMap<u64, String>,
+
+    /// Dedicated `kasumi-reputation` worker for cached feed lookup and optional
+    /// hashed-prefix remote lookups. Never performs I/O on CEF/UI threads.
+    reputation_worker: ReputationWorker,
+    /// Main-frame navigation callbacks deferred to the reputation worker,
+    /// keyed by request id. Callbacks live only on the UI thread and are
+    /// resolved or canceled exactly once.
+    pending_reputation_checks: HashMap<u64, PendingReputationCheck>,
+    /// Native malicious-navigation interstitial per tab. Blocks the tab from
+    /// rendering as a visible blank page until the user chooses Back to safety.
+    interstitial_by_tab: HashMap<u64, InterstitialState>,
+    /// Pre-block tab URL/title remembered per tab so dismissing the
+    /// interstitial can return to the previously displayed page.
+    interstitial_return_targets: HashMap<u64, InterstitialReturnTarget>,
+    /// Previous displayed page captured when a UI navigation overwrites
+    /// `tab.url` before CEF requests the new URL.
+    pending_navigation_returns: HashMap<u64, InterstitialReturnTarget>,
+    /// Reputation feed reload/update outcomes waiting for native toasts.
+    reputation_toasts: VecDeque<(ToastKind, String, String)>,
 }
 
 /// Choose the startup workspace from the persisted preference, then normalize
@@ -1519,6 +1559,15 @@ impl TabManager {
             );
         }
 
+        let reputation_feed_dir =
+            reputation::threat_feeds_dir_for_cache_root(&workspace_cache_root);
+        let reputation_worker = ReputationWorker::new(
+            event_sender.clone(),
+            storage.clone(),
+            reputation_feed_dir,
+            preferences.web_risk_config(),
+            Vec::new(),
+        );
         let manager = Self {
             tabs: Vec::new(),
             active_tab_id: None,
@@ -1669,6 +1718,12 @@ impl TabManager {
             resolved_favicons: HashSet::new(),
             last_favicon_urls: HashMap::new(),
             favicon_preferences: HashMap::new(),
+            reputation_worker,
+            pending_reputation_checks: HashMap::new(),
+            interstitial_by_tab: HashMap::new(),
+            interstitial_return_targets: HashMap::new(),
+            pending_navigation_returns: HashMap::new(),
+            reputation_toasts: VecDeque::new(),
         };
         for event in startup_events {
             let _ = manager.event_sender.send(event);
@@ -4275,6 +4330,11 @@ impl TabManager {
     /// Close every live browser while preserving tab metadata for session restore.
     pub fn close_all_browsers(&mut self) {
         self.shutting_down = true;
+        self.cancel_all_pending_reputation();
+        self.reputation_worker.request_shutdown();
+        self.interstitial_by_tab.clear();
+        self.interstitial_return_targets.clear();
+        self.pending_navigation_returns.clear();
         self.flush_pending_history_titles();
         self.pending_browser_spawns.clear();
         self.pending_navigation_checks.clear();
@@ -4534,6 +4594,10 @@ impl TabManager {
             // it (and DevTools) and respawn it in the destination context if it
             // is active; background tabs wake lazily in the new bucket.
             self.invalidate_tab_spawn(tab_id);
+            self.cancel_pending_reputation_for_tab(tab_id);
+            self.interstitial_by_tab.remove(&tab_id);
+            self.interstitial_return_targets.remove(&tab_id);
+            self.pending_navigation_returns.remove(&tab_id);
             self.tab_browser_generations.remove(&tab_id);
             self.tab_bridge_tokens.remove(&tab_id);
             self.discard_media_permissions_for_tab(tab_id);
@@ -4716,6 +4780,10 @@ impl TabManager {
         self.find_results.remove(&id);
         self.find_snippets.remove(&id);
         self.find_errors.remove(&id);
+        self.cancel_pending_reputation_for_tab(id);
+        self.interstitial_by_tab.remove(&id);
+        self.interstitial_return_targets.remove(&id);
+        self.pending_navigation_returns.remove(&id);
         self.release_print_resources_for_tab(id);
         self.top_frame_urls.remove(&id);
         self.discard_media_permissions_for_tab(id);
@@ -4819,6 +4887,10 @@ impl TabManager {
         }
 
         self.invalidate_tab_spawn(id);
+        self.cancel_pending_reputation_for_tab(id);
+        self.interstitial_by_tab.remove(&id);
+        self.interstitial_return_targets.remove(&id);
+        self.pending_navigation_returns.remove(&id);
         self.tab_browser_generations.remove(&id);
         self.tab_bridge_tokens.remove(&id);
         let close_bucket = self.tab_context_buckets.remove(&id);
@@ -5381,6 +5453,16 @@ impl TabManager {
             .collect();
 
         for tab_id in due {
+            if self
+                .pending_reputation_checks
+                .values()
+                .any(|pending| pending.tab_id == tab_id)
+            {
+                if let Some(check) = self.pending_navigation_checks.get_mut(&tab_id) {
+                    check.deadline = now + Duration::from_millis(750);
+                }
+                continue;
+            }
             let Some(check) = self.pending_navigation_checks.get(&tab_id).cloned() else {
                 continue;
             };
@@ -6100,6 +6182,7 @@ impl TabManager {
                             | BrowserEvent::BrowserCreated { .. }
                             | BrowserEvent::DevToolsCreated { .. }
                             | BrowserEvent::DevToolsClosed { .. }
+                            | BrowserEvent::ReputationCheckRequested { .. }
                             | BrowserEvent::PrintJobFinished { .. }
                             | BrowserEvent::BankContextInitialized { .. }
                             | BrowserEvent::BankCleanupProgress { .. }
@@ -6177,6 +6260,207 @@ impl TabManager {
     /// Seed the history snapshot loaded synchronously during shell startup.
     pub fn seed_history(&mut self, history: Vec<HistoryItem>) {
         self.history = history;
+    }
+
+    /// Seed cached threat-feed entries loaded from SQLite before the UI loop
+    /// starts. The worker swaps its immutable snapshot without re-persisting or
+    /// raising a startup toast.
+    pub fn seed_threat_feed(&mut self, entries: Vec<ThreatFeedEntry>) {
+        if let Err(error) = self.reputation_worker.seed_entries(entries) {
+            tracing::warn!("Could not seed cached threat feed snapshot: {error}");
+        }
+    }
+
+    /// Replace the threat-feed snapshot through the worker API (entries are
+    /// persisted to SQLite and applied to subsequent navigation checks).
+    pub fn update_threat_feeds(&mut self, entries: Vec<ThreatFeedEntry>) {
+        if let Err(error) = self.reputation_worker.update_feeds(entries) {
+            self.queue_reputation_toast(
+                ToastKind::Error,
+                format!("Threat feeds unavailable: {error}"),
+            );
+        }
+    }
+
+    /// Replace the threat-feed snapshot from raw feed text. Parsing happens on
+    /// the reputation worker thread, never on the UI/CEF thread.
+    pub fn update_threat_feed_text(&mut self, text: &str, source: &str) {
+        if let Err(error) = self.reputation_worker.update_feeds_from_text(text, source) {
+            self.queue_reputation_toast(
+                ToastKind::Error,
+                format!("Threat feeds unavailable: {error}"),
+            );
+        }
+    }
+
+    /// Directory scanned by the Settings "Reload local threat feeds" action.
+    pub fn threat_feeds_dir(&self) -> PathBuf {
+        reputation::threat_feeds_dir_for_cache_root(&self.workspace_cache_root)
+    }
+
+    pub fn consume_reputation_toasts(&mut self) -> Vec<(ToastKind, String, String)> {
+        self.reputation_toasts.drain(..).collect()
+    }
+
+    /// True while the reputation worker is still draining shutdown work. The
+    /// shell polls this from the shutdown tick loop instead of blocking the UI
+    /// thread inside `close_all_browsers`.
+    pub fn reputation_shutdown_pending(&self) -> bool {
+        self.reputation_worker.shutdown_pending()
+    }
+
+    /// Join the stopped reputation worker once its shutdown work completed.
+    pub fn poll_reputation_shutdown(&mut self) -> bool {
+        self.reputation_worker.poll_shutdown_complete()
+    }
+
+    fn queue_reputation_toast(&mut self, kind: ToastKind, message: String) {
+        const MAX_REPUTATION_TOASTS: usize = 8;
+        self.reputation_toasts
+            .push_back((kind, "Threat feeds".to_string(), message));
+        while self.reputation_toasts.len() > MAX_REPUTATION_TOASTS {
+            self.reputation_toasts.pop_front();
+        }
+    }
+
+    fn cancel_pending_reputation_for_tab(&mut self, tab_id: u64) {
+        let request_ids: Vec<u64> = self
+            .pending_reputation_checks
+            .iter()
+            .filter(|(_, pending)| pending.tab_id == tab_id)
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        for request_id in request_ids {
+            if let Some(pending) = self.pending_reputation_checks.remove(&request_id) {
+                pending.callback.cancel();
+            }
+        }
+    }
+
+    fn cancel_all_pending_reputation(&mut self) {
+        let pending: Vec<PendingReputationCheck> = self
+            .pending_reputation_checks
+            .drain()
+            .map(|(_, pending)| pending)
+            .collect();
+        for pending in pending {
+            pending.callback.cancel();
+        }
+    }
+
+    fn apply_reputation_block(&mut self, tab_id: u64, url: String, verdict: ReputationVerdict) {
+        let had_interstitial = self.interstitial_by_tab.contains_key(&tab_id);
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let previous_url = tab.url.clone();
+        let previous_title = tab.title.clone();
+        if !had_interstitial {
+            let previous = self.pending_navigation_returns.remove(&tab_id).unwrap_or(
+                InterstitialReturnTarget {
+                    url: previous_url,
+                    title: previous_title,
+                },
+            );
+            if previous.url != url && !is_blank_navigation_url(&previous.url) {
+                self.interstitial_return_targets
+                    .entry(tab_id)
+                    .or_insert(previous);
+            }
+        }
+        // Keep the blocked target as the tab's URL so it is never persisted or
+        // displayed as about:blank; history is intentionally not recorded.
+        tab.url = url.clone();
+        tab.title = "Blocked site".to_string();
+        tab.is_loading = false;
+        tab.connection_security = ConnectionSecurity::Unknown;
+        self.pending_navigation_checks.remove(&tab_id);
+        self.set_top_frame_url(tab_id, &url);
+        self.interstitial_by_tab.insert(
+            tab_id,
+            InterstitialState {
+                tab_id,
+                url,
+                source: verdict.source,
+                reason: verdict.reason,
+            },
+        );
+        self.session_sync_pending = true;
+    }
+
+    fn expire_pending_reputation_checks(&mut self, now: Instant) -> bool {
+        let expired: Vec<u64> = self
+            .pending_reputation_checks
+            .iter()
+            .filter(|(_, pending)| {
+                now.saturating_duration_since(pending.created_at) >= REPUTATION_CHECK_TIMEOUT
+            })
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        let mut changed = false;
+        for request_id in expired {
+            let Some(pending) = self.pending_reputation_checks.remove(&request_id) else {
+                continue;
+            };
+            pending.callback.cancel();
+            let installed = self.tab_browser_generations.get(&pending.tab_id).copied();
+            let active_spawn = self
+                .tab_active_spawn_generation
+                .get(&pending.tab_id)
+                .copied();
+            let live = !self.shutting_down
+                && self.tabs.iter().any(|tab| {
+                    tab.id == pending.tab_id
+                        && tab.state != TabState::Hibernated
+                        && (installed == Some(pending.generation)
+                            || active_spawn == Some(pending.generation))
+                });
+            if live {
+                tracing::warn!(
+                    "Reputation check timed out for tab {}; blocking navigation fail-closed",
+                    pending.tab_id
+                );
+                self.apply_reputation_block(
+                    pending.tab_id,
+                    pending.url,
+                    ReputationVerdict {
+                        blocked: true,
+                        source: "URL reputation check".to_string(),
+                        reason: "The navigation was blocked because the reputation check timed out"
+                            .to_string(),
+                    },
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn dismiss_interstitial(&mut self, tab_id: u64) {
+        if self.interstitial_by_tab.remove(&tab_id).is_none() {
+            return;
+        }
+        self.cancel_pending_reputation_for_tab(tab_id);
+        let previous = self.interstitial_return_targets.remove(&tab_id);
+        self.pending_navigation_returns.remove(&tab_id);
+        let target = previous
+            .as_ref()
+            .map(|previous| previous.url.clone())
+            .filter(|url| !is_blank_navigation_url(url))
+            .unwrap_or_else(|| self.home_url.clone());
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.url = target.clone();
+            tab.title = previous
+                .as_ref()
+                .map(|previous| previous.title.clone())
+                .unwrap_or_default();
+        } else {
+            return;
+        }
+        self.handle_ui_action(UiAction::Navigate {
+            tab_id,
+            url: target,
+        });
     }
 
     /// Ask the SQLite worker for the current bookmark list. Bulk imports commit
@@ -7015,6 +7299,9 @@ impl TabManager {
                     }
                     self.title_event_sequences.insert(tab_id, sequence);
                 }
+                if self.interstitial_by_tab.contains_key(&tab_id) {
+                    return;
+                }
                 let title = sanitize_chrome_text(&title);
                 let ephemeral = self.is_ephemeral_tab(tab_id);
                 let mut history_update = None;
@@ -7047,6 +7334,14 @@ impl TabManager {
                 // A committed navigation invalidates any prompt from the page
                 // that was showing before it. Drop the callback here instead of
                 // running it while Chromium is tearing down the prompt.
+                if self.interstitial_by_tab.contains_key(&tab_id) {
+                    // A blocked navigation must never be overwritten by a stale
+                    // about:blank/address update or record history.
+                    return;
+                }
+                if !is_blank_navigation_url(&url) {
+                    self.pending_navigation_returns.remove(&tab_id);
+                }
                 self.find_auth.remove(&tab_id);
                 self.discard_media_permissions_for_tab(tab_id);
                 let committed_initial = !is_blank_navigation_url(&url)
@@ -7194,6 +7489,162 @@ impl TabManager {
                     if adblocker::effective_tab_adblock_enabled(global_enabled, tab_enabled) {
                         tab.blocked_requests += 1;
                     }
+                }
+            }
+            BrowserEvent::ReputationCheckRequested {
+                request_id,
+                tab_id,
+                url,
+                generation,
+                callback,
+            } => {
+                if self.shutting_down {
+                    callback.cancel();
+                    return;
+                }
+                let tab_live = self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.id == tab_id && tab.state != TabState::Hibernated);
+                let installed = self.tab_browser_generations.get(&tab_id).copied();
+                let pending = self.tab_active_spawn_generation.get(&tab_id).copied();
+                if !tab_live || (installed != Some(generation) && pending != Some(generation)) {
+                    tracing::debug!(
+                        "Canceling stale reputation check request {request_id} for tab {tab_id} generation {generation}"
+                    );
+                    callback.cancel();
+                    return;
+                }
+                // A new main-frame navigation supersedes any earlier pending
+                // check for the same tab. Keep any existing interstitial until
+                // an explicit DismissInterstitial action clears it.
+                self.cancel_pending_reputation_for_tab(tab_id);
+                let allow_remote =
+                    self.tabs
+                        .iter()
+                        .find(|tab| tab.id == tab_id)
+                        .is_some_and(|tab| {
+                            !Self::is_private_workspace(tab.workspace_id)
+                                && !Self::is_bank_workspace(tab.workspace_id)
+                        });
+                match self.reputation_worker.check_with_remote_policy(
+                    request_id,
+                    tab_id,
+                    url.clone(),
+                    generation,
+                    allow_remote,
+                ) {
+                    Ok(()) => {
+                        self.pending_reputation_checks.insert(
+                            request_id,
+                            PendingReputationCheck {
+                                tab_id,
+                                url,
+                                generation,
+                                callback,
+                                created_at: Instant::now(),
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        callback.cancel();
+                        tracing::warn!(
+                            "Reputation worker unavailable for tab {tab_id}; canceling navigation fail-closed: {error}"
+                        );
+                        self.apply_reputation_block(
+                            tab_id,
+                            url,
+                            ReputationVerdict {
+                                blocked: true,
+                                source: "URL reputation check".to_string(),
+                                reason: "The navigation was blocked because the reputation worker is unavailable".to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            BrowserEvent::ReputationFailClosed {
+                tab_id,
+                url,
+                generation,
+                reason,
+            } => {
+                if self.shutting_down {
+                    return;
+                }
+                let tab_live = self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.id == tab_id && tab.state != TabState::Hibernated);
+                let installed = self.tab_browser_generations.get(&tab_id).copied();
+                let pending = self.tab_active_spawn_generation.get(&tab_id).copied();
+                if !tab_live || (installed != Some(generation) && pending != Some(generation)) {
+                    return;
+                }
+                self.cancel_pending_reputation_for_tab(tab_id);
+                self.apply_reputation_block(
+                    tab_id,
+                    url,
+                    ReputationVerdict {
+                        blocked: true,
+                        source: "URL reputation check".to_string(),
+                        reason,
+                    },
+                );
+            }
+            BrowserEvent::ReputationVerdictReady {
+                request_id,
+                tab_id,
+                generation,
+                verdict,
+            } => {
+                let Some(pending) = self.pending_reputation_checks.remove(&request_id) else {
+                    tracing::debug!(
+                        "Ignoring late reputation verdict {request_id} for tab {tab_id}"
+                    );
+                    return;
+                };
+                if pending.tab_id != tab_id || pending.generation != generation {
+                    pending.callback.cancel();
+                    return;
+                }
+                let still_live = !self.shutting_down
+                    && self
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.id == tab_id && tab.state != TabState::Hibernated);
+                let installed = self.tab_browser_generations.get(&tab_id).copied();
+                let active_spawn = self.tab_active_spawn_generation.get(&tab_id).copied();
+                let generation_current =
+                    installed == Some(generation) || active_spawn == Some(generation);
+                if !still_live || !generation_current {
+                    pending.callback.cancel();
+                    return;
+                }
+                if verdict.blocked {
+                    pending.callback.block();
+                    self.apply_reputation_block(tab_id, pending.url, verdict);
+                } else if self.interstitial_by_tab.contains_key(&tab_id) {
+                    // The underlying page must not navigate itself away while
+                    // the warning is displayed; only explicit dismissal clears it.
+                    pending.callback.block();
+                } else {
+                    pending.callback.allow();
+                    self.pending_navigation_returns.remove(&tab_id);
+                    self.pending_navigation_checks.remove(&tab_id);
+                }
+            }
+            BrowserEvent::ThreatFeedReloaded { count, error } => {
+                if let Some(error) = error {
+                    self.queue_reputation_toast(
+                        ToastKind::Error,
+                        format!("Could not reload threat feeds: {error}"),
+                    );
+                } else {
+                    self.queue_reputation_toast(
+                        ToastKind::Success,
+                        format!("Loaded {count} threat feed entries"),
+                    );
                 }
             }
             BrowserEvent::FindResult {
@@ -7373,6 +7824,7 @@ impl TabManager {
                     return;
                 }
                 self.pending_navigation_checks.remove(&tab_id);
+                self.cancel_pending_reputation_for_tab(tab_id);
                 self.discard_media_permissions_for_tab(tab_id);
                 self.release_print_resources_for_tab(tab_id);
                 let mut respawn_active: Option<(u64, String)> = None;
@@ -8520,6 +8972,16 @@ impl TabManager {
             }
             UiAction::Navigate { tab_id, url } => {
                 let mut live_navigation = false;
+                if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+                    if tab.url != url && !is_blank_navigation_url(&tab.url) {
+                        self.pending_navigation_returns.entry(tab_id).or_insert(
+                            InterstitialReturnTarget {
+                                url: tab.url.clone(),
+                                title: tab.title.clone(),
+                            },
+                        );
+                    }
+                }
                 if self.tabs.iter().any(|t| t.id == tab_id) {
                     self.set_top_frame_url(tab_id, &url);
                 }
@@ -8575,6 +9037,8 @@ impl TabManager {
                 }
             }
             UiAction::Stop { tab_id } => {
+                self.cancel_pending_reputation_for_tab(tab_id);
+                self.pending_navigation_checks.remove(&tab_id);
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     if let Some(ref browser) = tab.browser {
                         browser.stop_load();
@@ -8954,6 +9418,15 @@ impl TabManager {
                 accept,
                 options,
             } => self.respond_print_dialog(tab_id, accept, options),
+            UiAction::ReloadThreatFeeds => {
+                if let Err(error) = self.reputation_worker.reload_local_feeds() {
+                    self.queue_reputation_toast(
+                        ToastKind::Error,
+                        format!("Threat feeds unavailable: {error}"),
+                    );
+                }
+            }
+            UiAction::DismissInterstitial { tab_id } => self.dismiss_interstitial(tab_id),
             // The winit handler persists the live rail toggle; tab state needs
             // no change for a chrome width update.
             UiAction::SetRailExpanded(_) => {}
@@ -9022,6 +9495,9 @@ impl TabManager {
             changed = true;
         }
         self.retry_blank_initial_navigations(now);
+        if self.expire_pending_reputation_checks(now) {
+            changed = true;
+        }
 
         // Writer finalization is asynchronous. A successful quarantine
         // finalize enters Scanning and queues the scan worker; a failed writer
@@ -9140,6 +9616,9 @@ impl TabManager {
                 deadline = deadline.min(resolve_at);
             }
         }
+        for pending in self.pending_reputation_checks.values() {
+            deadline = deadline.min(pending.created_at + REPUTATION_CHECK_TIMEOUT);
+        }
         deadline
     }
 
@@ -9187,6 +9666,10 @@ impl TabManager {
             .collect();
 
         state.active_tab_id = self.active_tab_id;
+        state.interstitial = self
+            .active_tab_id
+            .and_then(|tab_id| self.interstitial_by_tab.get(&tab_id))
+            .cloned();
         state.workspaces = self
             .workspaces
             .iter()

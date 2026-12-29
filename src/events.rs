@@ -8,7 +8,7 @@ use crate::browser::download_scan::DownloadScanOutcome;
 use crate::config::{BrowserPreferences, WorkspaceColor, WorkspaceIcon};
 use crate::storage::import::{BrowserProfile, ImportReport};
 use crate::workspace::{BankClearStep, ContextBucket};
-use cef::{ImplMediaAccessCallback, ImplPermissionPromptCallback};
+use cef::{ImplCallback, ImplMediaAccessCallback, ImplPermissionPromptCallback};
 use crossbeam_channel::{SendError, Sender};
 
 /// CEF media-access bit values (`cef_media_access_permission_types_t`).
@@ -235,6 +235,101 @@ impl std::fmt::Debug for MediaPermissionCallback {
             Self::PermissionPrompt(_) => f.write_str("PermissionPromptCallback"),
             #[cfg(test)]
             Self::Test(_) => f.write_str("TestPermissionCallback"),
+        }
+    }
+}
+
+/// Owned reputation verdict returned by the dedicated `kasumi-reputation`
+/// worker for one main-frame navigation. Only plain data crosses threads; the
+/// CEF callback stays on the UI thread in `pending_reputation_checks`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReputationVerdict {
+    pub blocked: bool,
+    /// Human-readable label for the verdict source shown by the interstitial,
+    /// for example `Cached threat feed (local.txt)` or `Web Risk hash-prefix lookup`.
+    pub source: String,
+    /// Human-readable reason naming the blocked target or remote match.
+    pub reason: String,
+}
+
+/// One-shot CEF `on_before_resource_load` callback for a main-frame navigation
+/// deferred to the reputation worker. Kept on the UI thread until the verdict
+/// arrives or the tab lifecycle cancels it.
+#[derive(Clone)]
+pub enum ReputationCheckCallback {
+    Cef(cef::Callback),
+    #[cfg(test)]
+    Test(TestReputationCheckCallback),
+}
+
+/// Test-only callback whose allow/block decisions can be counted without
+/// constructing a live CEF callback.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub struct TestReputationCheckCallback {
+    pub allowed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub blocked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl TestReputationCheckCallback {
+    pub fn calls(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.allowed.load(Ordering::SeqCst) + self.blocked.load(Ordering::SeqCst)
+    }
+
+    pub fn allowed_calls(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.allowed.load(Ordering::SeqCst)
+    }
+
+    pub fn blocked_calls(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.blocked.load(Ordering::SeqCst)
+    }
+}
+
+impl ReputationCheckCallback {
+    /// Resolve a one-shot callback by continuing the deferred load. Callers
+    /// must remove it from pending state before invoking this so CEF never sees
+    /// the same callback twice.
+    pub fn allow(self) {
+        match self {
+            Self::Cef(callback) => callback.cont(),
+            #[cfg(test)]
+            Self::Test(callback) => {
+                use std::sync::atomic::Ordering;
+                callback.allowed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Resolve a one-shot callback by cancelling the deferred load. Tab
+    /// lifecycle cancellation uses the same cancel path so a closed/hibernated
+    /// tab never leaves CEF waiting on a deferred navigation.
+    pub fn block(self) {
+        match self {
+            Self::Cef(callback) => callback.cancel(),
+            #[cfg(test)]
+            Self::Test(callback) => {
+                use std::sync::atomic::Ordering;
+                callback.blocked.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Cancel a pending check on tab close/hibernate/rehome/shutdown.
+    pub fn cancel(self) {
+        self.block();
+    }
+}
+
+impl std::fmt::Debug for ReputationCheckCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cef(_) => f.write_str("CefCallback"),
+            #[cfg(test)]
+            Self::Test(_) => f.write_str("TestReputationCheckCallback"),
         }
     }
 }
@@ -794,6 +889,42 @@ pub enum BrowserEvent {
         audio_requested: bool,
     },
 
+    /// A main-frame HTTP(S) resource load was deferred (`CONTINUE_ASYNC`) on
+    /// CEF's IO thread so the dedicated reputation worker can evaluate cached
+    /// threat feeds and optional hashed-prefix lookup off CEF threads. The CEF
+    /// callback stays on the UI thread until resolved or cancelled.
+    ReputationCheckRequested {
+        request_id: u64,
+        tab_id: u64,
+        url: String,
+        generation: u64,
+        callback: ReputationCheckCallback,
+    },
+    /// A main-frame navigation had to be canceled fail-closed before a
+    /// reputation check could be queued (missing CEF callback or event-channel
+    /// send failure). TabManager shows the native interstitial for the blocked
+    /// target instead of leaving a blank page.
+    ReputationFailClosed {
+        tab_id: u64,
+        url: String,
+        generation: u64,
+        reason: String,
+    },
+    /// The reputation worker finished evaluating a pending main-frame
+    /// navigation check. Only owned data crosses back to the UI thread.
+    ReputationVerdictReady {
+        request_id: u64,
+        tab_id: u64,
+        generation: u64,
+        verdict: ReputationVerdict,
+    },
+    /// The reputation worker reloaded or updated cached threat feeds. `error`
+    /// is present when a local feed reload failed and the prior snapshot was
+    /// kept (reported as a non-fatal toast).
+    ThreatFeedReloaded {
+        count: usize,
+        error: Option<String>,
+    },
     /// A page called `Notification.requestPermission()`. `token` identifies the
     /// renderer promise that the native prompt resolves.
     NotificationPermissionRequested {
@@ -1161,6 +1292,48 @@ impl std::fmt::Debug for BrowserEvent {
                 .field("token", token)
                 .field("device_id", device_id)
                 .field("audio_requested", audio_requested)
+                .finish(),
+            Self::ReputationCheckRequested {
+                request_id,
+                tab_id,
+                url,
+                generation,
+                callback: _,
+            } => f
+                .debug_struct("ReputationCheckRequested")
+                .field("request_id", request_id)
+                .field("tab_id", tab_id)
+                .field("url", url)
+                .field("generation", generation)
+                .finish(),
+            Self::ReputationFailClosed {
+                tab_id,
+                url,
+                generation,
+                reason,
+            } => f
+                .debug_struct("ReputationFailClosed")
+                .field("tab_id", tab_id)
+                .field("url", url)
+                .field("generation", generation)
+                .field("reason", reason)
+                .finish(),
+            Self::ReputationVerdictReady {
+                request_id,
+                tab_id,
+                generation,
+                verdict,
+            } => f
+                .debug_struct("ReputationVerdictReady")
+                .field("request_id", request_id)
+                .field("tab_id", tab_id)
+                .field("generation", generation)
+                .field("verdict", verdict)
+                .finish(),
+            Self::ThreatFeedReloaded { count, error } => f
+                .debug_struct("ThreatFeedReloaded")
+                .field("count", count)
+                .field("error", error)
                 .finish(),
             Self::NotificationPermissionRequested {
                 request_id,
@@ -1953,6 +2126,14 @@ pub enum UiAction {
     /// Stop every find session, used when the shared find bar closes.
     StopFindingAll {
         clear_selection: bool,
+    },
+    /// Reload cached threat feeds from `<data_dir>/threat-feeds/*.txt` on the
+    /// dedicated reputation worker and persist the updated snapshot to SQLite.
+    ReloadThreatFeeds,
+    /// Dismiss the native malicious-navigation interstitial for one tab and
+    /// return that tab to its previous page (or home when there is no history).
+    DismissInterstitial {
+        tab_id: u64,
     },
 }
 

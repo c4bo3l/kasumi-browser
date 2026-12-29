@@ -1,7 +1,8 @@
 use super::{
     normalize_permission_origin, permission_prompt_result_for_decision, sanitize_chrome_text,
     BrowserEvent, BrowserEventSender, DownloadEngine, DownloadInfo, DownloadNotificationKind,
-    DownloadState, FindOptions, MediaAccessPermissions, MixedContent,
+    DownloadState, FindOptions, MediaAccessPermissions, MixedContent, ReputationCheckCallback,
+    ReputationVerdict, TestReputationCheckCallback, UiAction,
 };
 use crate::browser::download_scan::DownloadScanOutcome;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -837,4 +838,122 @@ fn connection_status_debug_includes_generation_and_sequence() {
     assert!(debug.contains("ConnectionStatusChange"));
     assert!(debug.contains("generation: 8"));
     assert!(debug.contains("sequence: 12"));
+}
+
+#[test]
+fn reputation_events_are_debuggable_ordered_and_never_dropped() {
+    let callback = TestReputationCheckCallback::default();
+    let requested = BrowserEvent::ReputationCheckRequested {
+        request_id: 11,
+        tab_id: 4,
+        url: "https://malware.fixture.test/path".to_string(),
+        generation: 9,
+        callback: ReputationCheckCallback::Test(callback.clone()),
+    };
+    assert!(!requested.is_droppable_page_event());
+    let debug = format!("{requested:?}");
+    assert!(debug.contains("ReputationCheckRequested"));
+    assert!(debug.contains("request_id: 11"));
+    assert!(debug.contains("tab_id: 4"));
+    assert!(debug.contains("generation: 9"));
+    assert!(debug.contains("malware.fixture.test"));
+
+    let verdict = ReputationVerdict {
+        blocked: true,
+        source: "Cached threat feed (fixture.txt)".to_string(),
+        reason: "Matched local threat entry host:malware.fixture.test".to_string(),
+    };
+    let ready = BrowserEvent::ReputationVerdictReady {
+        request_id: 11,
+        tab_id: 4,
+        generation: 9,
+        verdict: verdict.clone(),
+    };
+    assert!(!ready.is_droppable_page_event());
+    let ready_debug = format!("{ready:?}");
+    assert!(ready_debug.contains("ReputationVerdictReady"));
+    assert!(ready_debug.contains("Cached threat feed"));
+    match ready {
+        BrowserEvent::ReputationVerdictReady {
+            request_id,
+            tab_id,
+            generation,
+            verdict: decoded,
+        } => {
+            assert_eq!(request_id, 11);
+            assert_eq!(tab_id, 4);
+            assert_eq!(generation, 9);
+            assert_eq!(decoded, verdict);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+
+    let reloaded = BrowserEvent::ThreatFeedReloaded {
+        count: 3,
+        error: Some("missing feed directory".to_string()),
+    };
+    assert!(!reloaded.is_droppable_page_event());
+    let reload_debug = format!("{reloaded:?}");
+    assert!(reload_debug.contains("ThreatFeedReloaded"));
+    assert!(reload_debug.contains("count: 3"));
+    assert!(reload_debug.contains("missing feed directory"));
+
+    // Callback seam counts allow/block decisions exactly once per consumed callback.
+    let allow_cb = TestReputationCheckCallback::default();
+    ReputationCheckCallback::Test(allow_cb.clone()).allow();
+    assert_eq!(allow_cb.allowed_calls(), 1);
+    assert_eq!(allow_cb.blocked_calls(), 0);
+    assert_eq!(allow_cb.calls(), 1);
+    let block_cb = TestReputationCheckCallback::default();
+    ReputationCheckCallback::Test(block_cb.clone()).block();
+    assert_eq!(block_cb.allowed_calls(), 0);
+    assert_eq!(block_cb.blocked_calls(), 1);
+    let cancel_cb = TestReputationCheckCallback::default();
+    ReputationCheckCallback::Test(cancel_cb.clone()).cancel();
+    assert_eq!(cancel_cb.calls(), 1);
+
+    // Reputation events keep sender ordering through the channel.
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let sender = BrowserEventSender::new(tx, || {});
+    sender
+        .send(BrowserEvent::ThreatFeedReloaded {
+            count: 1,
+            error: None,
+        })
+        .expect("send reload");
+    sender
+        .send(BrowserEvent::ReputationVerdictReady {
+            request_id: 1,
+            tab_id: 2,
+            generation: 3,
+            verdict,
+        })
+        .expect("send verdict");
+    let events: Vec<BrowserEvent> = rx.try_iter().map(|queued| queued.event).collect();
+    assert!(matches!(
+        events.as_slice(),
+        [
+            BrowserEvent::ThreatFeedReloaded { count: 1, .. },
+            BrowserEvent::ReputationVerdictReady { request_id: 1, .. }
+        ]
+    ));
+}
+
+#[test]
+fn reputation_ui_actions_are_owned_and_comparable() {
+    assert_eq!(
+        UiAction::ReloadThreatFeeds,
+        UiAction::ReloadThreatFeeds.clone()
+    );
+    assert_eq!(
+        UiAction::DismissInterstitial { tab_id: 7 },
+        UiAction::DismissInterstitial { tab_id: 7 }
+    );
+    assert_ne!(
+        UiAction::DismissInterstitial { tab_id: 7 },
+        UiAction::DismissInterstitial { tab_id: 8 }
+    );
+    assert!(format!("{:?}", UiAction::ReloadThreatFeeds).contains("ReloadThreatFeeds"));
+    assert!(format!("{:?}", UiAction::DismissInterstitial { tab_id: 7 })
+        .contains("DismissInterstitial"));
 }

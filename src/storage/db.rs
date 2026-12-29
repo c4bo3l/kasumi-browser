@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+use crate::browser::reputation::ThreatFeedEntry;
 use crate::config::{
     create_private_dir_all, BrowserPreferences, Workspace, WorkspaceColor, WorkspaceIcon,
     PREFERENCES_DB_KEY,
@@ -123,6 +124,13 @@ pub enum DbCommand {
     ClearHistory,
     SavePreferences {
         preferences: BrowserPreferences,
+    },
+    /// Replace the cached threat-feed snapshot atomically on the SQLite worker.
+    /// An optional bounded acknowledgement reports success or the SQLite error
+    /// to the caller (the reputation worker waits off the UI/CEF threads).
+    SaveThreatFeed {
+        entries: Vec<ThreatFeedEntry>,
+        reply: Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
     },
     SaveDownload {
         item: DownloadInfo,
@@ -272,6 +280,39 @@ impl StorageHandle {
 
     pub fn save_preferences(&self, preferences: BrowserPreferences) {
         self.send(DbCommand::SavePreferences { preferences });
+    }
+
+    pub fn save_threat_feed(&self, entries: Vec<ThreatFeedEntry>) {
+        self.send(DbCommand::SaveThreatFeed {
+            entries,
+            reply: None,
+        });
+    }
+
+    /// Queue a threat-feed save and wait off the UI/CEF threads for the SQLite
+    /// worker to confirm the transaction (or report an error/timeout).
+    pub fn save_threat_feed_confirmed(
+        &self,
+        entries: Vec<ThreatFeedEntry>,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        let (reply, ack) = std::sync::mpsc::sync_channel(1);
+        if self
+            .sender
+            .send(DbCommand::SaveThreatFeed {
+                entries,
+                reply: Some(reply),
+            })
+            .is_err()
+        {
+            return Err("SQLite worker channel disconnected".to_string());
+        }
+        match ack.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(error) => Err(format!(
+                "SQLite threat feed save acknowledgement failed: {error}"
+            )),
+        }
     }
 
     pub fn save_download(&self, item: DownloadInfo) {
@@ -727,6 +768,31 @@ impl StorageManager {
         Ok(permissions)
     }
 
+    /// Load the cached threat-feed entries persisted by the reputation worker.
+    /// A missing table/database yields an empty snapshot after `init_db`.
+    pub fn load_threat_feed(db_path: &Path) -> Result<Vec<ThreatFeedEntry>, rusqlite::Error> {
+        let conn = Self::init_db(db_path)?;
+        Self::load_threat_feed_from(&conn)
+    }
+
+    fn load_threat_feed_from(conn: &Connection) -> Result<Vec<ThreatFeedEntry>, rusqlite::Error> {
+        let mut stmt =
+            conn.prepare("SELECT key, source FROM threat_feed_entries ORDER BY key ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ThreatFeedEntry {
+                key: row.get(0)?,
+                source: row.get(1)?,
+            })
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            if let Ok(entry) = row {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+
     /// Search history by prefix for omnibox autocomplete.
     pub fn query_history_prefix(
         db_path: &Path,
@@ -1044,6 +1110,34 @@ fn apply_command(conn: &mut Connection, cmd: DbCommand) {
             );
             if let Err(e) = res {
                 tracing::warn!("Failed to save preferences: {e}");
+            }
+        }
+        DbCommand::SaveThreatFeed { entries, reply } => {
+            let result = (|| -> Result<(), rusqlite::Error> {
+                let tx = conn.transaction()?;
+                tx.execute("DELETE FROM threat_feed_entries", [])?;
+                for entry in &entries {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO threat_feed_entries (key, source)
+                         VALUES (?1, ?2)",
+                        params![entry.key, entry.source],
+                    )?;
+                }
+                tx.commit()
+            })();
+            match result {
+                Ok(()) => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                Err(error) => {
+                    let message = format!("Failed to save threat feed entries: {error}");
+                    tracing::warn!("{message}");
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(message));
+                    }
+                }
             }
         }
         DbCommand::SaveDownload { item } => {
