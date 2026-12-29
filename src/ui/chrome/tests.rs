@@ -32,8 +32,8 @@ use crate::config::{
 };
 use crate::events::{
     ConnectionSecurity, DownloadEngine, DownloadInfo, DownloadNotification,
-    DownloadNotificationKind, DownloadState, PrintOptions, PrintPaperSize, TlsVersion, UiAction,
-    WebNotification,
+    DownloadNotificationKind, DownloadState, MixedContent, PrintOptions, PrintPaperSize,
+    TlsVersion, UiAction, WebNotification,
 };
 use crate::storage::db::HistoryItem;
 use crate::storage::import::{BrowserProfile, BrowserSource, ImportReport};
@@ -1037,6 +1037,7 @@ fn connection_security_tooltip_names_https_and_tls_status() {
         ChromeRenderer::connection_security_tooltip(ConnectionSecurity::Https {
             tls_version: TlsVersion::Tls13,
             certificate_valid: true,
+            mixed_content: MixedContent::None,
         }),
         "HTTPS · TLS 1.3 · certificate valid"
     );
@@ -1044,6 +1045,7 @@ fn connection_security_tooltip_names_https_and_tls_status() {
         ChromeRenderer::connection_security_tooltip(ConnectionSecurity::Https {
             tls_version: TlsVersion::Tls12,
             certificate_valid: true,
+            mixed_content: MixedContent::None,
         }),
         "HTTPS · TLS 1.2 · certificate valid"
     );
@@ -1051,6 +1053,7 @@ fn connection_security_tooltip_names_https_and_tls_status() {
         ChromeRenderer::connection_security_tooltip(ConnectionSecurity::Https {
             tls_version: TlsVersion::Tls13,
             certificate_valid: false,
+            mixed_content: MixedContent::None,
         }),
         "HTTPS · TLS 1.3 · certificate error"
     );
@@ -1065,11 +1068,40 @@ fn connection_security_tooltip_names_https_and_tls_status() {
 }
 
 #[test]
+fn connection_security_tooltip_names_mixed_insecure_content_only_when_reported() {
+    assert_eq!(
+        ChromeRenderer::connection_security_tooltip(ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls13,
+            certificate_valid: true,
+            mixed_content: MixedContent::Displayed,
+        }),
+        "HTTPS · TLS 1.3 · certificate valid · displayed insecure content"
+    );
+    assert_eq!(
+        ChromeRenderer::connection_security_tooltip(ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls12,
+            certificate_valid: true,
+            mixed_content: MixedContent::Ran,
+        }),
+        "HTTPS · TLS 1.2 · certificate valid · ran insecure content"
+    );
+    assert_eq!(
+        ChromeRenderer::connection_security_tooltip(ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls13,
+            certificate_valid: true,
+            mixed_content: MixedContent::None,
+        }),
+        "HTTPS · TLS 1.3 · certificate valid"
+    );
+}
+
+#[test]
 fn connection_security_icons_match_https_http_and_unknown_states() {
     assert_eq!(
         ChromeRenderer::connection_security_icon(ConnectionSecurity::Https {
             tls_version: TlsVersion::Tls13,
             certificate_valid: true,
+            mixed_content: MixedContent::None,
         }),
         RailIcon::Lock
     );
@@ -1077,6 +1109,7 @@ fn connection_security_icons_match_https_http_and_unknown_states() {
         ChromeRenderer::connection_security_icon(ConnectionSecurity::Https {
             tls_version: TlsVersion::Tls13,
             certificate_valid: false,
+            mixed_content: MixedContent::None,
         }),
         RailIcon::LockOpen
     );
@@ -1180,8 +1213,21 @@ fn top_hud_hover_shows_https_tls_status_tooltip() {
         ConnectionSecurity::Https {
             tls_version: TlsVersion::Tls13,
             certificate_valid: true,
+            mixed_content: MixedContent::None,
         },
         "HTTPS · TLS 1.3 · certificate valid",
+    );
+}
+
+#[test]
+fn top_hud_hover_shows_mixed_content_tooltip() {
+    assert_top_hud_connection_tooltip(
+        ConnectionSecurity::Https {
+            tls_version: TlsVersion::Tls13,
+            certificate_valid: true,
+            mixed_content: MixedContent::Displayed,
+        },
+        "HTTPS · TLS 1.3 · certificate valid · displayed insecure content",
     );
 }
 

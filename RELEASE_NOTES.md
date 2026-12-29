@@ -4,6 +4,32 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.26.11 — Unreleased
+
+### Changed
+
+- Moved Banking connection policy (navigation classifier, plain-HTTP upgrade, frame-main fallback, outcome/event mapping, certificate-error reason/event, three-attempt cap, pending-watchdog retarget, and Banking spawn/upgrade normalization) into the owning `src/browser/hibernation/banking.rs` module; `TabRequestHandler` in `src/browser/adblocker.rs` is now a thin CEF adapter while Banking upgrade, block, and certificate-error decisions and cancel codes stay unchanged.
+- Redacted Banking URLs from logs: blocked and upgraded Banking navigation logs now contain only tab id, scheme, host, and reason (`Banking connection blocked for tab ...: scheme=... host=... reason=...` / `Banking upgraded plain-HTTP navigation for tab ...: scheme=... host=... reason=plain-HTTP-to-HTTPS`); all other Banking URL trace sites (spawn normalization/queue/spawn, recovery, initial-navigation retry, committed navigation, closed-tab reopen, load-end/load-error/favicon logs, favicon loaded, adblock debug URL) omit path, query, fragment, port, and userinfo, and malformed/empty URLs log at most a safe scheme token and empty host. Normal-workspace logs keep their existing URL text.
+- Scoped and deduplicated Banking certificate-error toasts: at most one Banking error toast is shown per Banking navigation (the per-navigation marker resets on a new navigation/commit), and certificate-error toasts appear only while the originating Banking workspace is active; subresource certificate errors never produce a top-level Banking toast (CEF hard-denies non-main-frame certificate errors before `on_certificate_error`, and the handler seam also rejects non-main-frame events). Non-certificate Banking block toasts keep their existing behavior.
+- Surfaced CEF mixed-content status: `ConnectionSecurity::Https` now carries `MixedContent::{None, Displayed, Ran}` mapped from `Sslstatus::content_status()`, the active tab re-reads its visible SSL content status once per watchdog tick so late-reported mixed content refreshes without another navigation, and the connection tooltip appends `· displayed insecure content` or `· ran insecure content` when reported; valid HTTPS (`HTTPS · TLS 1.3/1.2 · certificate valid|error`) and plain HTTP (`Not secure · HTTP`) tooltip text is unchanged.
+- Split the 8,952-line `src/browser/hibernation/tests.rs` along existing module boundaries into `hibernation/tests.rs` (core), `hibernation/banking/tests.rs`, and `hibernation/workspace_state/tests.rs`, with shared fixtures in `hibernation/test_support.rs`; all 186 pre-split test names and 1,151 assertion macros are preserved, and new tests cover redacted logs, certificate-toast scoping/deduplication, subresource certificate-error silence, mixed-content mapping/tooltip, and handler seams.
+- Updated `README.md`, `docs/connection-safety-threat-model.md`, and `docs/verification/connection-safety-runtime-check.md` to state the Banking redaction, toast scoping, mixed-content tooltip, and Banking policy ownership; extended release-coupling tests to pin the v0.26.11 documentation and roadmap row. These new behaviors are source-level/helper-test evidence only; live CEF verification of the new tooltip, toast, and log behavior remains unrun/owner-required.
+- Bumped the package, canonical spec, README, release notes, installer default, lockfile, threat-model applies-to version, and connection-safety checklist evidence note from `0.26.10` to `0.26.11`; synced `ROADMAP.md` with story #93 and the source-level/unrun evidence level.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+### Verification
+
+- `cargo fmt --all -- --check` — clean.
+- `cargo test --all-targets --offline` — 676 lib tests and 37 bundle tests passed, 0 failed (665 pre-existing lib tests plus 11 new tests for Banking log redaction, certificate-toast scoping/deduplication, subresource certificate-error silence, mixed-content mapping/tooltip/periodic refresh, handler log helpers, and event-pump logging; 7 Banking policy tests moved from adblocker to the Banking module without loss).
+- `cargo test --lib --offline browser::hibernation::banking` — 53 passed, 0 failed.
+- `cargo test --lib --offline browser::adblocker` — 22 passed, 0 failed; `cargo test --lib --offline connection_security` — 6 passed, 0 failed.
+- `python3 -m unittest discover -s scripts -p 'test_verify_connection_safety.py' -v` — 27 passed.
+- Version consistency check from `.github/workflows/pr.yml` at `0.26.11` — passed.
+- Hibernation test-split parity audit — all 186 pre-split test names preserved and 1,151 pre-existing assertion macros retained across the split files plus shared support module; new requirement tests added separately (the hibernation module now runs 199 tests: the 186 pre-split tests, 7 Banking policy tests moved from adblocker, 5 new Banking tests, and 1 core connection-refresh test).
+- Live CEF verification of the new mixed-content tooltip, certificate-toast scoping, and Banking log redaction remains unrun/owner-required; these tests are helper/source-level evidence only.
+
+---
+
 ## v0.26.10 — Unreleased
 
 ### Changed

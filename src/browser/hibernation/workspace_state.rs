@@ -906,3 +906,6 @@ impl TabManager {
         self.sync_session();
     }
 }
+
+#[cfg(test)]
+mod tests;

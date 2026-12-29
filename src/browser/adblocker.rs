@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::browser::client::new_tab_disposition;
+use crate::browser::hibernation::banking;
 use crate::events::{BrowserEvent, BrowserEventSender};
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
@@ -360,6 +361,7 @@ wrap_resource_request_handler! {
         enabled: Arc<AtomicBool>,
         tab_enabled: Arc<AtomicBool>,
         first_party_url: Arc<FirstPartyUrl>,
+        is_bank: bool,
     }
 
     impl ResourceRequestHandler {
@@ -405,10 +407,15 @@ wrap_resource_request_handler! {
                     let _ = self.event_sender.send(BrowserEvent::RequestBlocked {
                         tab_id: self.tab_id,
                     });
+                    let logged_url = if self.is_bank {
+                        banking::banking_log_target(&url)
+                    } else {
+                        url
+                    };
                     tracing::debug!(
                         "[Adblock] Tab {}: blocked {} ({})",
                         self.tab_id,
-                        url,
+                        logged_url,
                         req_type
                     );
                     return ReturnValue::CANCEL;
@@ -418,166 +425,6 @@ wrap_resource_request_handler! {
             ReturnValue::CONTINUE
         }
     }
-}
-
-/// Decision for a main-frame navigation observed by the Banking connection
-/// gate. Only Banking main-frame navigations are gated; every other
-/// navigation continues unchanged.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BankingNavigationAction {
-    Continue,
-    Upgrade(String),
-    Block(String),
-}
-
-/// Upgrade a plain-HTTP URL to HTTPS. Returns `None` for non-HTTP or
-/// unparseable URLs.
-pub fn upgrade_http_to_https(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let mut parsed = url::Url::parse(trimmed).ok()?;
-    if parsed.scheme() != "http" {
-        return None;
-    }
-    parsed.set_scheme("https").ok()?;
-    if parsed.port() == Some(80) {
-        let _ = parsed.set_port(None);
-    }
-    Some(parsed.to_string())
-}
-
-/// Treat an absent CEF frame as the main frame so a missing frame can never
-/// bypass the Banking connection gate.
-pub fn banking_frame_is_main(observed_main_frame: Option<bool>) -> bool {
-    observed_main_frame.unwrap_or(true)
-}
-
-/// Resolve the Banking navigation action for a main-frame request. `request`
-/// carries the CEF HTTP method and URL; `None` models a missing CEF request
-/// and fails closed. Every non-Banking or non-main-frame navigation continues
-/// unchanged without a Banking event.
-pub fn banking_navigation_action(
-    is_bank: bool,
-    is_main_frame: bool,
-    request: Option<(&str, &str)>,
-) -> BankingNavigationAction {
-    if !is_bank || !is_main_frame {
-        return BankingNavigationAction::Continue;
-    }
-    let Some((method, raw_url)) = request else {
-        return BankingNavigationAction::Block(
-            "Banking blocked a navigation with a missing request".to_string(),
-        );
-    };
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return BankingNavigationAction::Block(
-            "Banking blocked a navigation with an empty URL".to_string(),
-        );
-    }
-    if trimmed.eq_ignore_ascii_case("about:blank") {
-        return BankingNavigationAction::Continue;
-    }
-    const VIEW_SOURCE_PREFIX: &str = "view-source:";
-    if trimmed
-        .get(..VIEW_SOURCE_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(VIEW_SOURCE_PREFIX))
-    {
-        let inner = trimmed[VIEW_SOURCE_PREFIX.len()..].trim();
-        let Ok(source) = url::Url::parse(inner) else {
-            return BankingNavigationAction::Block(
-                "Banking blocked a malformed view-source navigation".to_string(),
-            );
-        };
-        return match source.scheme() {
-            "https" => BankingNavigationAction::Continue,
-            "http" => BankingNavigationAction::Block(
-                "Banking blocked a plain-HTTP view-source navigation".to_string(),
-            ),
-            _ => BankingNavigationAction::Block(
-                "Banking blocked a view-source navigation to an unapproved scheme".to_string(),
-            ),
-        };
-    }
-    match url::Url::parse(trimmed) {
-        Ok(parsed) => match parsed.scheme() {
-            "http" => {
-                if method.trim() != "GET" {
-                    BankingNavigationAction::Block(
-                        "Banking blocked a non-GET plain-HTTP navigation".to_string(),
-                    )
-                } else {
-                    match upgrade_http_to_https(trimmed) {
-                        Some(url) => BankingNavigationAction::Upgrade(url),
-                        None => BankingNavigationAction::Block(
-                            "Banking blocked a malformed plain-HTTP navigation".to_string(),
-                        ),
-                    }
-                }
-            }
-            "https" => BankingNavigationAction::Continue,
-            "chrome-devtools" | "devtools" => BankingNavigationAction::Continue,
-            scheme => BankingNavigationAction::Block(format!(
-                "Banking blocked a navigation with an unapproved scheme ({scheme})"
-            )),
-        },
-        Err(_) => {
-            if trimmed
-                .get(.."http:".len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http:"))
-            {
-                BankingNavigationAction::Block(
-                    "Banking blocked a malformed plain-HTTP navigation".to_string(),
-                )
-            } else {
-                BankingNavigationAction::Block(
-                    "Banking blocked a navigation with a malformed URL".to_string(),
-                )
-            }
-        }
-    }
-}
-
-/// Convert the classifier decision into CEF's `on_before_browse` return code
-/// and the optional native event. Normal-tab and non-main-frame requests
-/// return Continue with no event.
-pub fn banking_navigation_outcome(
-    is_bank: bool,
-    is_main_frame: bool,
-    tab_id: u64,
-    request: Option<(&str, &str)>,
-) -> (i32, Option<BrowserEvent>) {
-    match banking_navigation_action(is_bank, is_main_frame, request) {
-        BankingNavigationAction::Continue => (0, None),
-        BankingNavigationAction::Upgrade(url) => {
-            (1, Some(BrowserEvent::BankingHttpsUpgrade { tab_id, url }))
-        }
-        BankingNavigationAction::Block(reason) => {
-            let url = request.map(|(_, url)| url.to_string()).unwrap_or_default();
-            (
-                1,
-                Some(BrowserEvent::BankingConnectionBlocked {
-                    tab_id,
-                    url,
-                    reason,
-                }),
-            )
-        }
-    }
-}
-
-/// Return the native event for a Banking certificate error, or `None` outside
-/// Banking so normal-workspace certificate handling stays unchanged.
-pub fn certificate_error_event(
-    is_bank: bool,
-    tab_id: u64,
-    request_url: &str,
-    reason: &str,
-) -> Option<BrowserEvent> {
-    is_bank.then(|| BrowserEvent::BankingConnectionBlocked {
-        tab_id,
-        url: request_url.to_string(),
-        reason: reason.to_string(),
-    })
 }
 
 /// Translate an `on_open_urlfrom_tab` request into a Kasumi tab event.
@@ -685,26 +532,42 @@ impl TabRequestHandler {
         frame_is_main: Option<bool>,
         request: Option<(&str, &str)>,
     ) -> i32 {
-        let is_main_frame = banking_frame_is_main(frame_is_main);
+        let is_main_frame = banking::banking_frame_is_main(frame_is_main);
         let (return_code, event) =
-            banking_navigation_outcome(self.is_bank, is_main_frame, self.tab_id, request);
+            banking::banking_navigation_outcome(self.is_bank, is_main_frame, self.tab_id, request);
         if let Some(event) = event {
             let _ = self.event_sender.send(event);
         }
         return_code
     }
 
-    /// Decide and emit the Banking certificate-error outcome from extracted
-    /// CEF inputs.
-    fn decide_certificate_error(&self, cert_error: Errorcode, request_url: Option<&str>) -> i32 {
+    /// Decide and emit the Banking certificate-error outcome for a given
+    /// request scope. CEF invokes `OnCertificateError` only for main-frame
+    /// requests (subresource certificate errors are hard-denied by CEF before
+    /// the callback), so production uses `is_main_frame = true`; the scope
+    /// parameter keeps the thin adapter testable.
+    fn decide_certificate_error_for_scope(
+        &self,
+        cert_error: Errorcode,
+        request_url: Option<&str>,
+        is_main_frame: bool,
+    ) -> i32 {
         let url = request_url.unwrap_or_default();
-        let reason = format!("Banking blocked an insecure connection ({cert_error:?})");
-        if let Some(event) = certificate_error_event(self.is_bank, self.tab_id, url, &reason) {
+        let reason = banking::certificate_error_reason(cert_error);
+        if let Some(event) =
+            banking::certificate_error_event(self.is_bank, is_main_frame, self.tab_id, url, &reason)
+        {
             let _ = self.event_sender.send(event);
         }
         // Returning 0 cancels the request immediately, preserving CEF's
         // default certificate handling outside Banking as well.
         0
+    }
+
+    /// Decide and emit the Banking certificate-error outcome from extracted
+    /// CEF inputs.
+    fn decide_certificate_error(&self, cert_error: Errorcode, request_url: Option<&str>) -> i32 {
+        self.decide_certificate_error_for_scope(cert_error, request_url, true)
     }
 }
 
@@ -721,6 +584,7 @@ impl TabRequestHandler {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
             FirstPartyUrl::new("https://example.test/"),
+            is_bank,
         );
         Self {
             resource_request_handler,
@@ -772,6 +636,7 @@ pub fn create_tab_request_handler(
         enabled,
         tab_enabled,
         first_party_url,
+        is_bank,
     );
     TabRequestHandler::new(res_handler.into(), event_sender, tab_id, is_bank)
 }

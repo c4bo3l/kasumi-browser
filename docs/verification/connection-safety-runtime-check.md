@@ -106,7 +106,7 @@ python3 scripts/verify-connection-safety.py \
 
 Record each item as run or unrun; do not claim an unexecuted item as passed.
 
-The Banking connection gate covers main-frame navigations only: subframe navigations and subresources are not gated by it, Chromium's normal mixed-content handling applies, and native chrome does not surface mixed-content state (see the [connection-safety threat model](../connection-safety-threat-model.md)).
+The Banking connection gate covers main-frame navigations only: subframe navigations and subresources are not gated by it, Chromium's normal mixed-content handling applies, and native chrome names displayed or ran insecure mixed content in the connection tooltip when CEF reports it (see the [connection-safety threat model](../connection-safety-threat-model.md)).
 
 Rows 1–13 are recorded as PASS from the owner-executed macOS v0.26.8 runtime check on 2026-12-27; the helper/source-level tests listed for each row remain source-level evidence only. Browser CEF/Chromium PQC handshake verification, Windows/Linux probes, and any unrun items elsewhere in this document remain explicitly unrun/owner-required and are not claimed as passed.
 
@@ -239,3 +239,17 @@ Rows 1–13 are recorded as PASS from the owner-executed macOS v0.26.8 runtime c
   `X25519MLKEM768` handshake verification, Windows/Linux probes, and
   connection-safety runtime checks remain explicitly unrun/owner-required, and
   helper/source-level tests remain source-level evidence only.
+- v0.26.11 moves Banking connection policy into
+  `src/browser/hibernation/banking.rs` with the CEF request handler as a thin
+  adapter, redacts Banking URL trace sites to scheme + host (blocked/upgraded
+  logs contain only tab id, scheme, host, and reason; path/query/fragment/port/
+  userinfo omitted), scopes and deduplicates Banking certificate-error toasts to
+  one per navigation in the active Banking workspace while suppressing
+  subresource certificate-error toasts, maps CEF `Sslstatus::content_status()`
+  mixed-content state to the connection tooltip (`displayed insecure content` /
+  `ran insecure content`, valid HTTPS/HTTP text unchanged), and splits the
+  hibernation test suite along module boundaries preserving all 186 pre-split
+  test names and 1,151 assertion macros. These are helper/source-level tests
+  only: live CEF verification of the new mixed-content tooltip, certificate-
+  toast scoping, and Banking log redaction remains unrun/owner-required, and
+  existing owner macOS v0.26.8 rows 1–13 evidence is not extended or replaced.
