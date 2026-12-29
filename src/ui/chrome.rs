@@ -279,6 +279,8 @@ pub fn download_state_label(state: DownloadState) -> &'static str {
         DownloadState::Completed => "Completed",
         DownloadState::Canceled => "Canceled",
         DownloadState::Interrupted => "Interrupted",
+        DownloadState::Scanning => "Scanning",
+        DownloadState::Blocked => "Blocked",
     }
 }
 
@@ -358,13 +360,20 @@ impl DownloadSummary {
         let mut summary = Self::default();
         for download in downloads {
             match download.state {
-                DownloadState::InProgress | DownloadState::Paused => summary.active += 1,
+                DownloadState::InProgress | DownloadState::Paused | DownloadState::Scanning => {
+                    summary.active += 1
+                }
                 DownloadState::Completed => summary.completed += 1,
-                DownloadState::Canceled | DownloadState::Interrupted => summary.failed += 1,
+                DownloadState::Canceled | DownloadState::Interrupted | DownloadState::Blocked => {
+                    summary.failed += 1
+                }
             }
             if matches!(
                 download.state,
-                DownloadState::InProgress | DownloadState::Paused | DownloadState::Completed
+                DownloadState::InProgress
+                    | DownloadState::Paused
+                    | DownloadState::Completed
+                    | DownloadState::Scanning
             ) {
                 summary.received = summary
                     .received
@@ -421,7 +430,7 @@ pub fn download_rail_badge(downloads: &[DownloadInfo]) -> DownloadBadge {
         .filter(|download| {
             matches!(
                 download.state,
-                DownloadState::InProgress | DownloadState::Paused
+                DownloadState::InProgress | DownloadState::Paused | DownloadState::Scanning
             )
         })
         .count();
@@ -434,10 +443,26 @@ pub fn download_rail_badge(downloads: &[DownloadInfo]) -> DownloadBadge {
     }
 }
 
-/// Completed and failed rows are intentionally static: they no longer display
-/// a progress bar, so the row can show only its final state and file actions.
+/// Completed, scanning, and failed/blocked rows are intentionally static: they
+/// no longer display a progress bar, so the row can show only its state and
+/// available actions. Only an active or paused transfer owns progress controls.
 pub fn download_row_uses_progress_bar(state: DownloadState) -> bool {
     matches!(state, DownloadState::InProgress | DownloadState::Paused)
+}
+
+/// Only a Completed download may be opened or revealed from native chrome.
+/// Scanning rows have no finalized file yet and Blocked rows keep bytes
+/// quarantined, so neither exposes open/reveal actions.
+pub fn download_row_allows_open(state: DownloadState) -> bool {
+    matches!(state, DownloadState::Completed)
+}
+
+/// Failed/canceled and scan-blocked rows can be retried from the downloads UI.
+pub fn download_row_allows_retry(state: DownloadState) -> bool {
+    matches!(
+        state,
+        DownloadState::Canceled | DownloadState::Interrupted | DownloadState::Blocked
+    )
 }
 
 /// Update one workspace's storage override inside the preferences draft.
@@ -1433,6 +1458,11 @@ impl ChromeState {
                 ToastKind::Error,
                 "Download failed",
                 format!("Could not finish {name}"),
+            ),
+            DownloadNotificationKind::Blocked => self.show_toast(
+                ToastKind::Error,
+                "Download blocked",
+                format!("{name} was blocked and kept in quarantine"),
             ),
         }
     }
@@ -6121,7 +6151,8 @@ impl ChromeRenderer {
                                                             palette.shield_ok
                                                         }
                                                         DownloadState::Canceled
-                                                        | DownloadState::Interrupted => {
+                                                        | DownloadState::Interrupted
+                                                        | DownloadState::Blocked => {
                                                             palette.close_icon
                                                         }
                                                         _ => palette.rail_accent,
@@ -6206,8 +6237,8 @@ impl ChromeRenderer {
                                             }
                                         });
                                     } else {
-                                        ui.horizontal(|ui| match download.state {
-                                            DownloadState::Completed => {
+                                        ui.horizontal(|ui| {
+                                            if download_row_allows_open(download.state) {
                                                 if compact_icon_button(
                                                     ui,
                                                     RailIcon::OpenInNew,
@@ -6234,9 +6265,7 @@ impl ChromeRenderer {
                                                         download_id: download.id,
                                                     });
                                                 }
-                                            }
-                                            DownloadState::Canceled
-                                            | DownloadState::Interrupted => {
+                                            } else if download_row_allows_retry(download.state) {
                                                 if compact_icon_button(
                                                     ui,
                                                     RailIcon::Retry,
@@ -6251,7 +6280,6 @@ impl ChromeRenderer {
                                                     });
                                                 }
                                             }
-                                            _ => {}
                                         });
                                     }
                                     let eta = if download.state == DownloadState::InProgress {

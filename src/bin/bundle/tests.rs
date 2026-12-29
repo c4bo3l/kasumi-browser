@@ -1214,7 +1214,7 @@ fn connection_safety_threat_model_docs_and_links_couple_to_release() {
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
     assert!(roadmap.contains(
-        "**Latest:** v0.26.11 delivers story [#93 Banking connection policy, privacy, and test structure stay maintainable](https://github.com/c4bo3l/kasumi-browser/issues/93)"
+        "**Latest:** v0.27.0 delivers story [#58 Download quarantine and scanning](https://github.com/c4bo3l/kasumi-browser/issues/58)"
     ));
     assert!(roadmap.contains(
         "v0.26.10 adds source-level handling for the Windows native chrome blank-out report"
@@ -1480,4 +1480,86 @@ fn windows_native_chrome_runtime_check_docs_couple_to_release() {
         !latest_section.contains("### Fixed"),
         "current release notes must not claim a verified Windows fix"
     );
+}
+
+#[test]
+fn download_quarantine_docs_and_roadmap_couple_to_release() {
+    // Source-string coupling checks only: these assertions pin docs, evidence
+    // wording, and roadmap placement, not live platform runtime verification.
+    let cargo_toml = repo_file("Cargo.toml");
+    let version = cargo_toml_package_version(&cargo_toml);
+    assert_eq!(version, PACKAGE_VERSION, "package version must be current");
+
+    let checklist = repo_file("docs/verification/download-quarantine-runtime-check.md");
+    for needle in [
+        "Download quarantine runtime check",
+        "Unrun / owner-required",
+        "source-level",
+        "Scanning",
+        "Blocked",
+        "final destination",
+        "quarantine",
+        "com.apple.quarantine",
+        "Zone.Identifier",
+        "MpCmdRun.exe",
+        "clamd",
+        "zINSTREAM",
+        "clean",
+        "infected",
+        "oversized",
+        "timeout",
+        "macOS",
+        "Windows",
+        "Linux",
+        "download-quarantine-runtime-check.md",
+        "v0.27.0",
+        "No PASS claim is recorded",
+    ] {
+        assert!(
+            checklist.contains(needle),
+            "download quarantine runtime checklist missing {needle:?}"
+        );
+    }
+    for row in 1..=10 {
+        let prefix = format!("| {row} |");
+        let line = checklist
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("download quarantine checklist missing row {row}"));
+        assert!(
+            line.contains("Unrun / owner-required"),
+            "download quarantine row {row} must stay unrun/owner-required: {line}"
+        );
+    }
+
+    let roadmap = repo_file("ROADMAP.md");
+    assert!(roadmap.contains(&format!("Current release line: **{version}**")));
+    assert!(roadmap.contains(
+        "**Latest:** v0.27.0 delivers story [#58 Download quarantine and scanning](https://github.com/c4bo3l/kasumi-browser/issues/58)"
+    ));
+    let done_row = roadmap
+        .lines()
+        .find(|line| line.starts_with("| Download quarantine and scanning | v0.27.0 |"))
+        .expect("ROADMAP Done missing download quarantine row");
+    assert!(done_row.contains("Story [#58]"));
+    assert!(done_row.contains("unrun/owner-required"));
+    assert!(done_row.contains("source-level"));
+    assert!(done_row.contains("download-quarantine-runtime-check.md"));
+    assert!(!roadmap.contains("| Pending | P1 | Download quarantine and scanning |"));
+
+    let readme = repo_file("README.md");
+    assert!(readme.contains("Current version: **0.27.0**"));
+    assert!(readme.contains("Quarantine and scan verdicts"));
+    assert!(readme.contains("docs/verification/download-quarantine-runtime-check.md"));
+    assert!(readme.contains("unrun/owner-required"));
+    assert!(readme.contains("source-level"));
+    assert!(readme.contains("<data dir>/quarantine"));
+    assert!(readme.contains("download_scan.rs"));
+
+    let notes = repo_file("RELEASE_NOTES.md");
+    assert!(notes.contains("## v0.27.0"));
+    assert!(notes.contains("download-quarantine-runtime-check.md"));
+    assert!(notes.contains("source-level"));
+    assert!(notes.contains("unrun/owner-required"));
+    assert!(notes.contains("Download quarantine and asynchronous scan verdicts"));
 }

@@ -1,6 +1,7 @@
 pub mod adblocker;
 pub mod client;
 pub mod display_capture;
+pub mod download_scan;
 pub mod favicon;
 pub mod find;
 pub mod hibernation;

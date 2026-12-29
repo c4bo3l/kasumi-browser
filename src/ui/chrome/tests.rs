@@ -6,20 +6,21 @@ use super::{
     active_bookmark_key, advance_command_selection, apply_command_item,
     apply_workspace_storage_override, bookmark_star_points, clamp_command_selection,
     command_palette_click_outside, command_palette_items, download_engine_label,
-    download_eta_label, download_rail_badge, download_row_uses_progress_bar, download_state_label,
-    downloads_bubble_anchor, downloads_bubble_size, filter_bookmarks, filter_history,
-    filter_history_indices, find_bar_geometry, focus_request_after_render, format_download_bytes,
-    format_history_time, loading_spinner_angle, loading_spinner_point, normalize_bookmark_url,
-    page_tooltip_anchor, palette_row_fill, permission_prompt_action, preferred_surface_format,
-    rail_menu_anchor, rail_menu_click_outside, rail_menu_items, rail_menu_metrics,
-    rail_menu_ui_action, rail_status_icon_size, rail_tooltip_enabled, rail_tooltip_metrics,
-    recover_surface_frame, register_material_icon_font, repaint_deadline, resolve_omnibox,
-    resolve_omnibox_with_search, sanitize_chrome_text, surface_skip_policy, tab_close_center,
-    tab_status_center, take_due_repaint, tooltip_size_for_text, top_hud_tooltip_anchor,
-    truncate_title, workspace_form_actions, workspace_rail_entries, BookmarkInfo, ChromePalette,
-    ChromeRenderer, ChromeState, ChromeTheme, CommandAction, DevToolsHudAction, DownloadBadge,
-    DownloadSummary, OverlayPaintOutcome, PermissionPrompt, PermissionPromptKind, PrintDialogState,
-    RailEntry, RailIcon, RailMenuAction, SettingsTab, SurfaceRecovery, SurfaceRecoveryTarget,
+    download_eta_label, download_rail_badge, download_row_allows_open, download_row_allows_retry,
+    download_row_uses_progress_bar, download_state_label, downloads_bubble_anchor,
+    downloads_bubble_size, filter_bookmarks, filter_history, filter_history_indices,
+    find_bar_geometry, focus_request_after_render, format_download_bytes, format_history_time,
+    loading_spinner_angle, loading_spinner_point, normalize_bookmark_url, page_tooltip_anchor,
+    palette_row_fill, permission_prompt_action, preferred_surface_format, rail_menu_anchor,
+    rail_menu_click_outside, rail_menu_items, rail_menu_metrics, rail_menu_ui_action,
+    rail_status_icon_size, rail_tooltip_enabled, rail_tooltip_metrics, recover_surface_frame,
+    register_material_icon_font, repaint_deadline, resolve_omnibox, resolve_omnibox_with_search,
+    sanitize_chrome_text, surface_skip_policy, tab_close_center, tab_status_center,
+    take_due_repaint, tooltip_size_for_text, top_hud_tooltip_anchor, truncate_title,
+    workspace_form_actions, workspace_rail_entries, BookmarkInfo, ChromePalette, ChromeRenderer,
+    ChromeState, ChromeTheme, CommandAction, DevToolsHudAction, DownloadBadge, DownloadSummary,
+    OverlayPaintOutcome, PermissionPrompt, PermissionPromptKind, PrintDialogState, RailEntry,
+    RailIcon, RailMenuAction, SettingsTab, SurfaceRecovery, SurfaceRecoveryTarget,
     SurfaceSkipPolicy, SurfaceSkipStatus, TabDisplayState, TabInfo, ToastKind, TopHudNav,
     WorkspaceInfo, RAIL_STATUS_HEIGHT, RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED,
     SURFACE_RETRY_INITIAL_DELAY, SURFACE_RETRY_MAX_DELAY, TOOLTIP_HEIGHT_COLLAPSED,
@@ -1671,6 +1672,8 @@ fn download_labels_and_sizes_are_native_readable() {
         "Downloading"
     );
     assert_eq!(download_state_label(DownloadState::Completed), "Completed");
+    assert_eq!(download_state_label(DownloadState::Scanning), "Scanning");
+    assert_eq!(download_state_label(DownloadState::Blocked), "Blocked");
     assert_eq!(format_download_bytes(0), "0 B");
     assert_eq!(format_download_bytes(-5), "0 B");
     assert_eq!(format_download_bytes(512), "512 B");
@@ -2027,6 +2030,12 @@ fn downloads_bubble_renders_multiple_downloads_without_invalid_layout() {
     state
         .downloads
         .push(bubble_download(3, DownloadState::Completed));
+    state
+        .downloads
+        .push(bubble_download(4, DownloadState::Scanning));
+    state
+        .downloads
+        .push(bubble_download(5, DownloadState::Blocked));
     let mut actions = Vec::new();
 
     // egui caches an Area's measured size. Render several frames so a widget
@@ -2142,6 +2151,55 @@ fn finished_download_rows_drop_the_progress_bar() {
     assert!(!download_row_uses_progress_bar(DownloadState::Completed));
     assert!(!download_row_uses_progress_bar(DownloadState::Canceled));
     assert!(!download_row_uses_progress_bar(DownloadState::Interrupted));
+    assert!(!download_row_uses_progress_bar(DownloadState::Scanning));
+    assert!(!download_row_uses_progress_bar(DownloadState::Blocked));
+}
+
+#[test]
+fn scanning_and_blocked_downloads_treat_scanning_in_flight_and_blocked_as_failed() {
+    let downloads = vec![
+        bubble_download(4, DownloadState::Scanning),
+        bubble_download(5, DownloadState::Blocked),
+    ];
+    let summary = DownloadSummary::from_downloads(&downloads);
+    assert_eq!(summary.active, 1);
+    assert_eq!(summary.completed, 0);
+    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.received, 100);
+    assert_eq!(summary.total, 100);
+    assert_eq!(summary.status_text(), "1 active · 1 failed");
+    assert_eq!(
+        download_rail_badge(&downloads),
+        DownloadBadge::Active(1),
+        "scanning must count as an in-flight transfer on the rail badge"
+    );
+    let history_only = vec![
+        bubble_download(5, DownloadState::Blocked),
+        bubble_download(6, DownloadState::Completed),
+    ];
+    assert_eq!(download_rail_badge(&history_only), DownloadBadge::History);
+
+    assert!(!download_row_allows_open(DownloadState::Scanning));
+    assert!(!download_row_allows_open(DownloadState::Blocked));
+    assert!(download_row_allows_open(DownloadState::Completed));
+    assert!(download_row_allows_retry(DownloadState::Blocked));
+    assert!(download_row_allows_retry(DownloadState::Interrupted));
+    assert!(!download_row_allows_retry(DownloadState::Scanning));
+}
+
+#[test]
+fn blocked_download_notification_maps_to_error_toast_with_quarantine_text() {
+    let mut state = ChromeState::default();
+    state.show_download_notification(DownloadNotification {
+        download_id: 9,
+        file_name: "infected.exe".to_string(),
+        kind: DownloadNotificationKind::Blocked,
+    });
+    let toast = state.toast.expect("blocked toast");
+    assert_eq!(toast.kind, ToastKind::Error);
+    assert_eq!(toast.title, "Download blocked");
+    assert!(toast.message.contains("infected.exe"));
+    assert!(toast.message.contains("quarantine"));
 }
 
 #[test]

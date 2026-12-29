@@ -629,8 +629,15 @@ impl StorageManager {
     /// Load persisted downloads, newest first, for the native downloads bubble.
     pub fn load_downloads(db_path: &Path) -> Result<Vec<DownloadInfo>, rusqlite::Error> {
         let conn = Self::init_db(db_path)?;
-        // CEF download callbacks never survive a restart. Normalize stale
-        // active rows so the bubble offers Retry instead of dead controls.
+        // CEF download callbacks and scan verdicts never survive a restart.
+        // Stale scanning rows stay quarantined and become Blocked; stale active
+        // transfers become Interrupted so the bubble offers Retry.
+        conn.execute(
+            "UPDATE downloads
+             SET state = 'blocked', current_speed = 0
+             WHERE state = 'scanning'",
+            [],
+        )?;
         conn.execute(
             "UPDATE downloads
              SET state = 'interrupted', current_speed = 0
@@ -1094,7 +1101,7 @@ fn apply_command(conn: &mut Connection, cmd: DbCommand) {
         }
         DbCommand::ClearCompletedDownloads => {
             let res = conn.execute(
-                "DELETE FROM downloads WHERE state IN ('completed', 'canceled', 'interrupted')",
+                "DELETE FROM downloads WHERE state IN ('completed', 'canceled', 'interrupted', 'blocked')",
                 [],
             );
             if let Err(e) = res {

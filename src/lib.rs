@@ -29,7 +29,7 @@ use config::{
     create_private_temp_dir, rail_width, BrowserPreferences, DEVTOOLS_HEADER_HEIGHT,
     SHUTDOWN_MAX_WAIT_TICKS, TOP_HUD_HEIGHT,
 };
-use events::{BrowserEventSender, BrowserShortcut, UiAction};
+use events::{BrowserEventSender, BrowserShortcut, DownloadState, UiAction};
 use storage::db::{StorageHandle, StorageManager};
 use ui::chrome::{
     ChromeOverlayRenderer, ChromeRenderer, ChromeState, ChromeTheme, TooltipRenderer,
@@ -956,6 +956,9 @@ struct KasumiBrowserHandler {
     // Pre-CEF legacy profile-layout migration failure; blocks persistent and
     // Banking workspace spawns for this launch while private stays allowed.
     workspace_cache_hygiene_failure: Option<String>,
+    // Startup quarantine-root preflight failure computed before the winit loop
+    // starts so UI/CEF callbacks only check cached readiness.
+    quarantine_preflight_failure: Option<String>,
     // Wakes the winit loop when a CEF/worker callback sends a BrowserEvent.
     wake_proxy: Option<WakeProxy>,
 
@@ -1014,6 +1017,7 @@ impl KasumiBrowserHandler {
             cef_shutdown_completed: false,
             startup_failed: false,
             workspace_cache_hygiene_failure: None,
+            quarantine_preflight_failure: None,
             wake_proxy: None,
             #[cfg(target_os = "macos")]
             shortcut_monitor: None,
@@ -1773,6 +1777,7 @@ impl KasumiBrowserHandler {
                     .tab_manager
                     .as_ref()
                     .and_then(|tm| tm.download_snapshot(*download_id))
+                    .filter(|download| download.state == DownloadState::Completed)
                     .map(|download| download.full_path);
                 if let Some(path) = path {
                     open_download_path(&path, false);
@@ -1783,6 +1788,7 @@ impl KasumiBrowserHandler {
                     .tab_manager
                     .as_ref()
                     .and_then(|tm| tm.download_snapshot(*download_id))
+                    .filter(|download| download.state == DownloadState::Completed)
                     .map(|download| download.full_path);
                 if let Some(path) = path {
                     open_download_path(&path, true);
@@ -2447,6 +2453,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
         };
         let db_path = data_dir.join("kasumi_browser.db");
         let workspace_cache_root = workspace_profile_root(&data_dir);
+        let quarantine_preflight = self.quarantine_preflight_failure.clone();
         let preferences = StorageManager::load_preferences(&db_path);
 
         #[allow(unused_mut)]
@@ -2567,7 +2574,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
                 proxy.wake();
             }
         });
-        let mut tab_manager = TabManager::new_with_initial_hygiene_failure(
+        let mut tab_manager = TabManager::new_with_initial_failures(
             event_sender,
             rx,
             parent_view,
@@ -2575,6 +2582,7 @@ impl ApplicationHandler<KasumiEvent> for KasumiBrowserHandler {
             Some(storage_handle.clone()),
             workspace_cache_root,
             self.workspace_cache_hygiene_failure.clone(),
+            quarantine_preflight,
             &preferences,
             restored_workspaces,
             restored_bookmarks,
@@ -4579,6 +4587,13 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
     if let Some(message) = workspace_cache_hygiene_failure.as_ref() {
         persist_fatal_startup_error(message);
     }
+    let quarantine_preflight_failure =
+        browser::download_scan::preflight_quarantine_root(&cache_dir).err();
+    if let Some(error) = quarantine_preflight_failure.as_ref() {
+        tracing::error!(
+            "Download quarantine preflight failed; downloads will fail closed: {error}"
+        );
+    }
     if let Some(s) = cache_dir.to_str() {
         settings.root_cache_path = CefString::from(s);
         settings.cache_path = CefString::from(s);
@@ -4725,6 +4740,7 @@ pub fn run(windows_sandbox_info: *mut u8) -> i32 {
 
     let mut handler = KasumiBrowserHandler::new();
     handler.workspace_cache_hygiene_failure = workspace_cache_hygiene_failure;
+    handler.quarantine_preflight_failure = quarantine_preflight_failure;
     handler.wake_proxy = Some(WakeProxy(event_loop.create_proxy()));
 
     let run_error = match event_loop.run_app(&mut handler) {

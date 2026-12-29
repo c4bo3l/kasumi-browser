@@ -896,18 +896,26 @@ fn stale_downloads_are_marked_interrupted_on_restart() {
             item: download(DownloadState::Completed, 3, 30),
         },
     );
+    apply_command(
+        &mut conn,
+        DbCommand::SaveDownload {
+            item: download(DownloadState::Scanning, 4, 40),
+        },
+    );
 
     let loaded = StorageManager::load_downloads(&path).expect("load downloads");
-    assert_eq!(loaded.len(), 3);
-    assert!(
-        loaded
-            .iter()
-            .all(|item| item.state != DownloadState::InProgress
-                && item.state != DownloadState::Paused)
-    );
-    assert_eq!(loaded[0].id, 3);
-    assert_eq!(loaded[0].state, DownloadState::Completed);
-    assert!(loaded[1..]
+    assert_eq!(loaded.len(), 4);
+    assert!(loaded
+        .iter()
+        .all(|item| item.state != DownloadState::InProgress
+            && item.state != DownloadState::Paused
+            && item.state != DownloadState::Scanning));
+    assert_eq!(loaded[0].id, 4);
+    assert_eq!(loaded[0].state, DownloadState::Blocked);
+    assert_eq!(loaded[0].current_speed, 0);
+    assert_eq!(loaded[1].id, 3);
+    assert_eq!(loaded[1].state, DownloadState::Completed);
+    assert!(loaded[2..]
         .iter()
         .all(|item| item.state == DownloadState::Interrupted && item.current_speed == 0));
 
@@ -929,6 +937,12 @@ fn completed_downloads_can_be_removed_or_cleared() {
         &mut conn,
         DbCommand::SaveDownload {
             item: download(DownloadState::Completed, 2, 20),
+        },
+    );
+    apply_command(
+        &mut conn,
+        DbCommand::SaveDownload {
+            item: download(DownloadState::Blocked, 4, 25),
         },
     );
 

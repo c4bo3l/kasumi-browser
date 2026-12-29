@@ -1,6 +1,6 @@
 # Connection-safety threat model
 
-Applies to Kasumi Browser v0.26.11. This document consolidates trust boundaries,
+Applies to Kasumi Browser v0.27.0. This document consolidates trust boundaries,
 evidence scope, probe limits, log exposure, unrun runtime checks, and the
 security review record for connection safety: native HTTPS/TLS status, the
 Banking connection gate, Chromium hybrid post-quantum key exchange
@@ -322,6 +322,15 @@ as passed:
   verification of the new mixed-content tooltip, toast scoping, and Banking
   log redaction remains unrun/owner-required, and no new runtime verification is
   claimed.
+- **v0.27.0 version sync (2026-12-29, story #58):** download quarantine and
+  asynchronous scan verdicts were added (`src/browser/download_scan.rs`,
+  `<data_dir>/quarantine`, Scanning/Blocked download states, and macOS xattr /
+  Windows MOTW or Defender / Linux local `clamd` hooks). This does not change
+  connection-safety trust boundaries, Banking navigation gating, probes,
+  logging exposure, or the executed v0.26.8 owner checklist rows; download
+  platform runtime smoke remains unrun/owner-required in
+  [docs/verification/download-quarantine-runtime-check.md](verification/download-quarantine-runtime-check.md)
+  and its automated tests are source-level evidence only.
 - **Security-owner sign-off:** accepted for epic closure by the project
   owner's recorded confirmation (2026-12-27) after reviewing the documented gaps
   — no Banking URL redaction at the listed trace sites, main-frame-only Banking

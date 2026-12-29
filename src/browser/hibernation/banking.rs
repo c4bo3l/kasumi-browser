@@ -910,13 +910,29 @@ impl TabManager {
                 ids.push(info.id);
             }
         }
+        let mut cleanup_paths: Vec<PathBuf> = Vec::new();
         for download_id in ids {
             self.bank_download_ids.insert(download_id);
+            // Per-job cancellation is checked by the scan worker around
+            // hook/finalize; canceled Banking jobs remove both paths themselves.
+            if let Some(pending) = self.pending_download_scans.remove(&download_id) {
+                pending
+                    .cancel_token
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                cleanup_paths.push(pending.quarantine_path);
+                cleanup_paths.push(pending.final_path);
+            }
+            if let Some(target) = self.download_targets.remove(&download_id) {
+                cleanup_paths.push(target.quarantine_path);
+                cleanup_paths.push(target.final_path);
+            }
+            if let Some(path) = self.finalizing_paths.remove(&download_id) {
+                cleanup_paths.push(path);
+            }
             self.cancel_native_requests(download_id);
             self.download_writer.cancel(download_id);
             self.parallel_downloads.remove(&download_id);
             self.finalizing_downloads.remove(&download_id);
-            self.finalizing_paths.remove(&download_id);
             if let Some(callback) = self.download_callbacks.remove(&download_id) {
                 callback.cancel();
             }
@@ -926,14 +942,30 @@ impl TabManager {
                 .iter_mut()
                 .find(|info| info.id == download_id)
             {
+                for raw in [&info.full_path, &info.temp_path] {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let path = PathBuf::from(trimmed);
+                    if path.is_absolute() {
+                        cleanup_paths.push(path);
+                    }
+                }
                 if !info.is_finished() {
                     info.state = DownloadState::Canceled;
                     info.current_speed = 0;
                     info.updated_at = Self::now_unix_secs();
                 }
             }
+            self.download_save_as.remove(&download_id);
+            self.blocked_cef_download_paths.remove(&download_id);
             self.forget_download_context(download_id);
         }
+        cleanup_paths.sort();
+        cleanup_paths.dedup();
+        // All file removals stay off the winit/UI thread.
+        self.download_scan_worker.cleanup_paths(cleanup_paths);
     }
 
     /// True while any live Banking browser, DevTools browser, pending creation,

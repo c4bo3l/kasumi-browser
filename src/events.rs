@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::browser::download_scan::DownloadScanOutcome;
 use crate::config::{BrowserPreferences, WorkspaceColor, WorkspaceIcon};
 use crate::storage::import::{BrowserProfile, ImportReport};
 use crate::workspace::{BankClearStep, ContextBucket};
@@ -341,6 +342,8 @@ pub enum DownloadState {
     Completed,
     Canceled,
     Interrupted,
+    Scanning,
+    Blocked,
 }
 
 impl DownloadState {
@@ -351,6 +354,8 @@ impl DownloadState {
             Self::Completed => "completed",
             Self::Canceled => "canceled",
             Self::Interrupted => "interrupted",
+            Self::Scanning => "scanning",
+            Self::Blocked => "blocked",
         }
     }
 
@@ -360,12 +365,20 @@ impl DownloadState {
             "completed" => Self::Completed,
             "canceled" => Self::Canceled,
             "interrupted" => Self::Interrupted,
+            "scanning" => Self::Scanning,
+            "blocked" => Self::Blocked,
             _ => Self::InProgress,
         }
     }
 
+    /// Terminal states stop progress and releases download resources.
+    /// `Scanning` is still in-flight, while `Blocked` is terminal: the file stays
+    /// in quarantine and the final destination is never created.
     pub fn is_finished(self) -> bool {
-        matches!(self, Self::Completed | Self::Canceled | Self::Interrupted)
+        matches!(
+            self,
+            Self::Completed | Self::Canceled | Self::Interrupted | Self::Blocked
+        )
     }
 }
 
@@ -417,6 +430,7 @@ impl DownloadInfo {
 pub enum DownloadNotificationKind {
     Completed,
     Failed,
+    Blocked,
 }
 
 /// Plain-data notification emitted when a transfer reaches a terminal outcome.
@@ -729,6 +743,22 @@ pub enum BrowserEvent {
     },
     /// Native segmented downloader event. Always consumed on the main UI thread.
     ParallelDownload(ParallelDownloadEvent),
+    /// The dedicated download scan worker moved a Save-As source-at-final file
+    /// into quarantine. The UI transitions the row to Scanning only after this
+    /// event so completed bytes are not shown as Scanning while still at the
+    /// user's final destination.
+    DownloadScanQuarantined {
+        download_id: u32,
+        generation: u64,
+    },
+    /// The dedicated download scan worker finished a quarantine scan job and
+    /// reported an owned outcome for the main UI thread to apply. `generation`
+    /// guards against stale verdicts after a retry, remove, or shutdown.
+    DownloadScanCompleted {
+        download_id: u32,
+        generation: u64,
+        outcome: DownloadScanOutcome,
+    },
     /// A page asked for camera/microphone/desktop capture access. The CEF
     /// callback is retained only on the main UI thread until the native prompt
     /// is resolved, so the decision can never be made on a Chromium thread.
@@ -1286,6 +1316,24 @@ impl std::fmt::Debug for BrowserEvent {
             Self::ParallelDownload(event) => {
                 f.debug_tuple("ParallelDownload").field(event).finish()
             }
+            Self::DownloadScanQuarantined {
+                download_id,
+                generation,
+            } => f
+                .debug_struct("DownloadScanQuarantined")
+                .field("download_id", download_id)
+                .field("generation", generation)
+                .finish(),
+            Self::DownloadScanCompleted {
+                download_id,
+                generation,
+                outcome,
+            } => f
+                .debug_struct("DownloadScanCompleted")
+                .field("download_id", download_id)
+                .field("generation", generation)
+                .field("outcome", outcome)
+                .finish(),
             Self::DownloadBefore {
                 tab_id,
                 info,

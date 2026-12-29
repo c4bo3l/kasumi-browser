@@ -8,6 +8,9 @@ use super::{
     should_sync_omnibox, take_pending_permission, BrowserSpawnMode, DesktopCaptureAuthorization,
     FindResultSnapshot, Tab, TabManager, TabState,
 };
+use crate::browser::download_scan::{
+    DownloadScanPolicy, DownloadScanWorker, ScanDecision, ScanFinding,
+};
 use crate::browser::workspace_context::ContextBucket;
 use crate::config::{
     BrowserPreferences, Workspace, WorkspaceColor, WorkspaceIcon, WorkspaceStorageMode,
@@ -1717,60 +1720,120 @@ fn restored_urls_and_titles_are_sanitized() {
     assert!(!tab.title.contains('\u{202E}'));
 }
 
-#[test]
-fn native_download_finalization_waits_for_writer_and_notifies_outcome() {
+fn unique_download_test_dir(label: &str) -> std::path::PathBuf {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     let directory = std::env::temp_dir().join(format!(
-        "kasumi-hibernation-download-{}-{unique}",
+        "kasumi-hibernation-{label}-{}-{unique}",
         std::process::id()
     ));
     std::fs::create_dir_all(&directory).expect("download test dir");
+    directory
+}
 
-    // Successful finalize: row stays InProgress until the writer ack tick.
-    let success_final = directory.join("ok.bin");
-    let success_part = super::part_path_for_id(&success_final, 50);
-    let mut manager = permission_test_manager();
-    let mut info = test_download_info_with_id(50, DownloadState::InProgress);
+/// Drive a native transfer through the writer and writer-ack tick using the
+/// production quarantine orientation: the writer finalizes `part` into the
+/// quarantine target and the intended final destination stays absent.
+fn simulate_completed_parallel_download(
+    manager: &mut TabManager,
+    download_id: u32,
+    final_path: &std::path::Path,
+    bytes: &[u8],
+) -> std::path::PathBuf {
+    let qroot = manager
+        .ensure_quarantine_ready()
+        .expect("quarantine root ready");
+    let file_name = final_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("download.bin");
+    let quarantine_path =
+        crate::browser::download_scan::quarantine_path_for(&qroot, download_id, file_name);
+    let part_path = super::part_path_for_id(&quarantine_path, download_id);
+    let mut info = test_download_info_with_id(download_id, DownloadState::InProgress);
     info.engine = DownloadEngine::Parallel;
-    info.full_path = success_final.to_string_lossy().into_owned();
-    info.temp_path = success_part.to_string_lossy().into_owned();
+    info.full_path = final_path.to_string_lossy().into_owned();
+    info.temp_path = part_path.to_string_lossy().into_owned();
+    info.total_bytes = bytes.len() as i64;
     manager.downloads.push(info);
+    manager.download_targets.insert(
+        download_id,
+        super::DownloadTarget {
+            final_path: final_path.to_path_buf(),
+            quarantine_path: quarantine_path.clone(),
+            allow_replace: false,
+        },
+    );
     manager.parallel_downloads.insert(
-        50,
-        test_parallel_runtime(1, success_final.clone(), success_part.clone(), false),
+        download_id,
+        test_parallel_runtime(1, quarantine_path.clone(), part_path.clone(), true),
     );
     manager.download_writer.start(
-        50,
-        success_part.clone(),
-        success_final.clone(),
-        3,
+        download_id,
+        part_path,
+        quarantine_path.clone(),
+        bytes.len() as i64,
         true,
-        false,
+        true,
     );
-    manager.download_writer.write(50, 0, Arc::from(&b"OK!"[..]));
-    manager.finish_native_download(50);
-    let immediate_state = manager
-        .downloads
-        .iter()
-        .find(|item| item.id == 50)
-        .map(|item| item.state);
-    assert_eq!(immediate_state, Some(DownloadState::InProgress));
+    manager
+        .download_writer
+        .write(download_id, 0, Arc::from(bytes));
+    manager.finish_native_download(download_id);
+    quarantine_path
+}
+
+#[test]
+fn native_download_finalization_waits_for_writer_and_notifies_outcome() {
+    let directory = unique_download_test_dir("download");
+    let mut manager = permission_test_manager();
+    let backend = ControlledScanBackend::new(ScanFinding::Clean);
+    install_test_scan_backend(&mut manager, backend.clone(), test_scan_policy());
+
+    // Successful finalize inside quarantine: row stays InProgress until the
+    // writer ack tick, then enters Scanning before the clean verdict finalizes.
+    let success_final = directory.join("ok.bin");
+    let quarantine = simulate_completed_parallel_download(&mut manager, 50, &success_final, b"OK!");
+    assert_eq!(
+        manager.download_snapshot(50).map(|item| item.state),
+        Some(DownloadState::InProgress)
+    );
     assert!(manager.consume_download_notifications().is_empty());
+    assert!(
+        !success_final.exists(),
+        "final destination must stay absent until clean verdict"
+    );
+    for _ in 0..500 {
+        if quarantine.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        quarantine.exists(),
+        "completed bytes must be staged in quarantine"
+    );
+    assert_eq!(
+        manager.download_snapshot(50).map(|item| item.state),
+        Some(DownloadState::InProgress),
+        "row waits for writer acknowledgement before scanning"
+    );
 
     poll_until_download_finished(&mut manager, 50);
     let finished = manager.download_snapshot(50).expect("finished download");
     assert_eq!(finished.state, DownloadState::Completed);
     assert_eq!(std::fs::read(&success_final).expect("final file"), b"OK!");
+    assert!(!quarantine.exists());
+    assert_eq!(backend.hook_calls(), 1);
     let notifications = manager.consume_download_notifications();
     assert_eq!(notifications.len(), 1);
     assert_eq!(notifications[0].download_id, 50);
     assert_eq!(notifications[0].kind, DownloadNotificationKind::Completed);
 
-    // Failed finalize: existing destination stays intact and the user gets
-    // an Interrupted row + Failed notification (never Completed).
+    // Writer finalize failure: existing destination stays intact and the user
+    // gets an Interrupted row + Failed notification (never Completed).
     let failed_final = directory.join("blocked.bin");
     let failed_part = super::part_path_for_id(&failed_final, 51);
     std::fs::write(&failed_final, b"ORIGINAL").expect("seed existing destination");
@@ -3652,5 +3715,499 @@ fn periodic_connection_refresh_updates_known_changes_only() {
     assert_eq!(
         super::refreshed_connection_security(plain, ConnectionSecurity::Unknown),
         None
+    );
+}
+
+#[test]
+fn scanning_download_stays_quarantined_and_keeps_ui_responsive_until_clean_verdict() {
+    let directory = unique_download_test_dir("scanning-clean");
+    let mut manager = permission_test_manager();
+    let (backend, release_scan, started_rx) = ControlledScanBackend::gated(ScanFinding::Clean);
+    install_test_scan_backend(&mut manager, backend.clone(), test_scan_policy());
+    let final_path = directory.join("clean.bin");
+    let quarantine =
+        simulate_completed_parallel_download(&mut manager, 40, &final_path, b"clean-bytes");
+
+    assert!(wait_for_download_state(
+        &mut manager,
+        40,
+        DownloadState::Scanning
+    ));
+    let started = started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("scan backend started");
+    assert_eq!(started, quarantine);
+    assert_eq!(
+        manager.download_snapshot(40).unwrap().state,
+        DownloadState::Scanning
+    );
+    assert!(
+        !final_path.exists(),
+        "final must stay absent while scanning"
+    );
+    assert!(
+        quarantine.exists(),
+        "bytes stay only in quarantine while scanning"
+    );
+    assert!(manager.consume_download_notifications().is_empty());
+
+    // UI tick and CEF event pump stay responsive while the scan backend runs.
+    let tick_start = Instant::now();
+    let _ = manager.tick();
+    let _ = manager.pump_events();
+    assert!(
+        tick_start.elapsed() < Duration::from_millis(100),
+        "tick/pump blocked on a slow scan: {:?}",
+        tick_start.elapsed()
+    );
+    assert_eq!(
+        manager.download_snapshot(40).unwrap().state,
+        DownloadState::Scanning
+    );
+
+    release_scan.send(()).expect("release scan backend");
+    assert!(wait_for_download_state(
+        &mut manager,
+        40,
+        DownloadState::Completed
+    ));
+    assert_eq!(std::fs::read(&final_path).unwrap(), b"clean-bytes");
+    assert!(!quarantine.exists());
+    assert_eq!(backend.scan_calls(), 1);
+    assert_eq!(backend.hook_calls(), 1);
+    let notifications = manager.consume_download_notifications();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].download_id, 40);
+    assert_eq!(notifications[0].kind, DownloadNotificationKind::Completed);
+    manager.shutdown_downloads();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+fn run_blocked_download_case(
+    label: &str,
+    backend: Arc<ControlledScanBackend>,
+    scan_policy: DownloadScanPolicy,
+    release_scan: Option<std::sync::mpsc::Sender<()>>,
+) {
+    let directory = unique_download_test_dir(&format!("blocked-{label}"));
+    let mut manager = permission_test_manager();
+    install_test_scan_backend(&mut manager, backend, scan_policy);
+    let final_path = directory.join(format!("{label}.bin"));
+    let quarantine =
+        simulate_completed_parallel_download(&mut manager, 41, &final_path, b"blocked-bytes");
+    let blocked = wait_for_download_state(&mut manager, 41, DownloadState::Blocked);
+    if let Some(release) = release_scan {
+        let _ = release.send(());
+    }
+    assert!(
+        blocked,
+        "case {label}: expected Blocked, got {:?}",
+        manager.download_snapshot(41).map(|row| row.state)
+    );
+    let row = manager.download_snapshot(41).expect("blocked row");
+    assert_eq!(row.state, DownloadState::Blocked);
+    assert!(!final_path.exists(), "case {label}: final must stay absent");
+    assert!(
+        quarantine.exists(),
+        "case {label}: quarantined file must remain isolated"
+    );
+    assert_eq!(row.temp_path, quarantine.to_string_lossy());
+    let notifications = manager.consume_download_notifications();
+    assert_eq!(notifications.len(), 1, "case {label}");
+    assert_eq!(notifications[0].download_id, 41);
+    assert_eq!(notifications[0].kind, DownloadNotificationKind::Blocked);
+    manager.shutdown_downloads();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn infected_timeout_large_file_and_backend_failure_block_without_final_destination() {
+    run_blocked_download_case(
+        "infected",
+        ControlledScanBackend::new(ScanFinding::Infected("EICAR".to_string())),
+        test_scan_policy(),
+        None,
+    );
+
+    let (timeout_backend, release_timeout, _started) =
+        ControlledScanBackend::gated(ScanFinding::Clean);
+    let mut timeout_policy = test_scan_policy();
+    timeout_policy.timeout = Duration::from_millis(40);
+    timeout_policy.timeout_verdict = ScanDecision::Block;
+    run_blocked_download_case(
+        "timeout",
+        timeout_backend,
+        timeout_policy,
+        Some(release_timeout),
+    );
+
+    let mut large_policy = test_scan_policy();
+    large_policy.max_scan_bytes = 2;
+    large_policy.large_file_verdict = ScanDecision::Block;
+    run_blocked_download_case(
+        "large-file",
+        ControlledScanBackend::new(ScanFinding::Clean),
+        large_policy,
+        None,
+    );
+
+    run_blocked_download_case(
+        "backend-failure",
+        ControlledScanBackend::new(ScanFinding::Failed("unavailable".to_string())),
+        test_scan_policy(),
+        None,
+    );
+
+    let mut large_allow_policy = test_scan_policy();
+    large_allow_policy.max_scan_bytes = 2;
+    large_allow_policy.large_file_verdict = ScanDecision::Allow;
+    let directory = unique_download_test_dir("large-allow");
+    let mut manager = permission_test_manager();
+    let backend = ControlledScanBackend::new(ScanFinding::Failed("must not scan".into()));
+    install_test_scan_backend(&mut manager, backend.clone(), large_allow_policy);
+    let final_path = directory.join("large-allow.bin");
+    let quarantine =
+        simulate_completed_parallel_download(&mut manager, 42, &final_path, b"oversized-bytes");
+    assert!(wait_for_download_state(
+        &mut manager,
+        42,
+        DownloadState::Completed
+    ));
+    assert_eq!(std::fs::read(&final_path).unwrap(), b"oversized-bytes");
+    assert!(!quarantine.exists());
+    assert_eq!(backend.scan_calls(), 0);
+    let notifications = manager.consume_download_notifications();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].kind, DownloadNotificationKind::Completed);
+    manager.shutdown_downloads();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn cef_completed_download_is_intercepted_into_scanning_and_scan_verdict() {
+    let directory = unique_download_test_dir("cef-intercept");
+    let mut manager = permission_test_manager();
+    let backend = ControlledScanBackend::new(ScanFinding::Clean);
+    install_test_scan_backend(&mut manager, backend.clone(), test_scan_policy());
+    let download_id = 95;
+    manager
+        .download_context_buckets
+        .insert(download_id, ContextBucket::Shared);
+    let final_path = directory.join("cef.bin");
+    let qroot = manager.ensure_quarantine_ready().expect("quarantine root");
+    let quarantine =
+        crate::browser::download_scan::quarantine_path_for(&qroot, download_id, "cef.bin");
+    std::fs::write(&quarantine, b"cef-bytes").expect("seed quarantine file");
+    manager.download_targets.insert(
+        download_id,
+        super::DownloadTarget {
+            final_path: final_path.clone(),
+            quarantine_path: quarantine.clone(),
+            allow_replace: false,
+        },
+    );
+    let mut info = test_download_info_with_id(download_id, DownloadState::Completed);
+    info.engine = DownloadEngine::Cef;
+    info.full_path = quarantine.to_string_lossy().into_owned();
+    info.temp_path = String::new();
+    manager.handle_browser_event(BrowserEvent::DownloadUpdated {
+        info,
+        callback: None,
+    });
+    let row = manager
+        .download_snapshot(download_id)
+        .expect("scanning row");
+    assert_eq!(row.state, DownloadState::Scanning);
+    assert_eq!(row.full_path, final_path.to_string_lossy());
+    assert_eq!(row.temp_path, quarantine.to_string_lossy());
+    assert!(!final_path.exists());
+    assert!(manager.consume_download_notifications().is_empty());
+
+    assert!(wait_for_download_state(
+        &mut manager,
+        download_id,
+        DownloadState::Completed
+    ));
+    assert_eq!(std::fs::read(&final_path).unwrap(), b"cef-bytes");
+    assert!(!quarantine.exists());
+    let notifications = manager.consume_download_notifications();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].download_id, download_id);
+    assert_eq!(notifications[0].kind, DownloadNotificationKind::Completed);
+    manager.shutdown_downloads();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn cef_save_as_completion_moves_into_quarantine_and_blocks_when_infected() {
+    let directory = unique_download_test_dir("cef-save-as");
+    let mut manager = permission_test_manager();
+    let mut prefs = BrowserPreferences::default();
+    prefs.ask_where_to_save = true;
+    prefs.download_directory = directory.to_string_lossy().into_owned();
+    manager.apply_preferences(&prefs);
+    let (backend, release_scan, started_rx) =
+        ControlledScanBackend::gated(ScanFinding::Infected("bad".to_string()));
+    install_test_scan_backend(&mut manager, backend.clone(), test_scan_policy());
+    let download_id = 96;
+    manager
+        .download_context_buckets
+        .insert(download_id, ContextBucket::Shared);
+    let chosen_final = directory.join("chosen.bin");
+    std::fs::write(&chosen_final, b"save-as-bytes").expect("seed chosen destination");
+    let mut info = test_download_info_with_id(download_id, DownloadState::Completed);
+    info.engine = DownloadEngine::Cef;
+    info.full_path = chosen_final.to_string_lossy().into_owned();
+    info.temp_path = String::new();
+    manager.handle_browser_event(BrowserEvent::DownloadUpdated {
+        info,
+        callback: None,
+    });
+    let immediate = manager.download_snapshot(download_id).expect("row");
+    assert_eq!(
+        immediate.state,
+        DownloadState::InProgress,
+        "Save-As row must not show Scanning before the worker quarantines the file"
+    );
+
+    assert!(wait_for_download_state(
+        &mut manager,
+        download_id,
+        DownloadState::Scanning
+    ));
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("scan started after quarantine move");
+    let row = manager
+        .download_snapshot(download_id)
+        .expect("scanning row");
+    assert_eq!(row.state, DownloadState::Scanning);
+    assert!(
+        !chosen_final.exists(),
+        "final is absent before the row enters Scanning and scan verdict"
+    );
+    let quarantine = std::path::PathBuf::from(&row.temp_path);
+    assert_eq!(std::fs::read(&quarantine).unwrap(), b"save-as-bytes");
+
+    release_scan.send(()).expect("release scan");
+    assert!(wait_for_download_state(
+        &mut manager,
+        download_id,
+        DownloadState::Blocked
+    ));
+    assert!(
+        !chosen_final.exists(),
+        "blocked Save-As file leaves final absent"
+    );
+    assert_eq!(std::fs::read(&quarantine).unwrap(), b"save-as-bytes");
+    let notifications = manager.consume_download_notifications();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].kind, DownloadNotificationKind::Blocked);
+    manager.shutdown_downloads();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn captured_save_as_mode_routes_completion_even_after_preference_toggle() {
+    let directory = unique_download_test_dir("cef-save-as-toggle");
+    let mut manager = permission_test_manager();
+    let mut prefs = BrowserPreferences::default();
+    prefs.ask_where_to_save = false;
+    prefs.download_directory = directory.to_string_lossy().into_owned();
+    manager.apply_preferences(&prefs);
+    let (backend, release_scan, _started_rx) =
+        ControlledScanBackend::gated(ScanFinding::Infected("bad".to_string()));
+    install_test_scan_backend(&mut manager, backend.clone(), test_scan_policy());
+    let download_id = 97;
+    manager
+        .download_context_buckets
+        .insert(download_id, ContextBucket::Shared);
+    manager.download_save_as.insert(download_id, true);
+    let chosen_final = directory.join("chosen-toggle.bin");
+    std::fs::write(&chosen_final, b"toggle-bytes").expect("seed chosen destination");
+    let mut info = test_download_info_with_id(download_id, DownloadState::Completed);
+    info.engine = DownloadEngine::Cef;
+    info.full_path = chosen_final.to_string_lossy().into_owned();
+    info.temp_path = String::new();
+    manager.handle_browser_event(BrowserEvent::DownloadUpdated {
+        info,
+        callback: None,
+    });
+    assert_eq!(
+        manager.download_snapshot(download_id).map(|row| row.state),
+        Some(DownloadState::InProgress)
+    );
+    assert!(wait_for_download_state(
+        &mut manager,
+        download_id,
+        DownloadState::Scanning
+    ));
+    assert!(
+        !chosen_final.exists(),
+        "captured Save-As final was quarantined"
+    );
+    let _ = release_scan.send(());
+    assert!(wait_for_download_state(
+        &mut manager,
+        download_id,
+        DownloadState::Blocked
+    ));
+    manager.shutdown_downloads();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn shutdown_keeps_scanning_file_quarantined_and_normalizes_row() {
+    let directory = unique_download_test_dir("shutdown-scan");
+    let mut manager = permission_test_manager();
+    let (backend, release_scan, started_rx) = ControlledScanBackend::gated(ScanFinding::Clean);
+    install_test_scan_backend(&mut manager, backend.clone(), test_scan_policy());
+    let final_path = directory.join("shutdown.bin");
+    let quarantine =
+        simulate_completed_parallel_download(&mut manager, 43, &final_path, b"shutdown-bytes");
+    assert!(wait_for_download_state(
+        &mut manager,
+        43,
+        DownloadState::Scanning
+    ));
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("scan backend started");
+
+    manager.shutdown_downloads();
+    assert_eq!(
+        manager.download_snapshot(43).map(|row| row.state),
+        Some(DownloadState::Blocked)
+    );
+    assert!(!final_path.exists());
+    assert!(quarantine.exists());
+
+    let _ = release_scan.send(());
+    std::thread::sleep(Duration::from_millis(60));
+    let _ = manager.pump_events();
+    assert_eq!(
+        manager.download_snapshot(43).map(|row| row.state),
+        Some(DownloadState::Blocked)
+    );
+    assert!(
+        !final_path.exists(),
+        "late verdict after shutdown must not finalize"
+    );
+    assert!(quarantine.exists());
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn scan_worker_spawn_failure_marks_completed_download_blocked() {
+    let directory = unique_download_test_dir("worker-spawn-fail");
+    let mut manager = permission_test_manager();
+    manager.download_scan_worker = DownloadScanWorker::spawn_failed_for_tests("spawn failed");
+    manager.download_scan_policy = test_scan_policy();
+    let final_path = directory.join("spawn-fail.bin");
+    let quarantine =
+        simulate_completed_parallel_download(&mut manager, 44, &final_path, b"spawn-fail-bytes");
+    assert!(wait_for_download_state(
+        &mut manager,
+        44,
+        DownloadState::Blocked
+    ));
+    assert!(!final_path.exists());
+    assert!(quarantine.exists());
+    let notifications = manager.consume_download_notifications();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].kind, DownloadNotificationKind::Blocked);
+    manager.shutdown_downloads();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn unusable_quarantine_directory_blocks_downloads_without_final_destination() {
+    let directory = unique_download_test_dir("unusable-quarantine");
+    let mut manager = permission_test_manager();
+    let mut prefs = BrowserPreferences::default();
+    prefs.download_directory = directory.to_string_lossy().into_owned();
+    manager.apply_preferences(&prefs);
+
+    // Make the configured quarantine path a regular file so directory
+    // preparation fails closed before any bytes can reach the final path.
+    let blocked_root = directory.join("quarantine-is-a-file");
+    std::fs::write(&blocked_root, b"not a directory").unwrap();
+    manager.quarantine_owned_root = directory.clone();
+    manager.quarantine_root = blocked_root;
+    // Startup preflight is cached; represent the failed preflight result so UI
+    // paths never touch the filesystem synchronously.
+    manager.quarantine_failure = Some("quarantine directory is not usable".to_string());
+
+    let download_id = 48;
+    manager
+        .download_context_buckets
+        .insert(download_id, ContextBucket::Shared);
+    let mut info = test_download_info_with_id(download_id, DownloadState::Completed);
+    info.engine = DownloadEngine::Cef;
+    info.full_path = directory
+        .join("should-stay-absent.bin")
+        .to_string_lossy()
+        .into_owned();
+    manager.download_targets.remove(&download_id);
+    // CEF completion with no usable quarantine directory blocks immediately.
+    manager.apply_preferences(&prefs);
+    let completed_id = download_id + 1;
+    manager
+        .download_context_buckets
+        .insert(completed_id, ContextBucket::Shared);
+    let mut cef_info = test_download_info_with_id(completed_id, DownloadState::Completed);
+    cef_info.engine = DownloadEngine::Cef;
+    cef_info.full_path = directory
+        .join("cef-should-stay-absent.bin")
+        .to_string_lossy()
+        .into_owned();
+    manager.handle_browser_event(BrowserEvent::DownloadUpdated {
+        info: cef_info.clone(),
+        callback: None,
+    });
+    let row = manager
+        .download_snapshot(completed_id)
+        .expect("blocked CEF row");
+    assert_eq!(row.state, DownloadState::Blocked);
+    assert!(!directory.join("cef-should-stay-absent.bin").exists());
+    let notifications = manager.consume_download_notifications();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].kind, DownloadNotificationKind::Blocked);
+
+    // Native transfer start also fails closed when quarantine is unusable.
+    info.state = DownloadState::InProgress;
+    manager.record_download(info.clone(), None);
+    manager.start_native_download(info);
+    assert_eq!(
+        manager.download_snapshot(download_id).map(|row| row.state),
+        Some(DownloadState::Blocked)
+    );
+    assert!(!directory.join("should-stay-absent.bin").exists());
+    let notifications = manager.consume_download_notifications();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].kind, DownloadNotificationKind::Blocked);
+    manager.shutdown_downloads();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn seed_downloads_normalizes_stale_scanning_rows_to_blocked() {
+    let mut manager = permission_test_manager();
+    manager.seed_downloads(vec![
+        test_download_info_with_id(45, DownloadState::Scanning),
+        test_download_info_with_id(46, DownloadState::Completed),
+        test_download_info_with_id(47, DownloadState::InProgress),
+    ]);
+    assert_eq!(
+        manager.download_snapshot(45).map(|row| row.state),
+        Some(DownloadState::Blocked)
+    );
+    assert_eq!(
+        manager.download_snapshot(46).map(|row| row.state),
+        Some(DownloadState::Completed)
+    );
+    assert_eq!(
+        manager.download_snapshot(47).map(|row| row.state),
+        Some(DownloadState::Interrupted)
     );
 }

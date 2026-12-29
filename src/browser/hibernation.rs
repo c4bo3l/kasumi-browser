@@ -35,6 +35,9 @@ use self::banking::{
     is_https_navigation_url, normalize_banking_https_target, normalize_banking_spawn_url,
     retarget_pending_http_target, MAX_BANKING_HTTPS_UPGRADE_ATTEMPTS,
 };
+use crate::browser::download_scan::{
+    self, DownloadScanOutcome, DownloadScanPolicy, DownloadScanWorker, ScanJob,
+};
 use crate::browser::favicon::create_favicon_download_callback;
 use crate::browser::find;
 use crate::browser::parallel_download::{
@@ -582,6 +585,25 @@ struct ParallelRuntime {
     started_at: u64,
 }
 
+/// Intended destination and quarantine location for a download that has not
+/// reached a terminal scan outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DownloadTarget {
+    final_path: PathBuf,
+    quarantine_path: PathBuf,
+    allow_replace: bool,
+}
+
+/// One submitted asynchronous scan awaiting its generation-guarded verdict.
+#[derive(Debug, Clone)]
+struct PendingDownloadScan {
+    generation: u64,
+    final_path: PathBuf,
+    quarantine_path: PathBuf,
+    allow_replace: bool,
+    cancel_token: Arc<AtomicBool>,
+}
+
 /// One unresolved native media-access prompt. The CEF callback is moved to the
 /// main UI thread and kept here until Allow/Deny/dismiss removes this entry,
 /// which makes every callback callable at most once.
@@ -937,6 +959,28 @@ pub struct TabManager {
     /// same-name download cannot reuse the path during the async finalize
     /// window.
     finalizing_paths: HashMap<u32, PathBuf>,
+    /// Intended final destination and quarantine location for transfers that
+    /// have not reached a terminal scan outcome. Final destinations stay
+    /// reserved while transfers finalize and scans run.
+    download_targets: HashMap<u32, DownloadTarget>,
+    /// Save-As mode captured at `DownloadBefore` per download so later
+    /// preference toggles cannot misroute an in-flight completion.
+    download_save_as: HashMap<u32, bool>,
+    /// Safe-temp sinks for downloads blocked before CEF accepted a destination;
+    /// repeated superseded CEF updates schedule cleanup of any continued write.
+    blocked_cef_download_paths: HashMap<u32, PathBuf>,
+    /// Scan jobs awaiting `BrowserEvent::DownloadScanCompleted`, guarded by
+    /// generation ids so stale verdicts are ignored.
+    pending_download_scans: HashMap<u32, PendingDownloadScan>,
+    next_scan_generation: u64,
+    download_scan_policy: DownloadScanPolicy,
+    download_scan_worker: DownloadScanWorker,
+    /// Owner-only app data root used to create the quarantine directory.
+    quarantine_owned_root: PathBuf,
+    quarantine_root: PathBuf,
+    /// Cached startup preflight failure for the quarantine root; UI paths only
+    /// check this cached readiness and never create/inspect files synchronously.
+    quarantine_failure: Option<String>,
     /// Background filesystem actor. CEF and winit callbacks only queue writes.
     download_writer: DownloadWriter,
     /// Monotonic token for native request batches. Stale CEF URLRequest callbacks
@@ -1281,6 +1325,37 @@ impl TabManager {
         workspaces: Vec<Workspace>,
         bookmarks: Vec<BookmarkItem>,
     ) -> Self {
+        let quarantine_failure =
+            download_scan::preflight_quarantine_root(&workspace_cache_root).err();
+        Self::new_with_initial_failures(
+            event_sender,
+            event_receiver,
+            parent_window_view,
+            content_rect,
+            storage,
+            workspace_cache_root,
+            initial_hygiene_failure,
+            quarantine_failure,
+            preferences,
+            workspaces,
+            bookmarks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_initial_failures(
+        event_sender: BrowserEventSender,
+        event_receiver: Receiver<QueuedBrowserEvent>,
+        parent_window_view: *mut std::ffi::c_void,
+        content_rect: ContentRect,
+        storage: Option<StorageHandle>,
+        workspace_cache_root: PathBuf,
+        initial_hygiene_failure: Option<String>,
+        initial_quarantine_failure: Option<String>,
+        preferences: &BrowserPreferences,
+        workspaces: Vec<Workspace>,
+        bookmarks: Vec<BookmarkItem>,
+    ) -> Self {
         let preferences = preferences.clone().normalized();
         let mut sys = System::new().ok();
         if let Some(system) = sys.as_mut() {
@@ -1292,6 +1367,9 @@ impl TabManager {
         let adblock_enabled = Arc::new(AtomicBool::new(preferences.adblock_enabled));
         let download_preferences =
             client::SharedDownloadPreferences::from_preferences(&preferences);
+        let quarantine_owned_root = download_scan::quarantine_owned_root(&workspace_cache_root);
+        let quarantine_root = download_scan::quarantine_root_for(&workspace_cache_root);
+        let download_scan_worker = DownloadScanWorker::new(event_sender.clone());
 
         let mut workspaces = workspaces;
         // A private workspace must never be restored from SQLite, even if an
@@ -1457,6 +1535,16 @@ impl TabManager {
             parallel_downloads: HashMap::new(),
             finalizing_downloads: HashSet::new(),
             finalizing_paths: HashMap::new(),
+            download_targets: HashMap::new(),
+            download_save_as: HashMap::new(),
+            blocked_cef_download_paths: HashMap::new(),
+            pending_download_scans: HashMap::new(),
+            next_scan_generation: 1,
+            download_scan_policy: DownloadScanPolicy::default(),
+            download_scan_worker,
+            quarantine_owned_root,
+            quarantine_root,
+            quarantine_failure: initial_quarantine_failure,
             download_writer: DownloadWriter::new(),
             next_download_generation: 1,
             next_tab_id: 1,
@@ -1611,7 +1699,12 @@ impl TabManager {
     /// a restart, so restored entries are history only until retried.
     pub fn seed_downloads(&mut self, mut downloads: Vec<DownloadInfo>) {
         for download in &mut downloads {
-            if !download.is_finished() {
+            if download.state == DownloadState::Scanning {
+                // A scan verdict cannot survive a restart; stale scanning rows
+                // become Blocked with the file still held in quarantine.
+                download.state = DownloadState::Blocked;
+                download.current_speed = 0;
+            } else if !download.is_finished() {
                 download.state = DownloadState::Interrupted;
                 download.current_speed = 0;
             }
@@ -1773,7 +1866,7 @@ impl TabManager {
         // update). Treat that like a transition so the outcome is never lost.
         let reached_terminal_state = matches!(
             info.state,
-            DownloadState::Completed | DownloadState::Interrupted
+            DownloadState::Completed | DownloadState::Interrupted | DownloadState::Blocked
         ) && previous_state
             .map_or(true, |previous| previous != info.state);
         if reached_terminal_state {
@@ -1784,7 +1877,13 @@ impl TabManager {
                 DownloadState::Interrupted => {
                     self.queue_download_notification(&info, DownloadNotificationKind::Failed);
                 }
-                DownloadState::InProgress | DownloadState::Paused | DownloadState::Canceled => {}
+                DownloadState::Blocked => {
+                    self.queue_download_notification(&info, DownloadNotificationKind::Blocked);
+                }
+                DownloadState::InProgress
+                | DownloadState::Paused
+                | DownloadState::Canceled
+                | DownloadState::Scanning => {}
             }
         }
 
@@ -1807,7 +1906,15 @@ impl TabManager {
             self.download_callbacks.remove(&info.id);
         }
 
+        let finished = info.is_finished();
+        let download_id = info.id;
         self.persist_download(info);
+        if finished {
+            self.download_targets.remove(&download_id);
+            self.finalizing_paths.remove(&download_id);
+            self.download_save_as.remove(&download_id);
+            self.blocked_cef_download_paths.remove(&download_id);
+        }
         true
     }
 
@@ -1828,6 +1935,10 @@ impl TabManager {
         let info = info.clone();
         if finished {
             self.forget_download_context(download_id);
+            self.download_targets.remove(&download_id);
+            self.finalizing_paths.remove(&download_id);
+            self.download_save_as.remove(&download_id);
+            self.blocked_cef_download_paths.remove(&download_id);
         }
         self.persist_download(info);
     }
@@ -2325,6 +2436,9 @@ impl TabManager {
         }) || self.finalizing_paths.iter().any(|(id, path)| {
             Some(*id) != exclude_download_id
                 && path.to_string_lossy().to_lowercase() == candidate_key
+        }) || self.download_targets.iter().any(|(id, target)| {
+            Some(*id) != exclude_download_id
+                && target.final_path.to_string_lossy().to_lowercase() == candidate_key
         })
     }
 
@@ -2379,7 +2493,15 @@ impl TabManager {
     /// exactly; implicit downloads always pick a case-insensitively unique path
     /// that no active download owns (ignoring this download's own retry).
     fn resolve_download_path(&self, info: &DownloadInfo) -> Option<(PathBuf, bool)> {
-        if self.download_preferences.ask_where_to_save() && !info.full_path.trim().is_empty() {
+        self.resolve_download_path_for_mode(info, self.download_preferences.ask_where_to_save())
+    }
+
+    fn resolve_download_path_for_mode(
+        &self,
+        info: &DownloadInfo,
+        save_as: bool,
+    ) -> Option<(PathBuf, bool)> {
+        if save_as && !info.full_path.trim().is_empty() {
             let chosen = info.full_path.trim();
             let path = PathBuf::from(chosen);
             if chosen.contains('\0') || !path.is_absolute() {
@@ -2420,13 +2542,61 @@ impl TabManager {
         }
     }
 
+    fn ensure_quarantine_ready(&self) -> Result<PathBuf, String> {
+        match &self.quarantine_failure {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(self.quarantine_root.clone()),
+        }
+    }
+
+    fn download_uses_save_as(&self, download_id: u32) -> bool {
+        self.download_save_as
+            .get(&download_id)
+            .copied()
+            .unwrap_or_else(|| self.download_preferences.ask_where_to_save())
+    }
+
+    fn block_unstarted_download(
+        &mut self,
+        download_id: u32,
+        mut info: DownloadInfo,
+        reason: String,
+        final_path: Option<PathBuf>,
+        quarantine_path: Option<PathBuf>,
+    ) {
+        tracing::error!("Blocking download {download_id}: {reason}");
+        self.parallel_downloads.remove(&download_id);
+        self.finalizing_downloads.remove(&download_id);
+        self.finalizing_paths.remove(&download_id);
+        self.pending_download_scans.remove(&download_id);
+        if let Some(callback) = self.download_callbacks.remove(&download_id) {
+            callback.cancel();
+        }
+        info.engine = DownloadEngine::Parallel;
+        if let Some(path) = final_path {
+            info.full_path = path.to_string_lossy().into_owned();
+        }
+        if let Some(path) = quarantine_path {
+            info.temp_path = path.to_string_lossy().into_owned();
+        }
+        info.state = DownloadState::Blocked;
+        info.current_speed = 0;
+        info.updated_at = Self::now_unix_secs();
+        self.record_download(info.clone(), None);
+        self.queue_download_notification(&info, DownloadNotificationKind::Blocked);
+    }
+
     /// Start a fresh native transfer. CEF has already resolved the destination
-    /// path; the actual bytes are fetched through parallel CEF URLRequests.
+    /// path; the actual bytes are fetched through parallel CEF URLRequests into
+    /// the app quarantine directory and only moved to their final destination
+    /// after a clean scan verdict.
     fn start_native_download(&mut self, mut info: DownloadInfo) {
         let download_id = info.id;
         self.cancel_native_requests(download_id);
         self.download_writer.cancel(download_id);
         self.finalizing_downloads.remove(&download_id);
+        self.finalizing_paths.remove(&download_id);
+        self.pending_download_scans.remove(&download_id);
         if self.is_bank_download(&info) && !self.bank_context_ready() {
             tracing::error!(
                 "Refusing to start Banking download {download_id}: Banking request context is not ready"
@@ -2443,23 +2613,67 @@ impl TabManager {
             self.queue_download_notification(&info, DownloadNotificationKind::Failed);
             return;
         }
-        let Some((final_path, allow_replace)) = self.resolve_download_path(&info) else {
-            tracing::error!(
-                "No usable download destination is available for download {download_id}"
-            );
-            self.parallel_downloads.remove(&download_id);
-            if let Some(callback) = self.download_callbacks.remove(&download_id) {
-                callback.cancel();
+        let existing_target = self.download_targets.get(&download_id).cloned();
+        let (final_path, allow_replace, quarantine_file) = if let Some(target) = existing_target {
+            match self.ensure_quarantine_ready() {
+                Ok(_) => (
+                    target.final_path.clone(),
+                    target.allow_replace,
+                    target.quarantine_path.clone(),
+                ),
+                Err(reason) => {
+                    self.block_unstarted_download(
+                        download_id,
+                        info,
+                        reason,
+                        Some(target.final_path),
+                        Some(target.quarantine_path),
+                    );
+                    return;
+                }
             }
-            info.engine = DownloadEngine::Parallel;
-            info.state = DownloadState::Interrupted;
-            info.current_speed = 0;
-            info.updated_at = Self::now_unix_secs();
-            self.record_download(info.clone(), None);
-            self.queue_download_notification(&info, DownloadNotificationKind::Failed);
-            return;
+        } else {
+            let save_as = self.download_uses_save_as(download_id);
+            let Some((final_path, allow_replace)) =
+                self.resolve_download_path_for_mode(&info, save_as)
+            else {
+                tracing::error!(
+                    "No usable download destination is available for download {download_id}"
+                );
+                self.parallel_downloads.remove(&download_id);
+                if let Some(callback) = self.download_callbacks.remove(&download_id) {
+                    callback.cancel();
+                }
+                info.engine = DownloadEngine::Parallel;
+                info.state = DownloadState::Interrupted;
+                info.current_speed = 0;
+                info.updated_at = Self::now_unix_secs();
+                self.record_download(info.clone(), None);
+                self.queue_download_notification(&info, DownloadNotificationKind::Failed);
+                return;
+            };
+            match self.ensure_quarantine_ready() {
+                Ok(root) => {
+                    let quarantine = download_scan::quarantine_path_for(
+                        &root,
+                        download_id,
+                        &info.suggested_name,
+                    );
+                    (final_path, allow_replace, quarantine)
+                }
+                Err(reason) => {
+                    self.block_unstarted_download(
+                        download_id,
+                        info,
+                        reason,
+                        Some(final_path),
+                        None,
+                    );
+                    return;
+                }
+            }
         };
-        let part_path = part_path_for_id(&final_path, download_id);
+        let part_path = part_path_for_id(&quarantine_file, download_id);
 
         info.engine = DownloadEngine::Parallel;
         info.full_path = final_path.to_string_lossy().to_string();
@@ -2481,9 +2695,12 @@ impl TabManager {
             context: None,
             request_url: display_url.clone(),
             display_url,
-            final_path,
+            final_path: quarantine_file.clone(),
             part_path,
-            allow_replace,
+            // The writer finalizes the part file inside quarantine; the final
+            // destination move happens only on the scan worker after a clean
+            // verdict using the target's `allow_replace` semantics.
+            allow_replace: true,
             total_bytes: 0,
             ranged: false,
             generation,
@@ -2494,6 +2711,14 @@ impl TabManager {
             started_at: info.started_at,
         };
         self.parallel_downloads.insert(info.id, runtime);
+        self.download_targets.insert(
+            download_id,
+            DownloadTarget {
+                final_path,
+                quarantine_path: quarantine_file,
+                allow_replace,
+            },
+        );
         self.superseded_cef_downloads.insert(info.id);
 
         let (download_id, _) = (info.id, info.url.clone());
@@ -3217,21 +3442,386 @@ impl TabManager {
     }
 
     /// All network segments arrived. Ask the writer to finalize the part file
-    /// and keep the row InProgress until the writer acknowledges the result;
-    /// only then may it become Completed or raise a notification.
+    /// inside quarantine and keep the row InProgress until the writer
+    /// acknowledges the result; only then may it enter Scanning.
     fn finish_native_download(&mut self, download_id: u32) {
         self.sync_native_download_info(download_id, false);
         self.cancel_native_requests(download_id);
-        if let Some(path) = self
+        let writer_target = self
             .parallel_downloads
             .remove(&download_id)
-            .map(|runtime| runtime.final_path)
-        {
-            self.finalizing_paths.insert(download_id, path);
+            .map(|runtime| runtime.final_path);
+        if let Some(writer_target) = writer_target {
+            let reserved = self
+                .download_targets
+                .get(&download_id)
+                .map(|target| target.final_path.clone())
+                .or_else(|| {
+                    self.downloads
+                        .iter()
+                        .find(|item| item.id == download_id)
+                        .map(|item| PathBuf::from(item.full_path.trim()))
+                        .filter(|path| path.is_absolute())
+                })
+                .unwrap_or(writer_target);
+            self.finalizing_paths.insert(download_id, reserved);
         }
         self.finalizing_downloads.insert(download_id);
         self.download_writer.flush(download_id);
         self.download_writer.finish(download_id);
+    }
+
+    /// Intercept a CEF-managed completion before it can become Completed: the
+    /// row enters Scanning (or stays InProgress for source-at-final Save-As until
+    /// the worker confirms the quarantine move) and the background worker
+    /// performs the scan/verdict.
+    fn handle_cef_completed_download(&mut self, mut info: DownloadInfo) {
+        let download_id = info.id;
+        let (target, source_at_final) =
+            if let Some(target) = self.download_targets.get(&download_id).cloned() {
+                (target, false)
+            } else {
+                let save_as = self.download_uses_save_as(download_id);
+                let explicit_save_as = save_as && !info.full_path.trim().is_empty();
+                let resolved = if explicit_save_as {
+                    let chosen = info.full_path.trim();
+                    let path = PathBuf::from(chosen);
+                    if chosen.contains('\0') || !path.is_absolute() {
+                        None
+                    } else {
+                        Some((path, true))
+                    }
+                } else {
+                    self.resolve_download_path_for_mode(&info, save_as)
+                };
+                let Some((final_path, allow_replace)) = resolved else {
+                    self.record_blocked_cef_completion(
+                        info,
+                        "no usable final download destination is available".to_string(),
+                    );
+                    return;
+                };
+                let root = match self.ensure_quarantine_ready() {
+                    Ok(root) => root,
+                    Err(reason) => {
+                        self.record_blocked_cef_completion(info, reason);
+                        return;
+                    }
+                };
+                let quarantine_path =
+                    download_scan::quarantine_path_for(&root, download_id, &info.suggested_name);
+                let target = DownloadTarget {
+                    final_path,
+                    quarantine_path,
+                    allow_replace,
+                };
+                self.download_targets.insert(download_id, target.clone());
+                (target, explicit_save_as)
+            };
+
+        info.full_path = target.final_path.to_string_lossy().into_owned();
+        info.temp_path = target.quarantine_path.to_string_lossy().into_owned();
+        info.state = if source_at_final {
+            DownloadState::InProgress
+        } else {
+            DownloadState::Scanning
+        };
+        info.current_speed = 0;
+        info.percent_complete = 100;
+        if info.total_bytes > 0 {
+            info.received_bytes = info.total_bytes;
+        }
+        info.updated_at = Self::now_unix_secs();
+        self.download_callbacks.remove(&download_id);
+        if !self.record_download(info.clone(), None) {
+            self.download_targets.remove(&download_id);
+            if source_at_final {
+                self.download_scan_worker
+                    .cleanup_paths(vec![target.final_path, target.quarantine_path]);
+            }
+            return;
+        }
+        self.submit_download_scan(download_id, &target, source_at_final);
+    }
+
+    fn record_blocked_cef_completion(&mut self, mut info: DownloadInfo, reason: String) {
+        tracing::error!("Blocking completed CEF download {}: {reason}", info.id);
+        let download_id = info.id;
+        let mut cleanup_paths = Vec::new();
+        if let Some(target) = self.download_targets.remove(&download_id) {
+            cleanup_paths.push(target.final_path);
+            cleanup_paths.push(target.quarantine_path);
+        }
+        if let Some(pending) = self.pending_download_scans.remove(&download_id) {
+            pending.cancel_token.store(true, Ordering::SeqCst);
+            cleanup_paths.push(pending.quarantine_path);
+            cleanup_paths.push(pending.final_path);
+        }
+        let cef_path = info.full_path.trim().to_string();
+        let cef_path_buf = PathBuf::from(&cef_path);
+        if !cef_path.is_empty() && cef_path_buf.is_absolute() {
+            cleanup_paths.push(cef_path_buf.clone());
+        }
+        self.download_callbacks.remove(&download_id);
+        self.finalizing_downloads.remove(&download_id);
+        self.finalizing_paths.remove(&download_id);
+        info.state = DownloadState::Blocked;
+        info.current_speed = 0;
+        info.updated_at = Self::now_unix_secs();
+        if self.record_download(info.clone(), None) {
+            self.queue_download_notification(&info, DownloadNotificationKind::Blocked);
+        }
+        self.download_save_as.remove(&download_id);
+        self.superseded_cef_downloads.insert(download_id);
+        if cef_path_buf.is_absolute() && !cef_path.is_empty() {
+            self.blocked_cef_download_paths
+                .insert(download_id, cef_path_buf);
+        }
+        self.download_scan_worker.cleanup_paths(cleanup_paths);
+    }
+
+    fn submit_download_scan(
+        &mut self,
+        download_id: u32,
+        target: &DownloadTarget,
+        source_at_final: bool,
+    ) -> bool {
+        let generation = self.next_scan_generation;
+        self.next_scan_generation = self.next_scan_generation.wrapping_add(1);
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let job = ScanJob {
+            download_id,
+            generation,
+            quarantine_path: target.quarantine_path.clone(),
+            final_path: target.final_path.clone(),
+            allow_replace: target.allow_replace,
+            source_at_final,
+            cancel_token: Arc::clone(&cancel_token),
+            policy: self.download_scan_policy.clone(),
+        };
+        self.pending_download_scans.insert(
+            download_id,
+            PendingDownloadScan {
+                generation,
+                final_path: target.final_path.clone(),
+                quarantine_path: target.quarantine_path.clone(),
+                allow_replace: target.allow_replace,
+                cancel_token,
+            },
+        );
+        if let Err(error) = self.download_scan_worker.submit(job) {
+            tracing::error!("Download scan worker unavailable for {download_id}: {error}");
+            self.pending_download_scans.remove(&download_id);
+            self.finalizing_downloads.remove(&download_id);
+            self.finalizing_paths.remove(&download_id);
+            self.download_targets.remove(&download_id);
+            if source_at_final {
+                self.download_scan_worker.cleanup_paths(vec![
+                    target.final_path.clone(),
+                    target.quarantine_path.clone(),
+                ]);
+            }
+            self.mark_download_blocked(download_id, format!("scan worker unavailable: {error}"));
+            return false;
+        }
+        true
+    }
+
+    fn mark_download_blocked(&mut self, download_id: u32, reason: String) {
+        tracing::warn!("Download {download_id} blocked: {reason}");
+        self.download_save_as.remove(&download_id);
+        let snapshot = self
+            .downloads
+            .iter_mut()
+            .find(|item| item.id == download_id)
+            .map(|info| {
+                info.state = DownloadState::Blocked;
+                info.current_speed = 0;
+                info.updated_at = Self::now_unix_secs();
+                info.clone()
+            });
+        if let Some(snapshot) = snapshot {
+            self.persist_download(snapshot.clone());
+            self.forget_download_context(download_id);
+            self.queue_download_notification(&snapshot, DownloadNotificationKind::Blocked);
+        }
+    }
+
+    fn apply_download_scan_quarantined(&mut self, download_id: u32, generation: u64) -> bool {
+        let Some(pending) = self.pending_download_scans.get(&download_id).cloned() else {
+            return false;
+        };
+        if pending.generation != generation {
+            return false;
+        }
+        let snapshot = self
+            .downloads
+            .iter_mut()
+            .find(|item| item.id == download_id)
+            .map(|info| {
+                info.state = DownloadState::Scanning;
+                info.full_path = pending.final_path.to_string_lossy().into_owned();
+                info.temp_path = pending.quarantine_path.to_string_lossy().into_owned();
+                info.percent_complete = 100;
+                if info.total_bytes > 0 {
+                    info.received_bytes = info.total_bytes;
+                }
+                info.current_speed = 0;
+                info.updated_at = Self::now_unix_secs();
+                info.clone()
+            });
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        self.persist_download(snapshot);
+        true
+    }
+
+    /// Resolve one writer finalize acknowledgement on the UI tick: a failed
+    /// finalize demotes to Interrupted + Failed; a successful one enters
+    /// Scanning and queues the asynchronous scan job (never Completed yet).
+    fn complete_writer_finalize(&mut self, download_id: u32, ok: bool) -> bool {
+        self.finalizing_downloads.remove(&download_id);
+        if !ok {
+            self.finalizing_paths.remove(&download_id);
+            self.download_targets.remove(&download_id);
+            let snapshot = self
+                .downloads
+                .iter_mut()
+                .find(|item| item.id == download_id)
+                .filter(|info| info.state == DownloadState::InProgress)
+                .map(|info| {
+                    info.state = DownloadState::Interrupted;
+                    info.current_speed = 0;
+                    info.updated_at = Self::now_unix_secs();
+                    info.clone()
+                });
+            if let Some(snapshot) = snapshot {
+                tracing::error!(
+                    "Native download {download_id} could not be finalized; marking interrupted"
+                );
+                self.persist_download(snapshot.clone());
+                self.forget_download_context(download_id);
+                self.queue_download_notification(&snapshot, DownloadNotificationKind::Failed);
+                return true;
+            }
+            return false;
+        }
+        let target = self
+            .download_targets
+            .get(&download_id)
+            .cloned()
+            .or_else(|| {
+                let row = self.downloads.iter().find(|item| item.id == download_id)?;
+                let final_path = PathBuf::from(row.full_path.trim());
+                let quarantine_path = PathBuf::from(row.temp_path.trim());
+                if final_path.is_absolute() && quarantine_path.is_absolute() {
+                    Some(DownloadTarget {
+                        final_path,
+                        quarantine_path,
+                        allow_replace: false,
+                    })
+                } else {
+                    None
+                }
+            });
+        let Some(target) = target else {
+            self.finalizing_paths.remove(&download_id);
+            return false;
+        };
+        let snapshot = self
+            .downloads
+            .iter_mut()
+            .find(|item| item.id == download_id)
+            .filter(|info| info.state == DownloadState::InProgress)
+            .map(|info| {
+                info.state = DownloadState::Scanning;
+                info.full_path = target.final_path.to_string_lossy().into_owned();
+                info.temp_path = target.quarantine_path.to_string_lossy().into_owned();
+                info.percent_complete = 100;
+                if info.total_bytes > 0 {
+                    info.received_bytes = info.total_bytes;
+                }
+                info.current_speed = 0;
+                info.updated_at = Self::now_unix_secs();
+                info.clone()
+            });
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        self.persist_download(snapshot);
+        self.submit_download_scan(download_id, &target, false);
+        true
+    }
+
+    fn apply_download_scan_completed(
+        &mut self,
+        download_id: u32,
+        generation: u64,
+        outcome: DownloadScanOutcome,
+    ) -> bool {
+        let Some(pending) = self.pending_download_scans.get(&download_id).cloned() else {
+            return false;
+        };
+        if pending.generation != generation {
+            tracing::debug!(
+                "Ignoring stale download scan verdict for {download_id} generation {generation}"
+            );
+            return false;
+        }
+        self.pending_download_scans.remove(&download_id);
+        self.finalizing_downloads.remove(&download_id);
+        self.finalizing_paths.remove(&download_id);
+        self.download_targets.remove(&download_id);
+        self.download_save_as.remove(&download_id);
+        let quarantine_text = pending.quarantine_path.to_string_lossy().into_owned();
+        let snapshot = self
+            .downloads
+            .iter_mut()
+            .find(|item| item.id == download_id)
+            .map(|info| {
+                match &outcome {
+                    DownloadScanOutcome::Allowed => {
+                        info.state = DownloadState::Completed;
+                        info.percent_complete = 100;
+                        if info.total_bytes > 0 {
+                            info.received_bytes = info.total_bytes;
+                        }
+                        info.temp_path = String::new();
+                    }
+                    DownloadScanOutcome::Blocked { reason } => {
+                        info.state = DownloadState::Blocked;
+                        info.temp_path = quarantine_text.clone();
+                        info.percent_complete = 100;
+                        if info.total_bytes > 0 {
+                            info.received_bytes = info.total_bytes;
+                        }
+                        tracing::warn!("Download {download_id} blocked: {reason}");
+                    }
+                    DownloadScanOutcome::FinalizeFailed { reason } => {
+                        info.state = DownloadState::Interrupted;
+                        info.temp_path = quarantine_text.clone();
+                        tracing::error!(
+                            "Clean download {download_id} could not be finalized; marking interrupted: {reason}"
+                        );
+                    }
+                }
+                info.current_speed = 0;
+                info.updated_at = Self::now_unix_secs();
+                info.clone()
+            });
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        self.persist_download(snapshot.clone());
+        self.forget_download_context(download_id);
+        let kind = match outcome {
+            DownloadScanOutcome::Allowed => DownloadNotificationKind::Completed,
+            DownloadScanOutcome::Blocked { .. } => DownloadNotificationKind::Blocked,
+            DownloadScanOutcome::FinalizeFailed { .. } => DownloadNotificationKind::Failed,
+        };
+        self.queue_download_notification(&snapshot, kind);
+        true
     }
 
     fn cancel_native_download(&mut self, download_id: u32) {
@@ -3244,9 +3834,38 @@ impl TabManager {
         self.forget_download_context(download_id);
     }
 
-    /// Cancel live transfers and let the writer flush queued bytes before exit.
+    /// Cancel live transfers, stop the scan worker before it can move any
+    /// scanning file to its final destination, and let the writer flush queued
+    /// bytes before exit. Files stay in quarantine; rows that were scanning are
+    /// normalized to Blocked (startup also normalizes stale persisted rows).
     pub fn shutdown_downloads(&mut self) {
         self.cancel_bank_downloads_for_cleanup();
+        self.download_scan_worker.shutdown();
+        let scanning_ids: Vec<u32> = self.pending_download_scans.keys().copied().collect();
+        for download_id in scanning_ids {
+            self.pending_download_scans.remove(&download_id);
+            self.finalizing_downloads.remove(&download_id);
+            self.finalizing_paths.remove(&download_id);
+            self.download_targets.remove(&download_id);
+            let snapshot = self
+                .downloads
+                .iter_mut()
+                .find(|item| item.id == download_id)
+                .map(|info| {
+                    if matches!(
+                        info.state,
+                        DownloadState::Scanning | DownloadState::InProgress
+                    ) {
+                        info.state = DownloadState::Blocked;
+                        info.current_speed = 0;
+                        info.updated_at = Self::now_unix_secs();
+                    }
+                    info.clone()
+                });
+            if let Some(snapshot) = snapshot {
+                self.persist_download(snapshot);
+            }
+        }
         let ids: Vec<u32> = self.parallel_downloads.keys().copied().collect();
         for download_id in ids {
             self.cancel_native_requests(download_id);
@@ -5623,7 +6242,7 @@ impl TabManager {
         match event {
             BrowserEvent::DownloadBefore {
                 tab_id,
-                info,
+                mut info,
                 suggested_name,
                 ask_where_to_save,
                 directory,
@@ -5631,6 +6250,9 @@ impl TabManager {
                 callback,
             } => {
                 self.pending_navigation_checks.remove(&tab_id);
+                // Capture the Save-As mode at download start so later
+                // preference changes cannot misroute an in-flight completion.
+                self.download_save_as.insert(info.id, ask_where_to_save);
                 if !info.is_finished() {
                     // Capture the originating bucket at emit time before the
                     // source tab can close or rehome.
@@ -5640,11 +6262,14 @@ impl TabManager {
                 let show_dialog = i32::from(ask_where_to_save);
                 if ask_where_to_save {
                     // The native Save-As dialog chooses the destination and
-                    // confirms overwrite itself.
+                    // confirms overwrite itself. That chosen path stays the
+                    // intended final destination; completion is moved into
+                    // quarantine by the scan worker if CEF wrote directly there.
                     self.record_download(info, None);
                     callback.cont(None, 1);
                     return;
                 }
+                let download_id = info.id;
                 let directory = PathBuf::from(directory);
                 let path = if directory.as_os_str().is_empty() || !directory.is_absolute() {
                     None
@@ -5658,7 +6283,7 @@ impl TabManager {
                         .unwrap_or_else(|| "download".to_string());
                     Some(self.unique_download_path_for(&directory, &target_name, None))
                 };
-                let Some(path) = path else {
+                let Some(final_path) = path else {
                     tracing::error!(
                         "No usable download directory for tab {tab_id}; letting CEF derive destination"
                     );
@@ -5666,8 +6291,51 @@ impl TabManager {
                     callback.cont(None, show_dialog);
                     return;
                 };
-                let path_text = path.to_string_lossy().to_string();
-                let cef_path = CefString::from(path_text.as_str());
+                let quarantine_root = match self.ensure_quarantine_ready() {
+                    Ok(root) => root,
+                    Err(reason) => {
+                        tracing::error!("Blocking download {download_id}: {reason}");
+                        // Never hand CEF the rejected quarantine path (which may
+                        // be a symlink or non-directory). Supersede all updates
+                        // and give CEF a safe system-temp sink that async
+                        // cleanup deletes if it continues writing.
+                        let safe_sink =
+                            download_scan::blocked_download_sink_path(download_id, &suggested_name);
+                        let safe_sink_text = safe_sink.to_string_lossy().to_string();
+                        self.superseded_cef_downloads.insert(download_id);
+                        self.block_unstarted_download(
+                            download_id,
+                            info,
+                            reason,
+                            Some(final_path),
+                            None,
+                        );
+                        self.blocked_cef_download_paths
+                            .insert(download_id, safe_sink.clone());
+                        self.download_scan_worker.cleanup_paths(vec![safe_sink]);
+                        let cef_attempt = CefString::from(safe_sink_text.as_str());
+                        callback.cont(Some(&cef_attempt), show_dialog);
+                        return;
+                    }
+                };
+                let quarantine_path = download_scan::quarantine_path_for(
+                    &quarantine_root,
+                    download_id,
+                    &suggested_name,
+                );
+                let final_text = final_path.to_string_lossy().to_string();
+                let quarantine_text = quarantine_path.to_string_lossy().to_string();
+                info.full_path = final_text;
+                info.temp_path = quarantine_text.clone();
+                self.download_targets.insert(
+                    download_id,
+                    DownloadTarget {
+                        final_path,
+                        quarantine_path,
+                        allow_replace: false,
+                    },
+                );
+                let cef_path = CefString::from(quarantine_text.as_str());
                 self.record_download(info, None);
                 callback.cont(Some(&cef_path), show_dialog);
             }
@@ -5684,6 +6352,32 @@ impl TabManager {
                         if !existing.suggested_name.trim().is_empty() {
                             info.suggested_name = existing.suggested_name.clone();
                         }
+                    }
+                }
+                if info.engine == DownloadEngine::Cef
+                    && self.superseded_cef_downloads.contains(&info.id)
+                {
+                    if let Some(sink) = self.blocked_cef_download_paths.get(&info.id).cloned() {
+                        let mut paths = vec![sink];
+                        let reported = info.full_path.trim();
+                        if !reported.is_empty() {
+                            let path = PathBuf::from(reported);
+                            if path.is_absolute() {
+                                paths.push(path);
+                            }
+                        }
+                        self.download_scan_worker.cleanup_paths(paths);
+                    }
+                    return;
+                }
+                if info.engine == DownloadEngine::Cef && info.state == DownloadState::Completed {
+                    self.handle_cef_completed_download(info);
+                    return;
+                }
+                if info.engine == DownloadEngine::Cef {
+                    if let Some(target) = self.download_targets.get(&info.id).cloned() {
+                        info.full_path = target.final_path.to_string_lossy().into_owned();
+                        info.temp_path = target.quarantine_path.to_string_lossy().into_owned();
                     }
                 }
                 let should_take_over = info.engine == DownloadEngine::Cef
@@ -5705,6 +6399,19 @@ impl TabManager {
                     );
                     self.takeover_cef_download(info, callback);
                 }
+            }
+            BrowserEvent::DownloadScanQuarantined {
+                download_id,
+                generation,
+            } => {
+                self.apply_download_scan_quarantined(download_id, generation);
+            }
+            BrowserEvent::DownloadScanCompleted {
+                download_id,
+                generation,
+                outcome,
+            } => {
+                self.apply_download_scan_completed(download_id, generation, outcome);
             }
             BrowserEvent::ParallelDownload(event) => self.handle_parallel_event(event),
             BrowserEvent::MediaAccessPermissionRequested {
@@ -7911,7 +8618,9 @@ impl TabManager {
                 self.request_history_refresh();
             }
             UiAction::PauseDownload { download_id } => {
-                if self.finalizing_downloads.contains(&download_id) {
+                if self.finalizing_downloads.contains(&download_id)
+                    || self.pending_download_scans.contains_key(&download_id)
+                {
                     return;
                 }
                 if self.parallel_downloads.contains_key(&download_id) {
@@ -7924,7 +8633,9 @@ impl TabManager {
                 }
             }
             UiAction::ResumeDownload { download_id } => {
-                if self.finalizing_downloads.contains(&download_id) {
+                if self.finalizing_downloads.contains(&download_id)
+                    || self.pending_download_scans.contains_key(&download_id)
+                {
                     return;
                 }
                 if self.parallel_downloads.contains_key(&download_id) {
@@ -7937,7 +8648,9 @@ impl TabManager {
                 }
             }
             UiAction::CancelDownload { download_id } => {
-                if self.finalizing_downloads.contains(&download_id) {
+                if self.finalizing_downloads.contains(&download_id)
+                    || self.pending_download_scans.contains_key(&download_id)
+                {
                     return;
                 }
                 if self.parallel_downloads.contains_key(&download_id) {
@@ -7957,7 +8670,12 @@ impl TabManager {
                 self.cancel_native_requests(download_id);
                 self.download_writer.cancel(download_id);
                 self.parallel_downloads.remove(&download_id);
+                self.finalizing_downloads.remove(&download_id);
                 self.finalizing_paths.remove(&download_id);
+                self.pending_download_scans.remove(&download_id);
+                self.download_targets.remove(&download_id);
+                self.download_save_as.remove(&download_id);
+                self.blocked_cef_download_paths.remove(&download_id);
                 self.forget_download_context(download_id);
                 let private = self.is_private_download_id(download_id);
                 let bank = self.is_bank_download_id(download_id);
@@ -8010,7 +8728,12 @@ impl TabManager {
                     self.cancel_native_requests(*id);
                     self.download_writer.cancel(*id);
                     self.parallel_downloads.remove(id);
+                    self.finalizing_downloads.remove(id);
                     self.finalizing_paths.remove(id);
+                    self.pending_download_scans.remove(id);
+                    self.download_targets.remove(id);
+                    self.download_save_as.remove(id);
+                    self.blocked_cef_download_paths.remove(id);
                     self.forget_download_context(*id);
                     if let Some(callback) = self.download_callbacks.remove(id) {
                         callback.cancel();
@@ -8025,9 +8748,15 @@ impl TabManager {
                 }
             }
             UiAction::RetryDownload { download_id } => {
-                if self.finalizing_downloads.contains(&download_id) {
+                if self.finalizing_downloads.contains(&download_id)
+                    || self.pending_download_scans.contains_key(&download_id)
+                {
                     return;
                 }
+                self.pending_download_scans.remove(&download_id);
+                self.finalizing_paths.remove(&download_id);
+                self.download_targets.remove(&download_id);
+                self.finalizing_downloads.remove(&download_id);
                 let private = self.is_private_download_id(download_id);
                 let bank = self.is_bank_download_id(download_id);
                 if private {
@@ -8294,52 +9023,12 @@ impl TabManager {
         }
         self.retry_blank_initial_navigations(now);
 
-        // Finalization is asynchronous in the download writer. A row becomes
-        // Completed (and raises its notification) only after the writer confirms
-        // the rename/hard-link succeeded; a failure becomes Interrupted + Failed.
+        // Writer finalization is asynchronous. A successful quarantine
+        // finalize enters Scanning and queues the scan worker; a failed writer
+        // finalize becomes Interrupted + Failed as before.
         for (download_id, ok) in self.download_writer.take_finalized() {
-            self.finalizing_downloads.remove(&download_id);
-            self.finalizing_paths.remove(&download_id);
-            let snapshot = self
-                .downloads
-                .iter_mut()
-                .find(|item| item.id == download_id)
-                .filter(|info| info.state == DownloadState::InProgress)
-                .map(|info| {
-                    info.state = if ok {
-                        DownloadState::Completed
-                    } else {
-                        DownloadState::Interrupted
-                    };
-                    if ok {
-                        info.received_bytes = if info.total_bytes > 0 {
-                            info.total_bytes
-                        } else {
-                            info.received_bytes
-                        };
-                        info.percent_complete = 100;
-                    }
-                    info.current_speed = 0;
-                    info.updated_at = Self::now_unix_secs();
-                    info.clone()
-                });
-            if let Some(snapshot) = snapshot {
-                if !ok {
-                    tracing::error!(
-                        "Native download {download_id} could not be finalized; marking interrupted"
-                    );
-                }
+            if self.complete_writer_finalize(download_id, ok) {
                 changed = true;
-                self.persist_download(snapshot.clone());
-                self.forget_download_context(download_id);
-                self.queue_download_notification(
-                    &snapshot,
-                    if ok {
-                        DownloadNotificationKind::Completed
-                    } else {
-                        DownloadNotificationKind::Failed
-                    },
-                );
             }
         }
 
