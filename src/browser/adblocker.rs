@@ -634,7 +634,7 @@ wrap_request_handler! {
             target_disposition: WindowOpenDisposition,
             _user_gesture: i32,
         ) -> i32 {
-            let target_url = target_url.map(|url| url.to_string());
+            let target_url = target_url.map(crate::browser::client::cef_string_to_string);
             route_open_urlfrom_tab_request(
                 self.tab_id,
                 self.generation,
@@ -686,6 +686,15 @@ impl TabRequestHandler {
                         generation: self.generation,
                     });
                     return 1;
+                }
+                if crate::browser::chrome_pages::is_supported_chrome_url(url) {
+                    let _ = self
+                        .event_sender
+                        .send(BrowserEvent::ChromePageNavigationStarted {
+                            tab_id: self.tab_id,
+                            url: url.to_string(),
+                            generation: self.generation,
+                        });
                 }
             }
         }
@@ -759,19 +768,24 @@ impl TabRequestHandler {
 }
 
 #[cfg(test)]
-fn request_handler_bank_flag_recorder() -> &'static Mutex<Vec<(u64, bool)>> {
-    static RECORDER: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+fn request_handler_bank_flag_recorder() -> &'static Mutex<Vec<(u64, u64, bool)>> {
+    static RECORDER: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
     &RECORDER
 }
 
 #[cfg(test)]
 pub(crate) fn take_created_request_handler_bank_flag(tab_id: u64) -> Option<bool> {
+    take_created_request_handler_wiring(tab_id).map(|(_, _, is_bank)| is_bank)
+}
+
+#[cfg(test)]
+pub(crate) fn take_created_request_handler_wiring(tab_id: u64) -> Option<(u64, u64, bool)> {
     let mut recorder = match request_handler_bank_flag_recorder().lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let index = recorder.iter().rposition(|(id, _)| *id == tab_id)?;
-    Some(recorder.remove(index).1)
+    let index = recorder.iter().rposition(|(id, _, _)| *id == tab_id)?;
+    Some(recorder.remove(index))
 }
 
 pub fn create_tab_request_handler(
@@ -790,7 +804,7 @@ pub fn create_tab_request_handler(
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        recorder.push((tab_id, is_bank));
+        recorder.push((tab_id, generation, is_bank));
     }
     let res_handler = TabResourceRequestHandler::new(
         tab_id,

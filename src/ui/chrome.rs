@@ -4868,7 +4868,10 @@ impl ChromeRenderer {
         let screen = ctx.viewport_rect();
         let url_text = sanitize_interstitial_field(&interstitial.url, 180);
         let source_text = sanitize_interstitial_field(&interstitial.source, 120);
-        let reason_text = sanitize_interstitial_field(&interstitial.reason, 220);
+        let reason_text = sanitize_interstitial_field(
+            &interstitial.reason,
+            crate::browser::chrome_pages::INTERSTITIAL_REASON_RENDER_LIMIT,
+        );
         let (title, intro, url_heading, action_label) = match interstitial.kind {
             InterstitialKind::MaliciousSite => (
                 "Dangerous site blocked",
@@ -5002,8 +5005,19 @@ impl ChromeRenderer {
                     .rect
                     .expand(8.0);
             });
-        let _ = card_rect;
-        if back_clicked {
+        let chrome_explanation = matches!(
+            interstitial.kind,
+            InterstitialKind::UnsupportedChromePage | InterstitialKind::ChromePageLoadFailed
+        );
+        let outside_click = chrome_explanation
+            && ctx.input(|i| {
+                command_palette_click_outside(
+                    card_rect,
+                    i.pointer.latest_pos(),
+                    i.pointer.primary_clicked(),
+                )
+            });
+        if back_clicked || outside_click {
             actions.push(UiAction::DismissInterstitial { tab_id });
         }
     }
@@ -10657,13 +10671,19 @@ pub fn command_palette_items(
     preferences: &BrowserPreferences,
 ) -> Vec<CommandPaletteItem> {
     use egui_material_icons::icons::{
-        ICON_ACCOUNT_BALANCE, ICON_ADD, ICON_BEDTIME, ICON_BOOKMARK_ADD, ICON_BOOKMARK_MANAGER,
-        ICON_DOWNLOAD, ICON_HISTORY, ICON_MENU, ICON_OPEN_IN_NEW, ICON_PRINT, ICON_PUSH_PIN,
-        ICON_SETTINGS, ICON_TAB, ICON_TERMINAL, ICON_UPLOAD, ICON_VISIBILITY_OFF,
+        ICON_ACCESSIBILITY, ICON_ACCOUNT_BALANCE, ICON_ADD, ICON_BEDTIME, ICON_BOOKMARK_ADD,
+        ICON_BOOKMARK_MANAGER, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_ENGINEERING, ICON_HISTORY,
+        ICON_INFO, ICON_LAN, ICON_LICENSE, ICON_MEMORY, ICON_MENU, ICON_MONITOR, ICON_OPEN_IN_NEW,
+        ICON_PRINT, ICON_PUSH_PIN, ICON_QUERY_STATS, ICON_SCIENCE, ICON_SETTINGS, ICON_STORAGE,
+        ICON_TAB, ICON_TERMINAL, ICON_TIMELINE, ICON_UPLOAD, ICON_VISIBILITY_OFF, ICON_WEB,
+        ICON_WIFI,
     };
 
     let trimmed = query.trim();
     let mut items = Vec::new();
+    let active_tab_in_bank = active_tab_id
+        .and_then(|tab_id| tabs.iter().find(|tab| tab.id == tab_id))
+        .is_some_and(|tab| Workspace::is_bank_id(tab.workspace_id));
 
     let tab_item = |tab: &TabInfo| {
         let label = if tab.title.is_empty() {
@@ -10747,10 +10767,30 @@ pub fn command_palette_items(
         subtitle: "Save all visited pages with Unix and UTC timestamps".to_string(),
         action: CommandAction::ExportHistory,
     };
+    let chrome_page_icon = |page: &ChromePage| -> egui_material_icons::MaterialIcon {
+        match page.url {
+            "chrome://version/" => ICON_INFO,
+            "chrome://gpu/" => ICON_MEMORY,
+            "chrome://net-internals/" => ICON_LAN,
+            "chrome://net-export/" => ICON_DOWNLOAD,
+            "chrome://webrtc-internals/" => ICON_WIFI,
+            "chrome://media-internals/" => ICON_SCIENCE,
+            "chrome://histograms/" => ICON_QUERY_STATS,
+            "chrome://tracing/" => ICON_TIMELINE,
+            "chrome://accessibility/" => ICON_ACCESSIBILITY,
+            "chrome://serviceworker-internals/" => ICON_ENGINEERING,
+            "chrome://indexeddb-internals/" => ICON_STORAGE,
+            "chrome://blob-internals/" => ICON_DATA_OBJECT,
+            "chrome://system/" => ICON_MONITOR,
+            "chrome://license/" => ICON_LICENSE,
+            "chrome://webui-hosts/" => ICON_WEB,
+            _ => ICON_SETTINGS,
+        }
+    };
     let chrome_page_item = |page: &ChromePage| CommandPaletteItem {
-        icon: ICON_SETTINGS.into(),
+        icon: chrome_page_icon(page).into(),
         label: page.label.to_string(),
-        subtitle: format!("{} · {}", page.description, page.url),
+        subtitle: format!("{} · {}", page.url, page.description),
         action: CommandAction::OpenChromePage {
             url: page.url.to_string(),
         },
@@ -10818,7 +10858,9 @@ pub fn command_palette_items(
                 .to_string(),
             action: CommandAction::NewBankingWorkspace,
         });
-        items.extend(SUPPORTED_CHROME_PAGES.iter().map(chrome_page_item));
+        if !active_tab_in_bank {
+            items.extend(SUPPORTED_CHROME_PAGES.iter().map(chrome_page_item));
+        }
         return items;
     }
 
@@ -10951,12 +10993,14 @@ pub fn command_palette_items(
         });
     }
 
-    for page in SUPPORTED_CHROME_PAGES {
-        if page.label.to_lowercase().contains(&needle)
-            || page.url.to_lowercase().contains(&needle)
-            || page.description.to_lowercase().contains(&needle)
-        {
-            items.push(chrome_page_item(page));
+    if !active_tab_in_bank {
+        for page in SUPPORTED_CHROME_PAGES {
+            if page.label.to_lowercase().contains(&needle)
+                || page.url.to_lowercase().contains(&needle)
+                || page.description.to_lowercase().contains(&needle)
+            {
+                items.push(chrome_page_item(page));
+            }
         }
     }
 
@@ -11190,10 +11234,17 @@ pub fn format_history_time(last_visited: u64, now: u64) -> String {
 }
 
 /// Normalize a bookmark URL without silently turning plain text into a search.
-/// Only web/file documents may be stored; script-bearing schemes are rejected.
+/// Only web/file documents and supported `chrome://` pages may be stored;
+/// script-bearing and unsupported chrome schemes are rejected.
 pub fn normalize_bookmark_url(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
+        return None;
+    }
+    if crate::browser::chrome_pages::is_supported_chrome_url(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if crate::browser::chrome_pages::is_unsupported_chrome_url(trimmed) {
         return None;
     }
     if let Ok(parsed) = url::Url::parse(trimmed) {

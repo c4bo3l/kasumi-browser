@@ -22,8 +22,8 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 ### Verification
 
 - `cargo fmt --all -- --check` — clean.
-- `cargo test --lib --offline settings_access` — **25 passed, 0 failed** source-level suite covering allowlist/classification/explanation helpers/no-profile module purity, CEF request-handler and load-handler seams, TabManager interception/history/restore/private/generation/load-failure behavior, palette listing/filtering/actions, omnibox resolution, and interstitial copy per kind.
-- `cargo test --all-targets --offline` — **800 lib tests and 40 bundle tests passed, 0 failed**, including `chrome_settings_docs_and_roadmap_couple_to_release`.
+- `cargo test --lib --offline settings_access` — **42 passed, 0 failed** source-level suite covering allowlist/classification/explanation helpers/no-profile module purity, CEF request-handler/load-handler/popup seams, Banking isolation, TabManager interception/history/restore/private/generation/load-failure/pending-target behavior, palette listing/filtering/actions, omnibox resolution, bookmark normalization, and interstitial copy/outside-click per kind.
+- `cargo test --all-targets --offline` — **817 lib tests and 40 bundle tests passed, 0 failed**, including `chrome_settings_docs_and_roadmap_couple_to_release`.
 - Manual live-CEF checks remain explicitly unrun/owner-required in [docs/verification/chrome-settings-runtime-check.md](docs/verification/chrome-settings-runtime-check.md); automated settings-access tests are source-level evidence only and no PASS claim is recorded for live runtime behavior. Epic [#35](https://github.com/c4bo3l/kasumi-browser/issues/35) completion gate remains open.
 
 ---

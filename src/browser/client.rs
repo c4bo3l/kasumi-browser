@@ -248,6 +248,15 @@ pub(crate) fn console_source_matches_main(main_frame_url: &str, source_url: &str
     !main.is_empty() && main == source
 }
 
+/// Convert a CEF UTF-16 string to an owned Rust string without calling into
+/// libcef string helpers so borrowed strings in handler seams/tests are safe.
+pub(crate) fn cef_string_to_string(value: &CefString) -> String {
+    value
+        .as_slice()
+        .map(String::from_utf16_lossy)
+        .unwrap_or_default()
+}
+
 /// Truncate a string to at most `max_bytes` UTF-8 bytes on a char boundary.
 pub(crate) fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
@@ -277,15 +286,15 @@ pub(crate) fn validate_popup_url(url: &str) -> Option<String> {
     }
 }
 
-/// Popup routing allows ordinary web URLs plus unsupported `chrome://` targets
-/// so TabManager can open a tab carrying the native explanation without ever
-/// sending the URL to CEF as a page load.
+/// Popup routing allows ordinary web URLs plus any `chrome://` target so
+/// TabManager can open supported chrome pages through the normal tab spawn path
+/// and unsupported ones as explanation tabs without letting CEF inherit a popup.
 pub(crate) fn validate_popup_route_url(url: &str) -> Option<String> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\0') {
         return None;
     }
-    if crate::browser::chrome_pages::is_unsupported_chrome_url(trimmed) {
+    if crate::browser::chrome_pages::is_chrome_url(trimmed) {
         return Some(trimmed.to_string());
     }
     validate_popup_url(trimmed)
@@ -680,7 +689,7 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
             if let Some(url) = target_url {
-                let Some(url_str) = validate_popup_route_url(&url.to_string()) else {
+                let Some(url_str) = validate_popup_route_url(&cef_string_to_string(url)) else {
                     tracing::warn!(
                         "Blocked popup for tab {} with disallowed target scheme",
                         self.tab_id
@@ -1178,20 +1187,27 @@ wrap_load_handler! {
             if !is_main {
                 return;
             }
-            let error_text_string = error_text.map(|text| text.to_string());
-            let failed_url_string = failed_url.map(|url| url.to_string());
+            let error_text_string = error_text.map(cef_string_to_string);
+            let failed_url_string = failed_url.map(cef_string_to_string);
             tracing::info!(
                 "CEF main-frame load error for tab {}: {:?} {:?} {:?}",
                 self.tab_id,
                 error_code,
                 error_text_string,
                 failed_url
-                    .map(|url| loggable_connection_url(&url.to_string(), self.is_bank))
+                    .map(|url| loggable_connection_url(&cef_string_to_string(url), self.is_bank))
             );
             send_connection_status_reset(self.tab_id, self.generation, &self.event_sender);
             let error_detail = match error_text_string.as_deref().map(str::trim) {
                 Some(text) if !text.is_empty() => text.to_string(),
-                _ => format!("{error_code:?}"),
+                _ => {
+                    let debug = format!("{error_code:?}");
+                    debug
+                        .strip_prefix("Errorcode(")
+                        .and_then(|text| text.strip_suffix(')'))
+                        .unwrap_or(&debug)
+                        .to_string()
+                }
             };
             if let Some(event) = chrome_page_load_failure_event(
                 self.tab_id,
@@ -1975,6 +1991,32 @@ pub fn create_tab_client(
         context_menu_handler.into(),
         permission_handler.into(),
         print_handler,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn life_span_handler_for_test(
+    tab_id: u64,
+    generation: u64,
+    event_sender: BrowserEventSender,
+) -> LifeSpanHandler {
+    TabLifeSpanHandler::new(tab_id, generation, ContextBucket::Shared, event_sender)
+}
+
+#[cfg(test)]
+pub(crate) fn load_handler_for_test(
+    tab_id: u64,
+    generation: u64,
+    event_sender: BrowserEventSender,
+    is_bank: bool,
+) -> LoadHandler {
+    TabLoadHandler::new(
+        tab_id,
+        generation,
+        tab_id,
+        Arc::new(AtomicU64::new(0)),
+        event_sender,
+        is_bank,
     )
 }
 

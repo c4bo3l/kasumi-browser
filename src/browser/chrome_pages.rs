@@ -93,10 +93,25 @@ pub const SUPPORTED_CHROME_PAGES: &[ChromePage] = &[
     },
 ];
 
+/// Maximum characters rendered for an interstitial reason field. The reason
+/// helpers below bound their URL/error budgets so their complete output always
+/// fits inside this UI limit.
+pub const INTERSTITIAL_REASON_RENDER_LIMIT: usize = 480;
+const REASON_URL_BUDGET: usize = 96;
+const REASON_ERROR_BUDGET: usize = 160;
+
 /// True when `raw` uses the `chrome:` URL scheme (including malformed
-/// `chrome://` inputs that must be explained instead of sent to CEF).
+/// `chrome://` inputs and `view-source:` wrappers around chrome URLs that must
+/// be explained instead of sent to CEF).
 pub fn is_chrome_url(raw: &str) -> bool {
     let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .get(.."view-source:".len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case("view-source:"))
+        .and_then(|_| trimmed.get("view-source:".len()..))
+    {
+        return is_chrome_url(inner.trim());
+    }
     let has_chrome_scheme = trimmed
         .get(.."chrome:".len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("chrome:"));
@@ -107,6 +122,29 @@ pub fn is_chrome_url(raw: &str) -> bool {
         Ok(parsed) => parsed.scheme().eq_ignore_ascii_case("chrome"),
         Err(_) => true,
     }
+}
+
+/// Full URL identity key (scheme, host, path, query, fragment) with trailing
+/// slashes trimmed from the path so `chrome://gpu` and `chrome://gpu/` match
+/// while different paths/queries/fragments on the same host remain distinct.
+pub fn chrome_url_key(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed
+        .host_str()
+        .filter(|host| !host.is_empty())?
+        .to_ascii_lowercase();
+    let path = parsed.path().trim_end_matches('/');
+    let mut key = format!("{scheme}://{host}{path}");
+    if let Some(query) = parsed.query() {
+        key.push('?');
+        key.push_str(query);
+    }
+    if let Some(fragment) = parsed.fragment() {
+        key.push('#');
+        key.push_str(fragment);
+    }
+    Some(key)
 }
 
 fn chrome_host(raw: &str) -> Option<String> {
@@ -162,13 +200,20 @@ pub fn load_failure_source() -> &'static str {
 /// Native explanation naming the requested unsupported page and, where
 /// relevant, pointing at Kasumi's own Settings UI instead of fabricated WebUI.
 pub fn unsupported_reason(raw: &str) -> String {
-    let requested: String = raw.trim().chars().take(180).collect();
+    let requested: String = raw.trim().chars().take(REASON_URL_BUDGET).collect();
     let requested = if requested.is_empty() {
         "an empty chrome:// URL".to_string()
     } else {
         requested
     };
-    match chrome_host(raw).as_deref() {
+    let host_source = raw
+        .trim()
+        .get(.."view-source:".len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case("view-source:"))
+        .and_then(|_| raw.trim().get("view-source:".len()..))
+        .map(str::trim)
+        .unwrap_or(raw.trim());
+    match chrome_host(host_source).as_deref() {
         Some("settings") => format!(
             "Kasumi cannot open {requested} because CEF does not implement Chromium's WebUI settings page. Use Kasumi's native Settings (Cmd/Ctrl+,) instead; no Chrome profile was read."
         ),
@@ -187,13 +232,17 @@ pub fn unsupported_reason(raw: &str) -> String {
 /// Native explanation for a supported `chrome://` main-frame load failure,
 /// preserving the requested URL and bounded CEF error detail.
 pub fn load_failure_reason(raw: &str, error_text: &str) -> String {
-    let requested: String = raw.trim().chars().take(180).collect();
+    let requested: String = raw.trim().chars().take(REASON_URL_BUDGET).collect();
     let requested = if requested.is_empty() {
         "the requested chrome:// page".to_string()
     } else {
         requested
     };
-    let detail: String = error_text.trim().chars().take(200).collect();
+    let detail: String = error_text
+        .trim()
+        .chars()
+        .take(REASON_ERROR_BUDGET)
+        .collect();
     let detail = if detail.is_empty() {
         "unknown load error".to_string()
     } else {

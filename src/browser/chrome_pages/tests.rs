@@ -1,7 +1,7 @@
 use super::{
-    is_chrome_url, is_supported_chrome_url, is_unsupported_chrome_url, load_failure_reason,
-    load_failure_source, supported_chrome_page, unsupported_reason, unsupported_source,
-    SUPPORTED_CHROME_PAGES,
+    chrome_url_key, is_chrome_url, is_supported_chrome_url, is_unsupported_chrome_url,
+    load_failure_reason, load_failure_source, supported_chrome_page, unsupported_reason,
+    unsupported_source, INTERSTITIAL_REASON_RENDER_LIMIT, SUPPORTED_CHROME_PAGES,
 };
 
 #[test]
@@ -69,11 +69,14 @@ fn settings_access_supported_and_unsupported_classification() {
         "chrome://unknown-host/",
         "chrome://",
         "chrome:settings",
+        "view-source:chrome://settings",
+        "view-source:CHROME://extensions/",
     ] {
         assert!(is_chrome_url(unsupported), "{unsupported:?}");
         assert!(!is_supported_chrome_url(unsupported), "{unsupported:?}");
         assert!(is_unsupported_chrome_url(unsupported), "{unsupported:?}");
     }
+    assert!(!is_chrome_url("view-source:https://example.com/"));
 }
 
 #[test]
@@ -106,6 +109,56 @@ fn settings_access_explanation_helpers_name_requested_url_and_error() {
     let fallback = load_failure_reason("chrome://gpu/", "   ");
     assert!(fallback.contains("unknown load error"));
     assert!(!load_failure_source().is_empty());
+}
+
+#[test]
+fn settings_access_long_chrome_reasons_fit_render_limit_and_keep_guidance() {
+    let long_settings = format!("chrome://settings/{}", "a".repeat(400));
+    let reason = unsupported_reason(&long_settings);
+    assert!(reason.chars().count() <= INTERSTITIAL_REASON_RENDER_LIMIT);
+    assert!(reason.contains(
+        "Use Kasumi's native Settings (Cmd/Ctrl+,) instead; no Chrome profile was read."
+    ));
+
+    let view_source = unsupported_reason("view-source:chrome://settings");
+    assert!(view_source.contains("native Settings"));
+    assert!(view_source.contains("no Chrome profile was read"));
+
+    let long_url = format!("chrome://gpu/{}", "b".repeat(400));
+    let long_error = format!("ERR_FAILED: {}", "detail ".repeat(60));
+    let reason = load_failure_reason(&long_url, &long_error);
+    assert!(reason.chars().count() <= INTERSTITIAL_REASON_RENDER_LIMIT);
+    assert!(reason.contains("in Chromium:"));
+    assert!(reason.contains("ERR_FAILED: detail detail"));
+}
+
+#[test]
+fn settings_access_chrome_url_key_tracks_full_url_and_ignores_trailing_slash() {
+    assert_eq!(
+        chrome_url_key("chrome://gpu"),
+        chrome_url_key("chrome://gpu/")
+    );
+    assert_eq!(
+        chrome_url_key("CHROME://GPU/"),
+        Some("chrome://gpu".to_string())
+    );
+    assert_ne!(
+        chrome_url_key("chrome://gpu/path-a"),
+        chrome_url_key("chrome://gpu/path-b")
+    );
+    assert_ne!(
+        chrome_url_key("chrome://gpu/?view=one"),
+        chrome_url_key("chrome://gpu/?view=two")
+    );
+    assert_ne!(
+        chrome_url_key("chrome://gpu/#one"),
+        chrome_url_key("chrome://gpu/#two")
+    );
+    assert_eq!(
+        chrome_url_key("https://example.com/"),
+        Some("https://example.com".to_string())
+    );
+    assert_eq!(chrome_url_key("not a url"), None);
 }
 
 #[test]

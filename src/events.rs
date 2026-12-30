@@ -758,6 +758,14 @@ pub enum BrowserEvent {
         url: String,
         generation: u64,
     },
+    /// A non-Banking main-frame navigation to a supported `chrome://` page
+    /// started in CEF. `url` is the full requested URL used to match a later
+    /// load failure for the same pending target.
+    ChromePageNavigationStarted {
+        tab_id: u64,
+        url: String,
+        generation: u64,
+    },
     /// A supported `chrome://` main-frame page failed to load in CEF. The
     /// native explanation shows the requested URL and bounded error detail.
     ChromePageLoadFailed {
@@ -1209,6 +1217,16 @@ impl std::fmt::Debug for BrowserEvent {
                 generation,
             } => f
                 .debug_struct("ChromePageUnsupported")
+                .field("tab_id", tab_id)
+                .field("url", url)
+                .field("generation", generation)
+                .finish(),
+            Self::ChromePageNavigationStarted {
+                tab_id,
+                url,
+                generation,
+            } => f
+                .debug_struct("ChromePageNavigationStarted")
                 .field("tab_id", tab_id)
                 .field("url", url)
                 .field("generation", generation)
