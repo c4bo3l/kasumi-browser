@@ -2,9 +2,9 @@ use super::download_target_path;
 use super::media_permissions_for_prompt_types;
 use super::new_tab_disposition;
 use super::{
-    bridge_token_matches, connection_security_for_entry, console_source_matches_main,
-    desktop_capture_frame_allowed, handle_internal_console_message, main_frame_or_missing,
-    rotate_load_bridge_token, validate_popup_url,
+    bridge_token_matches, chrome_page_load_failure_event, connection_security_for_entry,
+    console_source_matches_main, desktop_capture_frame_allowed, handle_internal_console_message,
+    main_frame_or_missing, rotate_load_bridge_token, validate_popup_route_url, validate_popup_url,
 };
 use super::{
     browser_shortcut, browser_shortcut_from_char, trusted_notification_origin, ConsoleRateLimiter,
@@ -14,9 +14,27 @@ use crate::events::{BrowserEvent, BrowserEventSender};
 use crate::events::{
     BrowserShortcut, ConnectionSecurity, MediaAccessPermissions, MixedContent, TlsVersion,
 };
-use cef::{PermissionRequestTypes, WindowOpenDisposition};
+use cef::{
+    Errorcode, ImplLifeSpanHandler, ImplLoadHandler, PermissionRequestTypes, WindowOpenDisposition,
+};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+fn borrowed_cef_string(value: &str, buffer: &mut Vec<u16>) -> cef::CefString {
+    *buffer = value.encode_utf16().collect();
+    let borrowed = cef::sys::_cef_string_utf16_t {
+        str_: buffer.as_mut_ptr(),
+        length: buffer.len(),
+        dtor: None,
+    };
+    cef::CefString::from(borrowed)
+}
+
+fn drain_queued_events(
+    rx: &crossbeam_channel::Receiver<crate::events::QueuedBrowserEvent>,
+) -> Vec<BrowserEvent> {
+    rx.try_iter().map(|queued| queued.event).collect()
+}
 
 #[test]
 fn chrome_runtime_prompt_types_map_to_media_permissions() {
@@ -79,6 +97,294 @@ fn download_target_keeps_suggested_filename_and_extension() {
         download_target_path(Path::new("relative/dir"), "report.pdf"),
         None
     );
+}
+
+#[test]
+fn settings_access_chrome_load_failure_event_only_for_supported_main_frame() {
+    let event = chrome_page_load_failure_event(
+        7,
+        3,
+        Some(true),
+        Errorcode::FAILED,
+        Some("chrome://gpu/"),
+        Some("ERR_FAILED"),
+    );
+    match event {
+        Some(BrowserEvent::ChromePageLoadFailed {
+            tab_id,
+            url,
+            generation,
+            error_text,
+        }) => {
+            assert_eq!(tab_id, 7);
+            assert_eq!(url, "chrome://gpu/");
+            assert_eq!(generation, 3);
+            assert_eq!(error_text, "ERR_FAILED");
+        }
+        other => panic!("expected ChromePageLoadFailed event, got {other:?}"),
+    }
+
+    // ERR_ABORTED is an ordinary navigation cancellation, not a failure.
+    assert!(chrome_page_load_failure_event(
+        7,
+        3,
+        Some(true),
+        Errorcode::ABORTED,
+        Some("chrome://gpu/"),
+        Some("ERR_ABORTED"),
+    )
+    .is_none());
+
+    let missing_frame = chrome_page_load_failure_event(
+        8,
+        4,
+        None,
+        Errorcode::FAILED,
+        Some("chrome://version"),
+        Some("ERR_FAILED"),
+    );
+    assert!(matches!(
+        missing_frame,
+        Some(BrowserEvent::ChromePageLoadFailed { tab_id: 8, .. })
+    ));
+    let fallback = chrome_page_load_failure_event(
+        9,
+        5,
+        Some(true),
+        Errorcode::FAILED,
+        Some("chrome://histograms/"),
+        Some("  "),
+    );
+    assert!(matches!(
+        fallback,
+        Some(BrowserEvent::ChromePageLoadFailed { error_text, .. }) if error_text == "Load failed"
+    ));
+
+    assert!(chrome_page_load_failure_event(
+        7,
+        3,
+        Some(false),
+        Errorcode::FAILED,
+        Some("chrome://gpu/"),
+        Some("ERR_FAILED")
+    )
+    .is_none());
+    assert!(chrome_page_load_failure_event(
+        7,
+        3,
+        Some(true),
+        Errorcode::FAILED,
+        Some("chrome://settings/"),
+        Some("ERR_FAILED")
+    )
+    .is_none());
+    assert!(chrome_page_load_failure_event(
+        7,
+        3,
+        Some(true),
+        Errorcode::FAILED,
+        Some("https://example.com/"),
+        Some("ERR_FAILED")
+    )
+    .is_none());
+    assert!(chrome_page_load_failure_event(
+        7,
+        3,
+        Some(true),
+        Errorcode::FAILED,
+        None,
+        Some("ERR_FAILED")
+    )
+    .is_none());
+}
+
+#[test]
+fn settings_access_popup_route_allows_chrome_urls_for_tabs_or_explanations() {
+    assert!(validate_popup_url("chrome://settings").is_none());
+    for url in ["chrome://settings", "chrome://gpu/"] {
+        assert_eq!(
+            validate_popup_route_url(url),
+            Some(url.to_string()),
+            "popup routing must accept {url}"
+        );
+    }
+    assert_eq!(
+        validate_popup_route_url("  chrome://extensions/  "),
+        Some("chrome://extensions/".to_string())
+    );
+    assert!(
+        validate_popup_route_url("chrome-devtools://devtools/bundled/inspector.html").is_none()
+    );
+    assert!(validate_popup_route_url("javascript:alert(1)").is_none());
+    assert!(validate_popup_route_url("").is_none());
+    assert!(validate_popup_route_url(&format!("chrome://{}", "a".repeat(4096))).is_none());
+    assert!(validate_popup_route_url("chrome://settings\0x").is_none());
+    assert_eq!(
+        validate_popup_route_url("https://example.com/"),
+        Some("https://example.com/".to_string())
+    );
+}
+
+#[test]
+fn settings_access_on_before_popup_routes_chrome_targets_to_new_tabs() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let handler = super::life_span_handler_for_test(
+        31,
+        46,
+        crate::workspace::ContextBucket::Shared,
+        BrowserEventSender::new(tx, || {}),
+    );
+
+    let mut settings_buf = Vec::new();
+    let settings = borrowed_cef_string("chrome://settings", &mut settings_buf);
+    let code = handler.on_before_popup(
+        None,
+        None,
+        0,
+        Some(&settings),
+        None,
+        WindowOpenDisposition::NEW_FOREGROUND_TAB,
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(code, 1);
+    let events = drain_queued_events(&rx);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        BrowserEvent::OpenUrlFromTab {
+            tab_id: 31,
+            url,
+            background: false,
+        } if url == "chrome://settings"
+    ));
+
+    let mut gpu_buf = Vec::new();
+    let gpu = borrowed_cef_string("chrome://gpu/", &mut gpu_buf);
+    let code = handler.on_before_popup(
+        None,
+        None,
+        0,
+        Some(&gpu),
+        None,
+        WindowOpenDisposition::NEW_BACKGROUND_TAB,
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(code, 1);
+    let events = drain_queued_events(&rx);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        BrowserEvent::OpenUrlFromTab {
+            tab_id: 31,
+            url,
+            background: true,
+        } if url == "chrome://gpu/"
+    ));
+}
+
+#[test]
+fn settings_access_banking_on_before_popup_blocks_chrome_targets() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let handler = super::life_span_handler_for_test(
+        33,
+        48,
+        crate::workspace::ContextBucket::Bank,
+        BrowserEventSender::new(tx, || {}),
+    );
+    let mut gpu_buf = Vec::new();
+    let gpu = borrowed_cef_string("chrome://gpu/", &mut gpu_buf);
+    let code = handler.on_before_popup(
+        None,
+        None,
+        0,
+        Some(&gpu),
+        None,
+        WindowOpenDisposition::NEW_FOREGROUND_TAB,
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(code, 1);
+    let events = drain_queued_events(&rx);
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, BrowserEvent::OpenUrlFromTab { .. })),
+        "Banking popup must not open an untracked tab: {events:?}"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        BrowserEvent::BankingConnectionBlocked { tab_id: 33, url, reason }
+            if url == "chrome://gpu/" && reason.contains("unapproved scheme")
+    )));
+}
+
+#[test]
+fn settings_access_on_load_error_emits_supported_chrome_failure_with_fallback() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let handler = super::load_handler_for_test(32, 47, BrowserEventSender::new(tx, || {}), false);
+    let mut url_buf = Vec::new();
+    let failed_url = borrowed_cef_string("chrome://gpu/", &mut url_buf);
+
+    handler.on_load_error(None, None, Errorcode::FAILED, None, Some(&failed_url));
+    let events = drain_queued_events(&rx);
+    let failure = events
+        .iter()
+        .find_map(|event| match event {
+            BrowserEvent::ChromePageLoadFailed {
+                tab_id,
+                url,
+                generation,
+                error_text,
+            } => Some((*tab_id, url.clone(), *generation, error_text.clone())),
+            _ => None,
+        })
+        .expect("ChromePageLoadFailed event");
+    assert_eq!(
+        failure,
+        (
+            32,
+            "chrome://gpu/".to_string(),
+            47,
+            "ERR_FAILED".to_string()
+        )
+    );
+
+    let mut error_buf = Vec::new();
+    let error_text = borrowed_cef_string("ERR_FAILED", &mut error_buf);
+    handler.on_load_error(
+        None,
+        None,
+        Errorcode::FAILED,
+        Some(&error_text),
+        Some(&failed_url),
+    );
+    let events = drain_queued_events(&rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        BrowserEvent::ChromePageLoadFailed {
+            tab_id: 32,
+            url,
+            generation: 47,
+            error_text,
+        } if url == "chrome://gpu/" && error_text == "ERR_FAILED"
+    )));
 }
 
 #[test]
@@ -777,10 +1083,12 @@ fn create_tab_client_wires_banking_flag_from_context_bucket() {
         ),
         (900_004, crate::workspace::ContextBucket::Private, false),
     ];
-    for (tab_id, bucket, expected_is_bank) in cases {
+    for (index, (tab_id, bucket, expected_is_bank)) in cases.into_iter().enumerate() {
+        let generation = 880_000 + index as u64;
+        assert_ne!(tab_id, generation);
         let _client = super::create_tab_client(
             tab_id,
-            1,
+            generation,
             tab_id,
             std::sync::Arc::clone(&bridge_token),
             bucket,
@@ -793,9 +1101,9 @@ fn create_tab_client_wires_banking_flag_from_context_bucket() {
             print_receiver.clone(),
         );
         assert_eq!(
-            crate::browser::adblocker::take_created_request_handler_bank_flag(tab_id),
-            Some(expected_is_bank),
-            "create_tab_client must derive is_bank from {bucket:?}"
+            crate::browser::adblocker::take_created_request_handler_wiring(tab_id),
+            Some((tab_id, generation, expected_is_bank)),
+            "create_tab_client must wire distinct tab_id/generation/is_bank for {bucket:?}"
         );
     }
     drop(print_sender);

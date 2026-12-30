@@ -839,6 +839,7 @@ impl TabManager {
             self.interstitial_by_tab.remove(tab_id);
             self.interstitial_return_targets.remove(tab_id);
             self.pending_navigation_returns.remove(tab_id);
+            self.pending_chrome_navigations.remove(tab_id);
             self.tab_browser_generations.remove(tab_id);
             self.tab_bridge_tokens.remove(tab_id);
             self.status_event_sequences.remove(tab_id);

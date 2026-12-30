@@ -19,13 +19,13 @@ use super::{
     tab_status_center, take_due_repaint, threat_feeds_reload_action, tooltip_size_for_text,
     top_hud_tooltip_anchor, truncate_title, workspace_form_actions, workspace_rail_entries,
     BookmarkInfo, ChromePalette, ChromeRenderer, ChromeState, ChromeTheme, CommandAction,
-    DevToolsHudAction, DownloadBadge, DownloadSummary, InterstitialState, OverlayPaintOutcome,
-    PermissionPrompt, PermissionPromptKind, PrintDialogState, RailEntry, RailIcon, RailMenuAction,
-    SettingsTab, SurfaceRecovery, SurfaceRecoveryTarget, SurfaceSkipPolicy, SurfaceSkipStatus,
-    TabDisplayState, TabInfo, ToastKind, TopHudNav, WorkspaceInfo, RAIL_STATUS_HEIGHT,
-    RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED, SURFACE_RETRY_INITIAL_DELAY,
-    SURFACE_RETRY_MAX_DELAY, TOOLTIP_HEIGHT_COLLAPSED, TOOLTIP_HEIGHT_EXPANDED, TOOLTIP_MAX_WIDTH,
-    TOP_HUD_BUTTON_SIZE,
+    DevToolsHudAction, DownloadBadge, DownloadSummary, InterstitialKind, InterstitialState,
+    OverlayPaintOutcome, PermissionPrompt, PermissionPromptKind, PrintDialogState, RailEntry,
+    RailIcon, RailMenuAction, SettingsTab, SurfaceRecovery, SurfaceRecoveryTarget,
+    SurfaceSkipPolicy, SurfaceSkipStatus, TabDisplayState, TabInfo, ToastKind, TopHudNav,
+    WorkspaceInfo, RAIL_STATUS_HEIGHT, RAIL_STATUS_ICON_COLLAPSED, RAIL_STATUS_ICON_EXPANDED,
+    SURFACE_RETRY_INITIAL_DELAY, SURFACE_RETRY_MAX_DELAY, TOOLTIP_HEIGHT_COLLAPSED,
+    TOOLTIP_HEIGHT_EXPANDED, TOOLTIP_MAX_WIDTH, TOP_HUD_BUTTON_SIZE,
 };
 use crate::config::{
     BrowserPreferences, SearchEngine, Workspace, WorkspaceColor, WorkspaceIcon,
@@ -361,12 +361,23 @@ fn bookmark_url_normalization_never_creates_a_search_url() {
         "data:text/html,hi",
         "vbscript:msgbox(1)",
         "about:blank",
+        "chrome://settings",
+        "chrome://extensions/",
+        "view-source:chrome://settings",
     ] {
         assert_eq!(normalize_bookmark_url(blocked), None, "{blocked:?}");
     }
     assert_eq!(
         normalize_bookmark_url("file:///tmp/page.html"),
         Some("file:///tmp/page.html".to_string())
+    );
+    assert_eq!(
+        normalize_bookmark_url("chrome://gpu/"),
+        Some("chrome://gpu/".to_string())
+    );
+    assert_eq!(
+        normalize_bookmark_url("  chrome://version/  "),
+        Some("chrome://version/".to_string())
     );
 }
 
@@ -3868,6 +3879,7 @@ fn interstitial_state_is_modal_and_sanitizes_fields() {
         url: "https://malware.fixture.test/\u{202e}spoof\npath".to_string(),
         source: "Cached threat feed (fixture.txt)".to_string(),
         reason: "Matched local threat entry host:malware.fixture.test".to_string(),
+        kind: InterstitialKind::MaliciousSite,
     });
     assert!(state.has_modal_overlay());
     assert!(state.has_overlay());
@@ -3909,6 +3921,7 @@ fn interstitial_renders_opaque_card_and_escape_dismisses() {
         url: "https://malware.fixture.test/path".to_string(),
         source: "Cached threat feed (fixture.txt)".to_string(),
         reason: "Matched local threat entry host:malware.fixture.test".to_string(),
+        kind: InterstitialKind::MaliciousSite,
     });
     let mut actions = Vec::new();
     let mut output = None;
@@ -4108,4 +4121,558 @@ fn settings_preserves_partial_proxy_draft_and_applies_valid_values() {
         "https://proxy.example.test/hashes:search"
     );
     assert_eq!(state.settings_web_risk_api_key_draft, " user-key ");
+}
+
+#[test]
+fn settings_access_palette_lists_every_supported_chrome_page() {
+    let prefs = BrowserPreferences::default();
+    for active in [None, Some(7)] {
+        let items = command_palette_items("", &[], active, &prefs);
+        let mut icons = std::collections::HashSet::new();
+        for page in crate::browser::chrome_pages::SUPPORTED_CHROME_PAGES {
+            let item = items
+                .iter()
+                .find(|item| {
+                    item.action
+                        == CommandAction::OpenChromePage {
+                            url: page.url.to_string(),
+                        }
+                })
+                .unwrap_or_else(|| panic!("palette missing chrome page {}", page.url));
+            assert_eq!(item.label, page.label);
+            assert!(!item.label.is_empty());
+            assert!(
+                item.subtitle
+                    .starts_with(&format!("{} · {}", page.url, page.description)),
+                "chrome palette subtitle must lead with URL before description: {:?}",
+                item.subtitle
+            );
+            assert_eq!(item.icon.chars().count(), 1);
+            icons.insert(item.icon);
+        }
+        assert!(
+            icons.len() >= 10,
+            "chrome page rows should use varied Material icons: {icons:?}"
+        );
+    }
+}
+
+#[test]
+fn settings_access_banking_palette_omits_chrome_page_rows() {
+    let prefs = BrowserPreferences::default();
+    let mut bank = tab(9, "Bank", "https://bank.example/account");
+    bank.workspace_id = Workspace::BANK_ID;
+    bank.workspace_name = "Banking".to_string();
+    for query in ["", "gpu", "chrome", "version"] {
+        let items = command_palette_items(query, &[bank.clone()], Some(9), &prefs);
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item.action, CommandAction::OpenChromePage { .. })),
+            "Banking palette must omit chrome pages for query {query:?}"
+        );
+    }
+    for query in [
+        "chrome://settings",
+        "chrome://gpu/",
+        "view-source:chrome://gpu/",
+    ] {
+        let items = command_palette_items(query, &[bank.clone()], Some(9), &prefs);
+        assert!(
+            items.iter().all(|item| match &item.action {
+                CommandAction::Navigate { url, .. } | CommandAction::NewTab(Some(url)) => {
+                    !crate::browser::chrome_pages::is_chrome_url(url)
+                }
+                CommandAction::NewTab(None) => true,
+                CommandAction::OpenChromePage { .. } => false,
+                _ => true,
+            }),
+            "Banking palette must omit generic chrome:// navigation rows for {query:?}: {items:?}"
+        );
+    }
+    let normal = tab(10, "Docs", "https://docs.example/");
+    let items = command_palette_items("", &[normal], Some(10), &prefs);
+    assert!(items
+        .iter()
+        .any(|item| matches!(item.action, CommandAction::OpenChromePage { .. })));
+}
+
+#[test]
+fn settings_access_palette_filters_chrome_pages_by_label_url_and_description() {
+    let prefs = BrowserPreferences::default();
+    let items = command_palette_items("gpu", &[], Some(7), &prefs);
+    assert!(items.iter().any(|item| {
+        item.action
+            == CommandAction::OpenChromePage {
+                url: "chrome://gpu/".to_string(),
+            }
+    }));
+    assert!(!items.iter().any(|item| {
+        item.action
+            == CommandAction::OpenChromePage {
+                url: "chrome://version/".to_string(),
+            }
+    }));
+
+    let items = command_palette_items("net-internals", &[], Some(7), &prefs);
+    assert!(items.iter().any(|item| {
+        item.action
+            == CommandAction::OpenChromePage {
+                url: "chrome://net-internals/".to_string(),
+            }
+    }));
+
+    let items = command_palette_items("codecs", &[], Some(7), &prefs);
+    assert!(items.iter().any(|item| {
+        item.action
+            == CommandAction::OpenChromePage {
+                url: "chrome://media-internals/".to_string(),
+            }
+    }));
+
+    let items = command_palette_items("chrome://gpu/", &[], Some(7), &prefs);
+    assert!(items.iter().any(|item| {
+        item.action
+            == CommandAction::OpenChromePage {
+                url: "chrome://gpu/".to_string(),
+            }
+    }));
+
+    let items = command_palette_items("zzzz-no-match", &[], Some(7), &prefs);
+    assert!(
+        items
+            .iter()
+            .all(|item| !matches!(item.action, CommandAction::OpenChromePage { .. })),
+        "no chrome page matches should leave the normal palette unchanged"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item.action, CommandAction::Navigate { .. })),
+        "normal navigation choice stays available"
+    );
+
+    let items = command_palette_items("gpu status", &[], Some(7), &prefs);
+    let chrome_rows: Vec<_> = items
+        .iter()
+        .filter(|item| matches!(item.action, CommandAction::OpenChromePage { .. }))
+        .collect();
+    assert_eq!(chrome_rows.len(), 1);
+    assert_eq!(
+        chrome_rows[0].action,
+        CommandAction::OpenChromePage {
+            url: "chrome://gpu/".to_string(),
+        }
+    );
+    assert_eq!(chrome_rows[0].label, "GPU status");
+
+    let items = command_palette_items("gpu stat", &[], Some(7), &prefs);
+    let chrome_rows: Vec<_> = items
+        .iter()
+        .filter(|item| matches!(item.action, CommandAction::OpenChromePage { .. }))
+        .collect();
+    assert_eq!(chrome_rows.len(), 1);
+    assert_eq!(
+        chrome_rows[0].action,
+        CommandAction::OpenChromePage {
+            url: "chrome://gpu/".to_string(),
+        }
+    );
+}
+
+#[test]
+fn settings_access_palette_open_chrome_page_navigates_or_opens_new_tab() {
+    let mut state = ChromeState::default();
+    let mut actions = Vec::new();
+    apply_command_item(
+        &CommandAction::OpenChromePage {
+            url: "chrome://gpu/".to_string(),
+        },
+        &mut state,
+        &mut actions,
+    );
+    assert_eq!(
+        actions,
+        vec![UiAction::NewTab {
+            url: Some("chrome://gpu/".to_string()),
+        }]
+    );
+
+    actions.clear();
+    state.active_tab_id = Some(7);
+    apply_command_item(
+        &CommandAction::OpenChromePage {
+            url: "chrome://version/".to_string(),
+        },
+        &mut state,
+        &mut actions,
+    );
+    assert_eq!(
+        actions,
+        vec![UiAction::Navigate {
+            tab_id: 7,
+            url: "chrome://version/".to_string(),
+        }]
+    );
+    assert!(!state.command_palette_open);
+}
+
+#[test]
+fn settings_access_omnibox_keeps_chrome_urls_unchanged() {
+    for url in [
+        "chrome://gpu/",
+        "chrome://version/",
+        "chrome://settings",
+        "chrome://extensions/",
+        "chrome://net-internals/#events",
+    ] {
+        assert_eq!(resolve_omnibox(url), url);
+        assert_eq!(
+            resolve_omnibox_with_search(url, "https://search.test/?q="),
+            url
+        );
+    }
+    assert_eq!(resolve_omnibox("  chrome://gpu/  "), "chrome://gpu/");
+    // Unsupported chrome URL typing stays a direct navigation target; the
+    // TabManager intercepts it into the native explanation instead of search.
+    let items = command_palette_items(
+        "chrome://settings",
+        &[],
+        Some(7),
+        &BrowserPreferences::default(),
+    );
+    assert!(items.iter().any(|item| {
+        item.action
+            == CommandAction::Navigate {
+                tab_id: 7,
+                url: "chrome://settings".to_string(),
+            }
+    }));
+
+    // Malformed chrome-scheme inputs must also reach the explanation path,
+    // never the search fallback.
+    for malformed in ["chrome://settings:abc", "chrome://[", "chrome:settings"] {
+        assert_eq!(resolve_omnibox(malformed), malformed);
+        assert_eq!(
+            resolve_omnibox_with_search(malformed, "https://search.test/?q="),
+            malformed
+        );
+        let items = command_palette_items(malformed, &[], Some(7), &BrowserPreferences::default());
+        assert!(items.iter().any(|item| {
+            item.action
+                == CommandAction::Navigate {
+                    tab_id: 7,
+                    url: malformed.to_string(),
+                }
+        }));
+        assert!(items.iter().all(|item| !matches!(
+            &item.action,
+            CommandAction::Navigate { url, .. } if url.contains("search.test")
+        )));
+    }
+    assert_eq!(
+        resolve_omnibox_with_search("  chrome://settings:abc  ", "https://search.test/?q="),
+        "chrome://settings:abc"
+    );
+}
+
+#[test]
+fn settings_access_interstitial_renders_copy_per_kind() {
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 760.0));
+
+    let render_text =
+        |kind: InterstitialKind, url: &str, reason: &str| -> (String, Vec<UiAction>) {
+            let ctx = egui::Context::default();
+            let mut state = ChromeState::default();
+            state.interstitial = Some(InterstitialState {
+                tab_id: 15,
+                url: url.to_string(),
+                source: "test source".to_string(),
+                reason: reason.to_string(),
+                kind,
+            });
+            let mut actions = Vec::new();
+            let mut output = None;
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let mut frame = ctx.run_ui(raw, |ui| {
+                    ChromeRenderer::build_interstitial(ui.ctx(), &state, &mut actions);
+                });
+                frame.textures_delta.clear();
+                output = Some(frame);
+            }
+            let frame = output.expect("interstitial frame");
+            let texts = collect_rendered_texts(&frame.shapes);
+            let joined = texts
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (joined, actions)
+        };
+
+    let (unsupported, actions) = render_text(
+        InterstitialKind::UnsupportedChromePage,
+        "chrome://settings",
+        "Kasumi cannot open chrome://settings because CEF does not implement Chromium's WebUI settings page.",
+    );
+    assert!(unsupported.contains("Internal page not available"));
+    assert!(unsupported.contains("REQUESTED URL"));
+    assert!(unsupported.contains("chrome://settings"));
+    assert!(unsupported.contains("Back to previous page"));
+    assert!(!unsupported.contains("Dangerous site blocked"));
+    assert!(actions.is_empty());
+
+    let (failed, actions) = render_text(
+        InterstitialKind::ChromePageLoadFailed,
+        "chrome://gpu/",
+        "Kasumi could not load chrome://gpu/ in Chromium: ERR_FAILED",
+    );
+    assert!(failed.contains("Internal page failed to load"));
+    assert!(failed.contains("FAILED URL"));
+    assert!(failed.contains("chrome://gpu/"));
+    assert!(failed.contains("ERR_FAILED"));
+    assert!(failed.contains("Back to previous page"));
+    assert!(!failed.contains("Dangerous site blocked"));
+    assert!(actions.is_empty());
+
+    let (malicious_long, _) = render_text(
+        InterstitialKind::MaliciousSite,
+        "https://malware.fixture.test/",
+        &format!("{}SENTINEL", "x".repeat(230)),
+    );
+    assert!(
+        !malicious_long.contains("SENTINEL"),
+        "malicious reasons must stay truncated at 220 characters"
+    );
+}
+
+#[test]
+fn settings_access_chrome_interstitial_outside_click_dismisses_and_reason_fits() {
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 760.0));
+    let long_reason = crate::browser::chrome_pages::unsupported_reason(&format!(
+        "chrome://settings/{}",
+        "a".repeat(400)
+    ));
+    assert!(long_reason.ends_with("no Chrome profile was read."));
+
+    let run_kind = |kind: InterstitialKind, reason: &str| -> (String, Vec<UiAction>) {
+        let ctx = egui::Context::default();
+        let mut state = ChromeState::default();
+        state.interstitial = Some(InterstitialState {
+            tab_id: 21,
+            url: "chrome://settings".to_string(),
+            source: "test source".to_string(),
+            reason: reason.to_string(),
+            kind,
+        });
+        let mut actions = Vec::new();
+        let point = pos2(8.0, 8.0);
+        let mut rendered = String::new();
+        for frame_index in 0..4 {
+            let events = match frame_index {
+                2 => vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                3 => vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                _ => Vec::new(),
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(raw, |ui| {
+                ChromeRenderer::build_interstitial(ui.ctx(), &state, &mut actions);
+            });
+            let texts = collect_rendered_texts(&frame.shapes);
+            if frame_index == 1 {
+                rendered = texts
+                    .iter()
+                    .map(|(_, text)| text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            frame.textures_delta.clear();
+        }
+        (rendered, actions)
+    };
+
+    let (rendered, actions) = run_kind(InterstitialKind::UnsupportedChromePage, &long_reason);
+    assert!(
+        rendered.contains("Use Kasumi's native Settings (Cmd/Ctrl+,) instead"),
+        "long chrome reason must render its actionable guidance: {rendered}"
+    );
+    assert!(rendered.contains("no Chrome profile was read."));
+    assert!(actions.contains(&UiAction::DismissInterstitial { tab_id: 21 }));
+
+    let (_, actions) = run_kind(
+        InterstitialKind::ChromePageLoadFailed,
+        "Kasumi could not load chrome://gpu/ in Chromium: ERR_FAILED",
+    );
+    assert!(actions.contains(&UiAction::DismissInterstitial { tab_id: 21 }));
+
+    let (_, actions) = run_kind(
+        InterstitialKind::MaliciousSite,
+        "Matched local threat entry host:malware.fixture.test",
+    );
+    assert!(
+        !actions.contains(&UiAction::DismissInterstitial { tab_id: 21 }),
+        "malicious-site interstitial keeps its existing dismissal behavior"
+    );
+}
+
+#[test]
+fn settings_access_chrome_bookmark_editor_enables_only_supported_chrome_urls() {
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+    let run_editor = |draft_url: &str| -> Vec<UiAction> {
+        let ctx = egui::Context::default();
+        let mut state = ChromeState::default();
+        state.bookmark_manager_open = true;
+        state.workspaces = vec![WorkspaceInfo {
+            id: 1,
+            name: "Personal".to_string(),
+            icon: WorkspaceIcon::Work,
+            color: WorkspaceColor::Blue,
+            storage_mode: None,
+            is_default: true,
+            is_active: true,
+        }];
+        state.bookmarks = vec![bookmark(
+            1,
+            "Rust docs",
+            "https://doc.rust-lang.org",
+            "Personal",
+        )];
+        state.selected_bookmark_key = Some((1, "https://doc.rust-lang.org".to_string()));
+        state.bookmark_title_draft = "Rust docs".to_string();
+        state.bookmark_url_draft = draft_url.to_string();
+        state.bookmark_workspace_id_draft = 1;
+        state.bookmark_folder_draft = "Personal".to_string();
+        let mut actions = Vec::new();
+        let mut save_point = None;
+        let mut last_texts = Vec::new();
+        let scroll_point = screen.center();
+        for frame_index in 0..8 {
+            let events = if frame_index == 0 {
+                Vec::new()
+            } else {
+                vec![
+                    egui::Event::PointerMoved(scroll_point),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -400.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(raw, |ui| {
+                ChromeRenderer::build_bookmark_manager(ui.ctx(), &mut state, &mut actions);
+            });
+            last_texts = collect_rendered_texts(&frame.shapes);
+            save_point = last_texts
+                .iter()
+                .find(|(_, text)| text.contains("Save bookmark"))
+                .map(|(rect, _)| rect.center());
+            frame.textures_delta.clear();
+            if save_point.is_some() {
+                break;
+            }
+        }
+        let point = save_point.unwrap_or_else(|| {
+            panic!(
+                "Save bookmark button rendered; texts: {:?}",
+                last_texts.iter().map(|(_, text)| text).collect::<Vec<_>>()
+            )
+        });
+        for pressed in [true, false] {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(raw, |ui| {
+                ChromeRenderer::build_bookmark_manager(ui.ctx(), &mut state, &mut actions);
+            });
+            frame.textures_delta.clear();
+        }
+        actions
+    };
+
+    let actions = run_editor("chrome://gpu/");
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            UiAction::SaveBookmark { url, .. } if url == "chrome://gpu/"
+        )),
+        "supported chrome URL must enable the bookmark editor Save action: {actions:?}"
+    );
+
+    let actions = run_editor("chrome://settings");
+    assert!(
+        actions.is_empty(),
+        "unsupported chrome URL must leave Save disabled: {actions:?}"
+    );
+}
+
+#[test]
+fn settings_access_bookmark_command_rejects_unsupported_chrome_url() {
+    let mut state = ChromeState::default();
+    state.tabs = vec![tab(7, "Settings", "chrome://settings")];
+    state.active_tab_id = Some(7);
+    let mut actions = Vec::new();
+    apply_command_item(&CommandAction::BookmarkActiveTab, &mut state, &mut actions);
+    assert!(
+        actions.is_empty(),
+        "unsupported chrome page must not emit AddBookmark: {actions:?}"
+    );
+    let toast = state
+        .toast
+        .as_ref()
+        .expect("error toast for unsupported page");
+    assert_eq!(toast.kind, ToastKind::Error);
+    assert!(toast.message.contains("Unsupported chrome://"));
+
+    state.toast = None;
+    actions.clear();
+    state.tabs = vec![tab(8, "GPU", "chrome://gpu/")];
+    state.active_tab_id = Some(8);
+    apply_command_item(&CommandAction::BookmarkActiveTab, &mut state, &mut actions);
+    assert_eq!(actions, vec![UiAction::AddBookmark { tab_id: 8 }]);
+    assert_eq!(
+        state.toast.as_ref().map(|toast| toast.kind),
+        Some(ToastKind::Success)
+    );
 }

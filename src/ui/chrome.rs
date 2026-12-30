@@ -26,6 +26,7 @@ use egui::{
 };
 use egui_wgpu::ScreenDescriptor;
 
+use crate::browser::chrome_pages::{ChromePage, SUPPORTED_CHROME_PAGES};
 use crate::config::{
     clamp_devtools_height, rail_width, BrowserPreferences, SearchEngine, Workspace, WorkspaceColor,
     WorkspaceIcon, WorkspaceStartupBehavior, WorkspaceStorageMode, COMMAND_PALETTE_TOP_OFFSET,
@@ -948,6 +949,7 @@ pub enum CommandAction {
     NewPrivateWindow,
     NewBankingWorkspace,
     Navigate { tab_id: u64, url: String },
+    OpenChromePage { url: String },
     TogglePinTab(u64),
     HibernateAll,
     ToggleRail,
@@ -1097,15 +1099,27 @@ pub enum RailMenuOutcome {
     Action(UiAction),
 }
 
-/// State for the native malicious-navigation interstitial. One tab at a time
-/// shows its blocked target, verdict source, and reason; the tab's URL stays on
-/// the blocked target until the user chooses Back to safety.
+/// Which native page-level explanation the shared interstitial is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterstitialKind {
+    /// A main-frame navigation blocked by URL reputation.
+    MaliciousSite,
+    /// A requested `chrome://` page not supported by CEF 158.
+    UnsupportedChromePage,
+    /// A supported `chrome://` page whose main-frame load failed in CEF.
+    ChromePageLoadFailed,
+}
+
+/// State for the native page interstitial. One tab at a time shows its target,
+/// verdict/explanation source, and reason; dismissal returns the tab to its
+/// previous page or home.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterstitialState {
     pub tab_id: u64,
     pub url: String,
     pub source: String,
     pub reason: String,
+    pub kind: InterstitialKind,
 }
 
 const INTERSTITIAL_WIDTH: f32 = 560.0;
@@ -4395,36 +4409,16 @@ impl ChromeRenderer {
                             );
                             let ephemeral_active = active_tab_is_ephemeral(state);
                             if bookmark_response.clicked() {
-                                if ephemeral_active {
-                                    state.show_toast(
-                                        ToastKind::Error,
-                                        if active_tab_is_bank(state) {
-                                            "Banking"
-                                        } else {
-                                            "Incognito"
-                                        },
-                                        "Bookmarks are unavailable in a private or Banking space",
-                                    );
-                                } else if let Some((workspace_id, url)) = bookmark_key.clone() {
-                                    actions.push(UiAction::DeleteBookmark { workspace_id, url });
-                                    state.show_toast(
-                                        ToastKind::Success,
-                                        "Bookmark removed",
-                                        "Removed from this workspace",
-                                    );
-                                } else if let Some(tab_id) = state.active_tab_id {
-                                    actions.push(UiAction::AddBookmark { tab_id });
-                                    state.show_toast(
-                                        ToastKind::Success,
-                                        "Bookmark saved",
-                                        "Added to this workspace",
-                                    );
-                                }
+                                toggle_active_tab_bookmark(state, actions);
                             }
+                            let unsupported_chrome_bookmark =
+                                active_tab_has_unsupported_chrome_url(state);
                             let bookmark_tooltip = if ephemeral_active {
                                 "Bookmarks are unavailable in Incognito or Banking".to_string()
                             } else if is_bookmarked {
                                 "Remove bookmark".to_string()
+                            } else if unsupported_chrome_bookmark {
+                                "Unsupported chrome:// pages cannot be bookmarked".to_string()
                             } else {
                                 "Bookmark this page".to_string()
                             };
@@ -4854,7 +4848,32 @@ impl ChromeRenderer {
         let screen = ctx.viewport_rect();
         let url_text = sanitize_interstitial_field(&interstitial.url, 180);
         let source_text = sanitize_interstitial_field(&interstitial.source, 120);
-        let reason_text = sanitize_interstitial_field(&interstitial.reason, 220);
+        let reason_limit = if interstitial.kind == InterstitialKind::MaliciousSite {
+            220
+        } else {
+            crate::browser::chrome_pages::INTERSTITIAL_REASON_RENDER_LIMIT
+        };
+        let reason_text = sanitize_interstitial_field(&interstitial.reason, reason_limit);
+        let (title, intro, url_heading, action_label) = match interstitial.kind {
+            InterstitialKind::MaliciousSite => (
+                "Dangerous site blocked",
+                "Kasumi blocked this page based on its URL reputation.",
+                "BLOCKED URL",
+                "Back to safety",
+            ),
+            InterstitialKind::UnsupportedChromePage => (
+                "Internal page not available",
+                "Kasumi does not implement this Chromium chrome:// page. Supported diagnostics pages open inside Kasumi; unsupported pages are explained here instead of showing a blank page, and no Chrome profile was read.",
+                "REQUESTED URL",
+                "Back to previous page",
+            ),
+            InterstitialKind::ChromePageLoadFailed => (
+                "Internal page failed to load",
+                "Kasumi could not load this supported chrome:// page. The requested URL and error detail are shown below.",
+                "FAILED URL",
+                "Back to previous page",
+            ),
+        };
         let width = INTERSTITIAL_WIDTH.min((screen.width() - 24.0).max(280.0));
 
         egui::Area::new(egui::Id::new("kasumi_interstitial_backdrop"))
@@ -4902,21 +4921,17 @@ impl ChromeRenderer {
                         visuals.override_text_color = Some(palette.text_strong);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Dangerous site blocked")
+                                RichText::new(title)
                                     .size(19.0)
                                     .strong()
                                     .color(palette.text_strong),
                             );
                         });
                         ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Kasumi blocked this page based on its URL reputation.")
-                                .size(13.5)
-                                .color(palette.text),
-                        );
+                        ui.label(RichText::new(intro).size(13.5).color(palette.text));
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new("BLOCKED URL")
+                            RichText::new(url_heading)
                                 .size(11.5)
                                 .strong()
                                 .color(palette.rail_accent),
@@ -4959,7 +4974,7 @@ impl ChromeRenderer {
                                 back_clicked = material_button(
                                     ui,
                                     RailIcon::ArrowBack,
-                                    "Back to safety",
+                                    action_label,
                                     MaterialButtonStyle::Filled,
                                     &palette,
                                     true,
@@ -4972,8 +4987,19 @@ impl ChromeRenderer {
                     .rect
                     .expand(8.0);
             });
-        let _ = card_rect;
-        if back_clicked {
+        let chrome_explanation = matches!(
+            interstitial.kind,
+            InterstitialKind::UnsupportedChromePage | InterstitialKind::ChromePageLoadFailed
+        );
+        let outside_click = chrome_explanation
+            && ctx.input(|i| {
+                command_palette_click_outside(
+                    card_rect,
+                    i.pointer.latest_pos(),
+                    i.pointer.primary_clicked(),
+                )
+            });
+        if back_clicked || outside_click {
             actions.push(UiAction::DismissInterstitial { tab_id });
         }
     }
@@ -8394,7 +8420,9 @@ impl ChromeRenderer {
             .cloned()
             .collect();
         let active_tab_id = state.active_tab_id;
-        let can_add_bookmarks = active_tab_id.is_some() && !active_tab_is_ephemeral(state);
+        let can_add_bookmarks = active_tab_id.is_some()
+            && !active_tab_is_ephemeral(state)
+            && !active_tab_has_unsupported_chrome_url(state);
         let mut bookmark_search = state.bookmark_search_query.clone();
         let mut selected_bookmark_key = state.selected_bookmark_key.clone();
         let mut bookmark_title = state.bookmark_title_draft.clone();
@@ -10627,13 +10655,19 @@ pub fn command_palette_items(
     preferences: &BrowserPreferences,
 ) -> Vec<CommandPaletteItem> {
     use egui_material_icons::icons::{
-        ICON_ACCOUNT_BALANCE, ICON_ADD, ICON_BEDTIME, ICON_BOOKMARK_ADD, ICON_BOOKMARK_MANAGER,
-        ICON_DOWNLOAD, ICON_HISTORY, ICON_MENU, ICON_OPEN_IN_NEW, ICON_PRINT, ICON_PUSH_PIN,
-        ICON_SETTINGS, ICON_TAB, ICON_TERMINAL, ICON_UPLOAD, ICON_VISIBILITY_OFF,
+        ICON_ACCESSIBILITY, ICON_ACCOUNT_BALANCE, ICON_ADD, ICON_BEDTIME, ICON_BOOKMARK_ADD,
+        ICON_BOOKMARK_MANAGER, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_ENGINEERING, ICON_HISTORY,
+        ICON_INFO, ICON_LAN, ICON_LICENSE, ICON_MEMORY, ICON_MENU, ICON_MONITOR, ICON_OPEN_IN_NEW,
+        ICON_PRINT, ICON_PUSH_PIN, ICON_QUERY_STATS, ICON_SCIENCE, ICON_SETTINGS, ICON_STORAGE,
+        ICON_TAB, ICON_TERMINAL, ICON_TIMELINE, ICON_UPLOAD, ICON_VISIBILITY_OFF, ICON_WEB,
+        ICON_WIFI,
     };
 
     let trimmed = query.trim();
     let mut items = Vec::new();
+    let active_tab_in_bank = active_tab_id
+        .and_then(|tab_id| tabs.iter().find(|tab| tab.id == tab_id))
+        .is_some_and(|tab| Workspace::is_bank_id(tab.workspace_id));
 
     let tab_item = |tab: &TabInfo| {
         let label = if tab.title.is_empty() {
@@ -10717,6 +10751,34 @@ pub fn command_palette_items(
         subtitle: "Save all visited pages with Unix and UTC timestamps".to_string(),
         action: CommandAction::ExportHistory,
     };
+    let chrome_page_icon = |page: &ChromePage| -> egui_material_icons::MaterialIcon {
+        match page.url {
+            "chrome://version/" => ICON_INFO,
+            "chrome://gpu/" => ICON_MEMORY,
+            "chrome://net-internals/" => ICON_LAN,
+            "chrome://net-export/" => ICON_DOWNLOAD,
+            "chrome://webrtc-internals/" => ICON_WIFI,
+            "chrome://media-internals/" => ICON_SCIENCE,
+            "chrome://histograms/" => ICON_QUERY_STATS,
+            "chrome://tracing/" => ICON_TIMELINE,
+            "chrome://accessibility/" => ICON_ACCESSIBILITY,
+            "chrome://serviceworker-internals/" => ICON_ENGINEERING,
+            "chrome://indexeddb-internals/" => ICON_STORAGE,
+            "chrome://blob-internals/" => ICON_DATA_OBJECT,
+            "chrome://system/" => ICON_MONITOR,
+            "chrome://license/" => ICON_LICENSE,
+            "chrome://webui-hosts/" => ICON_WEB,
+            _ => ICON_SETTINGS,
+        }
+    };
+    let chrome_page_item = |page: &ChromePage| CommandPaletteItem {
+        icon: chrome_page_icon(page).into(),
+        label: page.label.to_string(),
+        subtitle: format!("{} · {}", page.url, page.description),
+        action: CommandAction::OpenChromePage {
+            url: page.url.to_string(),
+        },
+    };
 
     if trimmed.is_empty() {
         items.push(CommandPaletteItem {
@@ -10780,11 +10842,16 @@ pub fn command_palette_items(
                 .to_string(),
             action: CommandAction::NewBankingWorkspace,
         });
+        if !active_tab_in_bank {
+            items.extend(SUPPORTED_CHROME_PAGES.iter().map(chrome_page_item));
+        }
         return items;
     }
 
     let needle = trimmed.to_lowercase();
     let url = resolve_omnibox_with_search(trimmed, preferences.search_url_prefix());
+    let suppress_chrome_navigation =
+        active_tab_in_bank && crate::browser::chrome_pages::is_chrome_url(&url);
     let looks_like_address = url::Url::parse(trimmed).is_ok()
         || trimmed.contains('.')
         || trimmed.contains("://")
@@ -10793,34 +10860,33 @@ pub fn command_palette_items(
 
     // Put the navigation choices first. A typed query is most often a search,
     // and the new-tab variant must be visible without scrolling past matches.
-    if let Some(tab_id) = active_tab_id {
+    if !suppress_chrome_navigation {
+        if let Some(tab_id) = active_tab_id {
+            items.push(CommandPaletteItem {
+                icon: ICON_OPEN_IN_NEW.into(),
+                label: if looks_like_address {
+                    "Open in this tab".to_string()
+                } else {
+                    "Search in this tab".to_string()
+                },
+                subtitle: url.clone(),
+                action: CommandAction::Navigate {
+                    tab_id,
+                    url: url.clone(),
+                },
+            });
+        }
         items.push(CommandPaletteItem {
-            icon: ICON_OPEN_IN_NEW.into(),
+            icon: ICON_ADD.into(),
             label: if looks_like_address {
-                "Open in this tab".to_string()
+                "Open in a new tab".to_string()
             } else {
-                "Search in this tab".to_string()
+                "Search in a new tab".to_string()
             },
             subtitle: url.clone(),
-            action: CommandAction::Navigate {
-                tab_id,
-                url: url.clone(),
-            },
+            action: CommandAction::NewTab(Some(url)),
         });
     }
-    items.push(CommandPaletteItem {
-        icon: ICON_ADD.into(),
-        label: if looks_like_address {
-            "Open in a new tab".to_string()
-        } else {
-            "Search in a new tab".to_string()
-        },
-        subtitle: url,
-        action: CommandAction::NewTab(Some(resolve_omnibox_with_search(
-            trimmed,
-            preferences.search_url_prefix(),
-        ))),
-    });
 
     for tab in tabs {
         if tab.title.to_lowercase().contains(&needle) || tab.url.to_lowercase().contains(&needle) {
@@ -10912,6 +10978,17 @@ pub fn command_palette_items(
         });
     }
 
+    if !active_tab_in_bank {
+        for page in SUPPORTED_CHROME_PAGES {
+            if page.label.to_lowercase().contains(&needle)
+                || page.url.to_lowercase().contains(&needle)
+                || page.description.to_lowercase().contains(&needle)
+            {
+                items.push(chrome_page_item(page));
+            }
+        }
+    }
+
     items
 }
 
@@ -10929,6 +11006,18 @@ fn apply_command_item(
             tab_id: *tab_id,
             url: url.clone(),
         }),
+        CommandAction::OpenChromePage { url } => {
+            if let Some(tab_id) = state.active_tab_id {
+                actions.push(UiAction::Navigate {
+                    tab_id,
+                    url: url.clone(),
+                });
+            } else {
+                actions.push(UiAction::NewTab {
+                    url: Some(url.clone()),
+                });
+            }
+        }
         CommandAction::TogglePinTab(tab_id) => {
             actions.push(UiAction::TogglePinTab { tab_id: *tab_id })
         }
@@ -10957,35 +11046,44 @@ fn apply_command_item(
         CommandAction::OpenDownloads => state.open_downloads(),
         CommandAction::OpenHistory => actions.push(UiAction::OpenHistory),
         CommandAction::OpenBookmarkManager => state.open_bookmark_manager(),
-        CommandAction::BookmarkActiveTab => {
-            if active_tab_is_ephemeral(state) {
-                state.show_toast(
-                    ToastKind::Error,
-                    if active_tab_is_bank(state) {
-                        "Banking"
-                    } else {
-                        "Incognito"
-                    },
-                    "Bookmarks are unavailable in a private or Banking space",
-                );
-            } else if let Some((workspace_id, url)) = active_bookmark_key(state) {
-                actions.push(UiAction::DeleteBookmark { workspace_id, url });
-                state.show_toast(
-                    ToastKind::Success,
-                    "Bookmark removed",
-                    "Removed from this workspace",
-                );
-            } else if let Some(tab_id) = state.active_tab_id {
-                actions.push(UiAction::AddBookmark { tab_id });
-                state.show_toast(
-                    ToastKind::Success,
-                    "Bookmark saved",
-                    "Added to this workspace",
-                );
-            }
-        }
+        CommandAction::BookmarkActiveTab => toggle_active_tab_bookmark(state, actions),
     }
     state.close_command_palette();
+}
+
+/// Shared top-HUD and command-palette bookmark toggle for the active tab.
+fn toggle_active_tab_bookmark(state: &mut ChromeState, actions: &mut Vec<UiAction>) {
+    if active_tab_is_ephemeral(state) {
+        state.show_toast(
+            ToastKind::Error,
+            if active_tab_is_bank(state) {
+                "Banking"
+            } else {
+                "Incognito"
+            },
+            "Bookmarks are unavailable in a private or Banking space",
+        );
+    } else if let Some((workspace_id, url)) = active_bookmark_key(state) {
+        actions.push(UiAction::DeleteBookmark { workspace_id, url });
+        state.show_toast(
+            ToastKind::Success,
+            "Bookmark removed",
+            "Removed from this workspace",
+        );
+    } else if active_tab_has_unsupported_chrome_url(state) {
+        state.show_toast(
+            ToastKind::Error,
+            "Bookmark unavailable",
+            "Unsupported chrome:// pages cannot be bookmarked",
+        );
+    } else if let Some(tab_id) = state.active_tab_id {
+        actions.push(UiAction::AddBookmark { tab_id });
+        state.show_toast(
+            ToastKind::Success,
+            "Bookmark saved",
+            "Added to this workspace",
+        );
+    }
 }
 
 /// Apply one context-menu command. `CopyUrl` is handled here because it needs
@@ -11042,6 +11140,18 @@ pub fn active_tab_is_bank(state: &ChromeState) -> bool {
 /// whose persisted surfaces (bookmarks, history, downloads) are disabled.
 pub fn active_tab_is_ephemeral(state: &ChromeState) -> bool {
     active_tab_is_private(state) || active_tab_is_bank(state)
+}
+
+fn active_tab_has_unsupported_chrome_url(state: &ChromeState) -> bool {
+    let interstitial_matches = state.active_tab_id.is_some_and(|tab_id| {
+        state.interstitial.as_ref().is_some_and(|interstitial| {
+            interstitial.tab_id == tab_id
+                && interstitial.kind == InterstitialKind::UnsupportedChromePage
+        })
+    });
+    interstitial_matches
+        || active_tab(state)
+            .is_some_and(|tab| crate::browser::chrome_pages::is_unsupported_chrome_url(&tab.url))
 }
 
 /// Shared lookup for helpers that need the active tab's metadata.
@@ -11130,10 +11240,17 @@ pub fn format_history_time(last_visited: u64, now: u64) -> String {
 }
 
 /// Normalize a bookmark URL without silently turning plain text into a search.
-/// Only web/file documents may be stored; script-bearing schemes are rejected.
+/// Only web/file documents and supported `chrome://` pages may be stored;
+/// script-bearing and unsupported chrome schemes are rejected.
 pub fn normalize_bookmark_url(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
+        return None;
+    }
+    if crate::browser::chrome_pages::is_supported_chrome_url(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if crate::browser::chrome_pages::is_unsupported_chrome_url(trimmed) {
         return None;
     }
     if let Ok(parsed) = url::Url::parse(trimmed) {
@@ -11164,6 +11281,9 @@ pub fn resolve_omnibox_with_search(input: &str, search_url_prefix: &str) -> Stri
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return crate::config::DEFAULT_HOME_URL.to_string();
+    }
+    if crate::browser::chrome_pages::is_chrome_url(trimmed) {
+        return trimmed.to_string();
     }
 
     let search = || {
