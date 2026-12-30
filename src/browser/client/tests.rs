@@ -228,7 +228,12 @@ fn settings_access_popup_route_allows_chrome_urls_for_tabs_or_explanations() {
 #[test]
 fn settings_access_on_before_popup_routes_chrome_targets_to_new_tabs() {
     let (tx, rx) = crossbeam_channel::unbounded();
-    let handler = super::life_span_handler_for_test(31, 46, BrowserEventSender::new(tx, || {}));
+    let handler = super::life_span_handler_for_test(
+        31,
+        46,
+        crate::workspace::ContextBucket::Shared,
+        BrowserEventSender::new(tx, || {}),
+    );
 
     let mut settings_buf = Vec::new();
     let settings = borrowed_cef_string("chrome://settings", &mut settings_buf);
@@ -287,6 +292,47 @@ fn settings_access_on_before_popup_routes_chrome_targets_to_new_tabs() {
             background: true,
         } if url == "chrome://gpu/"
     ));
+}
+
+#[test]
+fn settings_access_banking_on_before_popup_blocks_chrome_targets() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let handler = super::life_span_handler_for_test(
+        33,
+        48,
+        crate::workspace::ContextBucket::Bank,
+        BrowserEventSender::new(tx, || {}),
+    );
+    let mut gpu_buf = Vec::new();
+    let gpu = borrowed_cef_string("chrome://gpu/", &mut gpu_buf);
+    let code = handler.on_before_popup(
+        None,
+        None,
+        0,
+        Some(&gpu),
+        None,
+        WindowOpenDisposition::NEW_FOREGROUND_TAB,
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(code, 1);
+    let events = drain_queued_events(&rx);
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, BrowserEvent::OpenUrlFromTab { .. })),
+        "Banking popup must not open an untracked tab: {events:?}"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        BrowserEvent::BankingConnectionBlocked { tab_id: 33, url, reason }
+            if url == "chrome://gpu/" && reason.contains("unapproved scheme")
+    )));
 }
 
 #[test]

@@ -5461,22 +5461,37 @@ fn settings_access_banking_chrome_navigation_uses_banking_gate_not_explanation()
             .iter()
             .find(|tab| tab.id == tab_id)
             .map(|tab| tab.url.as_str()),
-        Some("chrome://settings")
+        Some("https://bank.example/account"),
+        "Banking chrome navigation must not mutate the tab URL"
     );
-    assert!(manager
-        .pending_browser_spawns
-        .iter()
-        .any(|(id, _, _)| *id == tab_id));
-    assert!(!manager.drain_browser_spawns());
-    assert!(!manager
-        .pending_browser_spawns
-        .iter()
-        .any(|(id, _, _)| *id == tab_id));
-    assert!(manager.interstitial_by_tab.get(&tab_id).is_none());
     assert!(
-        !manager.bank_toasts.is_empty(),
-        "Banking spawn refusal should keep its existing toast policy"
+        !manager
+            .pending_browser_spawns
+            .iter()
+            .any(|(id, _, _)| *id == tab_id),
+        "Banking chrome navigation must fail closed before spawning"
     );
+    assert!(
+        manager
+            .bank_toasts
+            .iter()
+            .any(|(_, _, message)| { message.contains("unapproved scheme") }),
+        "Banking chrome navigation must queue the existing unapproved-scheme toast: {:?}",
+        manager.bank_toasts
+    );
+
+    let before_tabs = manager.tabs.len();
+    manager.handle_browser_event(BrowserEvent::OpenUrlFromTab {
+        tab_id,
+        url: "chrome://gpu/".to_string(),
+        background: false,
+    });
+    assert_eq!(
+        manager.tabs.len(),
+        before_tabs,
+        "Banking OpenUrlFromTab chrome defense must ignore the popup"
+    );
+    assert!(manager.interstitial_by_tab.get(&tab_id).is_none());
 
     manager.tab_browser_generations.insert(tab_id, 77);
     manager.tab_active_spawn_generation.remove(&tab_id);
@@ -5547,7 +5562,7 @@ fn settings_access_session_snapshots_exclude_unsupported_chrome_urls() {
 }
 
 #[test]
-fn settings_access_chrome_explanation_no_reload_and_title_preservation() {
+fn settings_access_unsupported_dismissal_without_browser_navigates_and_preserves_title() {
     let (mut manager, mut db_rx, tab_id) = test_manager_with_storage();
     manager.pending_browser_spawns.clear();
     manager.pending_navigation_checks.clear();
@@ -5572,11 +5587,11 @@ fn settings_access_chrome_explanation_no_reload_and_title_preservation() {
     assert_eq!(tab.url, "https://previous.example/page");
     assert_eq!(tab.title, "Previous page");
     assert!(
-        !manager
+        manager
             .pending_browser_spawns
             .iter()
-            .any(|(id, _, _)| *id == tab_id),
-        "dismissing an unchanged live page must not navigate/reload or spawn"
+            .any(|(id, url, _)| *id == tab_id && url == "https://previous.example/page"),
+        "dismissing without a live browser must navigate/recreate the previous page"
     );
     let commands = drain_db_commands(&mut db_rx);
     assert!(
@@ -5584,7 +5599,7 @@ fn settings_access_chrome_explanation_no_reload_and_title_preservation() {
             command,
             DbCommand::RecordVisit { .. } | DbCommand::UpdateHistoryTitle { .. }
         )),
-        "no-reload dismissal must not create a history visit: {commands:?}"
+        "dismissal navigation must not commit a visit without an AddressChange: {commands:?}"
     );
 
     let new_id = manager.create_tab(Some("chrome://settings".to_string()), true);
@@ -5605,8 +5620,12 @@ fn settings_access_chrome_explanation_no_reload_and_title_preservation() {
     assert_eq!(dismissed.url, manager.home_url);
     assert_eq!(
         dismissed.title, "New Tab",
-        "no-return dismissal must preserve the tab title"
+        "no-return chrome dismissal must preserve the tab title"
     );
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, url, _)| *id == new_id && url == &manager.home_url));
 }
 
 #[test]
@@ -5640,7 +5659,10 @@ fn settings_access_in_page_supported_chrome_load_failure_restores_previous_page(
         .get(&96)
         .expect("in-page load failure explanation");
     assert_eq!(interstitial.kind, InterstitialKind::ChromePageLoadFailed);
-    assert_eq!(interstitial.url, "chrome://gpu");
+    assert_eq!(
+        interstitial.url, "chrome://gpu/",
+        "load-failure copy must use the tracked pending requested URL"
+    );
     let tab = manager.tabs.iter().find(|tab| tab.id == 96).expect("tab");
     assert_eq!(tab.url, "https://previous.example/page");
 
@@ -5649,10 +5671,13 @@ fn settings_access_in_page_supported_chrome_load_failure_restores_previous_page(
     let restored = manager.tabs.iter().find(|tab| tab.id == 96).expect("tab");
     assert_eq!(restored.url, "https://previous.example/page");
     assert_eq!(restored.title, "Previous page");
-    assert!(!manager
-        .pending_browser_spawns
-        .iter()
-        .any(|(id, _, _)| *id == 96));
+    assert!(
+        manager
+            .pending_browser_spawns
+            .iter()
+            .any(|(id, url, _)| *id == 96 && url == "https://previous.example/page"),
+        "ChromePageLoadFailed dismissal must navigate/reload even without a live browser"
+    );
 }
 
 #[test]
@@ -5713,13 +5738,69 @@ fn settings_access_pending_chrome_navigation_clears_on_lifecycle() {
     manager.pending_browser_spawns.clear();
     manager.record_pending_chrome_navigation(tab_id, "chrome://gpu/", Some(5));
     assert!(manager.pending_chrome_navigations.contains_key(&tab_id));
+    assert!(manager.pending_navigation_returns.contains_key(&tab_id));
+
+    manager.handle_browser_event(BrowserEvent::AddressChange {
+        tab_id,
+        url: "about:blank".to_string(),
+        sequence: 0,
+    });
+    assert!(
+        manager.pending_chrome_navigations.contains_key(&tab_id),
+        "stale blank AddressChange must keep the pending chrome target"
+    );
+    assert!(manager.pending_navigation_returns.contains_key(&tab_id));
+
     manager.handle_browser_event(BrowserEvent::AddressChange {
         tab_id,
         url: "chrome://gpu/".to_string(),
         sequence: 0,
     });
     assert!(!manager.pending_chrome_navigations.contains_key(&tab_id));
+    assert!(!manager.pending_navigation_returns.contains_key(&tab_id));
 
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.url = "https://current.example/page".to_string();
+    }
+    manager.record_pending_chrome_navigation(tab_id, "chrome://gpu/", Some(5));
+    assert!(manager.pending_navigation_returns.contains_key(&tab_id));
+    manager.handle_ui_action(UiAction::Navigate {
+        tab_id,
+        url: "https://next.example/page".to_string(),
+    });
+    assert!(
+        !manager.pending_chrome_navigations.contains_key(&tab_id),
+        "non-chrome Navigate must clear the pending chrome target"
+    );
+
+    for action in [
+        UiAction::Reload {
+            tab_id,
+            ignore_cache: false,
+        },
+        UiAction::Stop { tab_id },
+        UiAction::GoBack { tab_id },
+        UiAction::GoForward { tab_id },
+    ] {
+        if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.url = "https://current.example/page".to_string();
+        }
+        manager.record_pending_chrome_navigation(tab_id, "chrome://gpu/", Some(5));
+        assert!(manager.pending_navigation_returns.contains_key(&tab_id));
+        manager.handle_ui_action(action);
+        assert!(
+            !manager.pending_chrome_navigations.contains_key(&tab_id),
+            "navigation action must clear the pending chrome target"
+        );
+        assert!(
+            !manager.pending_navigation_returns.contains_key(&tab_id),
+            "navigation action must clear the associated pending return target"
+        );
+    }
+
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.url = "https://current.example/page".to_string();
+    }
     manager.record_pending_chrome_navigation(tab_id, "chrome://gpu/", Some(5));
     manager.active_tab_id = None;
     if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
@@ -5730,6 +5811,9 @@ fn settings_access_pending_chrome_navigation_clears_on_lifecycle() {
     assert!(manager.hibernate_tab(tab_id));
     assert!(!manager.pending_chrome_navigations.contains_key(&tab_id));
 
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.url = "https://current.example/page".to_string();
+    }
     manager.record_pending_chrome_navigation(tab_id, "chrome://gpu/", Some(5));
     let mut isolated = Workspace::default_workspace();
     isolated.id = 2;
@@ -5746,6 +5830,9 @@ fn settings_access_pending_chrome_navigation_clears_on_lifecycle() {
     manager.move_tab_to_workspace(tab_id, 2);
     assert!(!manager.pending_chrome_navigations.contains_key(&tab_id));
 
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.url = "https://current.example/page".to_string();
+    }
     manager.record_pending_chrome_navigation(tab_id, "chrome://gpu/", Some(5));
     manager.close_all_browsers();
     assert!(manager.pending_chrome_navigations.is_empty());
@@ -5897,4 +5984,188 @@ fn settings_access_add_bookmark_accepts_supported_chrome_and_rejects_unsupported
         command,
         DbCommand::AddBookmark { url, .. } if url == "chrome://settings"
     )));
+}
+
+#[test]
+fn settings_access_malicious_dismissal_resets_blocked_title() {
+    let (mut manager, _db_rx, tab_id) = test_manager_with_storage();
+    manager.pending_browser_spawns.clear();
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.url = "https://malware.fixture.test/landing".to_string();
+        tab.title = "Blocked site".to_string();
+    }
+    manager.interstitial_by_tab.insert(
+        tab_id,
+        InterstitialState {
+            tab_id,
+            url: "https://malware.fixture.test/landing".to_string(),
+            source: "Cached threat feed".to_string(),
+            reason: "Matched local threat entry".to_string(),
+            kind: InterstitialKind::MaliciousSite,
+        },
+    );
+    manager.handle_ui_action(UiAction::DismissInterstitial { tab_id });
+    assert!(manager.interstitial_by_tab.get(&tab_id).is_none());
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("tab");
+    assert_eq!(tab.url, manager.home_url);
+    assert_eq!(
+        tab.title, "",
+        "malicious no-return dismissal must not leave 'Blocked site' behind"
+    );
+}
+
+#[test]
+fn settings_access_chrome_trailing_slash_failure_uses_pending_url_and_skips_self_return() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 101, "chrome://gpu");
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 101) {
+        tab.title = "GPU".to_string();
+    }
+    seed_reputation_generation(&mut manager, 101, 70);
+    manager.pending_browser_spawns.clear();
+
+    manager.handle_browser_event(BrowserEvent::ChromePageNavigationStarted {
+        tab_id: 101,
+        url: "chrome://gpu/".to_string(),
+        generation: 70,
+    });
+    let pending = manager
+        .pending_chrome_navigations
+        .get(&101)
+        .expect("pending chrome target");
+    assert_eq!(pending.url, "chrome://gpu/");
+    assert!(
+        pending.return_target.is_none(),
+        "trailing-slash equivalent page must not be stored as its own return target"
+    );
+    assert!(!manager.pending_navigation_returns.contains_key(&101));
+
+    manager
+        .event_sender
+        .send(BrowserEvent::ChromePageLoadFailed {
+            tab_id: 101,
+            url: "chrome://gpu".to_string(),
+            generation: 70,
+            error_text: "ERR_FAILED".to_string(),
+        })
+        .expect("send trailing-slash load failure");
+    assert!(manager.pump_events());
+    let interstitial = manager
+        .interstitial_by_tab
+        .get(&101)
+        .expect("trailing-slash failure explanation");
+    assert_eq!(
+        interstitial.url, "chrome://gpu/",
+        "failure copy must use the tracked pending requested URL"
+    );
+    assert!(!manager.interstitial_return_targets.contains_key(&101));
+}
+
+#[test]
+fn settings_access_chrome_navigation_started_generation_and_bank_checks() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 102, "https://previous.example/page");
+    manager.tab_browser_generations.insert(102, 55);
+    manager.tab_active_spawn_generation.remove(&102);
+
+    manager.handle_browser_event(BrowserEvent::ChromePageNavigationStarted {
+        tab_id: 102,
+        url: "chrome://gpu/".to_string(),
+        generation: 54,
+    });
+    assert!(
+        !manager.pending_chrome_navigations.contains_key(&102),
+        "stale navigation-started generation must be ignored"
+    );
+    manager.handle_browser_event(BrowserEvent::ChromePageNavigationStarted {
+        tab_id: 102,
+        url: "chrome://gpu/".to_string(),
+        generation: 55,
+    });
+    assert_eq!(
+        manager
+            .pending_chrome_navigations
+            .get(&102)
+            .map(|pending| (pending.url.as_str(), pending.generation)),
+        Some(("chrome://gpu/", Some(55)))
+    );
+
+    let mut bank_manager = bank_test_manager(test_workspace_cache_root());
+    let bank_id = add_bank_test_tab(&mut bank_manager);
+    bank_manager.tab_browser_generations.insert(bank_id, 77);
+    bank_manager.tab_active_spawn_generation.remove(&bank_id);
+    bank_manager.handle_browser_event(BrowserEvent::ChromePageNavigationStarted {
+        tab_id: bank_id,
+        url: "chrome://gpu/".to_string(),
+        generation: 77,
+    });
+    assert!(
+        !bank_manager
+            .pending_chrome_navigations
+            .contains_key(&bank_id),
+        "Banking tabs must ignore ChromePageNavigationStarted"
+    );
+}
+
+#[test]
+fn settings_access_chrome_interstitial_and_pending_urls_are_bounded() {
+    let max_chars = crate::browser::chrome_pages::MAX_CHROME_URL_CHARS;
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 103, "https://previous.example/page");
+    seed_reputation_generation(&mut manager, 103, 80);
+    let huge_unsupported = format!("chrome://settings/{}", "a".repeat(8000));
+    manager.handle_browser_event(BrowserEvent::ChromePageUnsupported {
+        tab_id: 103,
+        url: huge_unsupported,
+        generation: 80,
+    });
+    let interstitial = manager
+        .interstitial_by_tab
+        .get(&103)
+        .expect("bounded unsupported interstitial");
+    assert_eq!(interstitial.url.chars().count(), max_chars);
+    assert!(interstitial.url.starts_with("chrome://settings/"));
+
+    add_reputation_test_tab(&mut manager, 104, "https://previous.example/page");
+    seed_reputation_generation(&mut manager, 104, 81);
+    let huge_supported = format!("chrome://gpu/{}", "b".repeat(8000));
+    manager.handle_browser_event(BrowserEvent::ChromePageNavigationStarted {
+        tab_id: 104,
+        url: huge_supported,
+        generation: 81,
+    });
+    let pending = manager
+        .pending_chrome_navigations
+        .get(&104)
+        .expect("bounded pending chrome target");
+    assert_eq!(pending.url.chars().count(), max_chars);
+    assert!(pending.url.starts_with("chrome://gpu/"));
+}
+
+#[test]
+fn settings_access_restore_accepts_uppercase_view_source() {
+    assert_eq!(
+        TabManager::sanitize_restored_url("VIEW-SOURCE:https://example.com/"),
+        "VIEW-SOURCE:https://example.com/"
+    );
+    assert_eq!(
+        TabManager::sanitize_restored_url("View-Source:http://example.com/path"),
+        "View-Source:http://example.com/path"
+    );
+    assert_eq!(
+        TabManager::sanitize_restored_url("VIEW-SOURCE:file:///tmp/page.html"),
+        "VIEW-SOURCE:file:///tmp/page.html"
+    );
+    assert_eq!(
+        TabManager::sanitize_restored_url("VIEW-SOURCE:javascript:alert(1)"),
+        crate::config::DEFAULT_HOME_URL
+    );
+    assert_eq!(
+        TabManager::sanitize_restored_url("view-source:chrome://settings"),
+        crate::config::DEFAULT_HOME_URL
+    );
 }

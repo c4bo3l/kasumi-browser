@@ -4172,6 +4172,24 @@ fn settings_access_banking_palette_omits_chrome_page_rows() {
             "Banking palette must omit chrome pages for query {query:?}"
         );
     }
+    for query in [
+        "chrome://settings",
+        "chrome://gpu/",
+        "view-source:chrome://gpu/",
+    ] {
+        let items = command_palette_items(query, &[bank.clone()], Some(9), &prefs);
+        assert!(
+            items.iter().all(|item| match &item.action {
+                CommandAction::Navigate { url, .. } | CommandAction::NewTab(Some(url)) => {
+                    !crate::browser::chrome_pages::is_chrome_url(url)
+                }
+                CommandAction::NewTab(None) => true,
+                CommandAction::OpenChromePage { .. } => false,
+                _ => true,
+            }),
+            "Banking palette must omit generic chrome:// navigation rows for {query:?}: {items:?}"
+        );
+    }
     let normal = tab(10, "Docs", "https://docs.example/");
     let items = command_palette_items("", &[normal], Some(10), &prefs);
     assert!(items
@@ -4247,6 +4265,19 @@ fn settings_access_palette_filters_chrome_pages_by_label_url_and_description() {
         }
     );
     assert_eq!(chrome_rows[0].label, "GPU status");
+
+    let items = command_palette_items("gpu stat", &[], Some(7), &prefs);
+    let chrome_rows: Vec<_> = items
+        .iter()
+        .filter(|item| matches!(item.action, CommandAction::OpenChromePage { .. }))
+        .collect();
+    assert_eq!(chrome_rows.len(), 1);
+    assert_eq!(
+        chrome_rows[0].action,
+        CommandAction::OpenChromePage {
+            url: "chrome://gpu/".to_string(),
+        }
+    );
 }
 
 #[test]
@@ -4407,6 +4438,16 @@ fn settings_access_interstitial_renders_copy_per_kind() {
     assert!(failed.contains("Back to previous page"));
     assert!(!failed.contains("Dangerous site blocked"));
     assert!(actions.is_empty());
+
+    let (malicious_long, _) = render_text(
+        InterstitialKind::MaliciousSite,
+        "https://malware.fixture.test/",
+        &format!("{}SENTINEL", "x".repeat(230)),
+    );
+    assert!(
+        !malicious_long.contains("SENTINEL"),
+        "malicious reasons must stay truncated at 220 characters"
+    );
 }
 
 #[test]
@@ -4603,5 +4644,35 @@ fn settings_access_chrome_bookmark_editor_enables_only_supported_chrome_urls() {
     assert!(
         actions.is_empty(),
         "unsupported chrome URL must leave Save disabled: {actions:?}"
+    );
+}
+
+#[test]
+fn settings_access_bookmark_command_rejects_unsupported_chrome_url() {
+    let mut state = ChromeState::default();
+    state.tabs = vec![tab(7, "Settings", "chrome://settings")];
+    state.active_tab_id = Some(7);
+    let mut actions = Vec::new();
+    apply_command_item(&CommandAction::BookmarkActiveTab, &mut state, &mut actions);
+    assert!(
+        actions.is_empty(),
+        "unsupported chrome page must not emit AddBookmark: {actions:?}"
+    );
+    let toast = state
+        .toast
+        .as_ref()
+        .expect("error toast for unsupported page");
+    assert_eq!(toast.kind, ToastKind::Error);
+    assert!(toast.message.contains("Unsupported chrome://"));
+
+    state.toast = None;
+    actions.clear();
+    state.tabs = vec![tab(8, "GPU", "chrome://gpu/")];
+    state.active_tab_id = Some(8);
+    apply_command_item(&CommandAction::BookmarkActiveTab, &mut state, &mut actions);
+    assert_eq!(actions, vec![UiAction::AddBookmark { tab_id: 8 }]);
+    assert_eq!(
+        state.toast.as_ref().map(|toast| toast.kind),
+        Some(ToastKind::Success)
     );
 }

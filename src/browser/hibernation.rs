@@ -957,6 +957,20 @@ struct PendingChromeNavigation {
     return_target: Option<InterstitialReturnTarget>,
 }
 
+fn chrome_urls_match(left: &str, right: &str) -> bool {
+    if chrome_pages::is_chrome_url(left) && chrome_pages::is_chrome_url(right) {
+        match (
+            chrome_pages::chrome_url_key(left),
+            chrome_pages::chrome_url_key(right),
+        ) {
+            (Some(left_key), Some(right_key)) => left_key == right_key,
+            _ => left == right,
+        }
+    } else {
+        left == right
+    }
+}
+
 pub struct TabManager {
     pub tabs: Vec<Tab>,
     pub active_tab_id: Option<u64>,
@@ -3958,8 +3972,8 @@ impl TabManager {
         if chrome_pages::is_supported_chrome_url(trimmed) {
             return trimmed.to_string();
         }
-        if let Some(inner) = trimmed.strip_prefix("view-source:") {
-            if let Ok(parsed) = url::Url::parse(inner.trim()) {
+        if let Some(inner) = chrome_pages::strip_view_source_prefix(trimmed) {
+            if let Ok(parsed) = url::Url::parse(inner) {
                 if matches!(parsed.scheme(), "http" | "https" | "file") {
                     return trimmed.to_string();
                 }
@@ -6436,7 +6450,8 @@ impl TabManager {
         url: &str,
         generation: Option<u64>,
     ) {
-        let Some(key) = chrome_pages::chrome_url_key(url) else {
+        let url = chrome_pages::bounded_chrome_url(url);
+        let Some(key) = chrome_pages::chrome_url_key(&url) else {
             return;
         };
         let Some((tab_url, tab_title)) = self
@@ -6447,9 +6462,7 @@ impl TabManager {
         else {
             return;
         };
-        if chrome_pages::chrome_url_key(&tab_url).as_deref() != Some(key.as_str())
-            && !is_blank_navigation_url(&tab_url)
-        {
+        if !chrome_urls_match(&tab_url, &url) && !is_blank_navigation_url(&tab_url) {
             self.pending_navigation_returns
                 .entry(tab_id)
                 .or_insert(InterstitialReturnTarget {
@@ -6461,12 +6474,26 @@ impl TabManager {
         self.pending_chrome_navigations.insert(
             tab_id,
             PendingChromeNavigation {
-                url: url.to_string(),
+                url,
                 key,
                 generation,
                 return_target,
             },
         );
+    }
+
+    fn clear_pending_chrome_navigation(&mut self, tab_id: u64, clear_return: bool) {
+        let pending = self.pending_chrome_navigations.remove(&tab_id);
+        if clear_return {
+            if let Some(pending) = pending {
+                if pending.return_target.as_ref().is_some()
+                    && pending.return_target.as_ref()
+                        == self.pending_navigation_returns.get(&tab_id)
+                {
+                    self.pending_navigation_returns.remove(&tab_id);
+                }
+            }
+        }
     }
 
     /// True when an event for `tab_id` came from the currently installed CEF
@@ -6506,6 +6533,7 @@ impl TabManager {
             return;
         }
         self.pending_chrome_navigations.remove(&tab_id);
+        let url = chrome_pages::bounded_chrome_url(&url);
         let had_interstitial = self.interstitial_by_tab.contains_key(&tab_id);
         if !had_interstitial {
             let previous = self
@@ -6518,7 +6546,7 @@ impl TabManager {
                         title: tab.map(|tab| tab.title.clone()).unwrap_or_default(),
                     }
                 });
-            if previous.url != url && !is_blank_navigation_url(&previous.url) {
+            if !chrome_urls_match(&previous.url, &url) && !is_blank_navigation_url(&previous.url) {
                 self.interstitial_return_targets
                     .entry(tab_id)
                     .or_insert(previous);
@@ -6569,7 +6597,7 @@ impl TabManager {
                     title: previous_title,
                 },
             );
-            if previous.url != url && !is_blank_navigation_url(&previous.url) {
+            if !chrome_urls_match(&previous.url, &url) && !is_blank_navigation_url(&previous.url) {
                 self.interstitial_return_targets
                     .entry(tab_id)
                     .or_insert(previous);
@@ -6660,7 +6688,15 @@ impl TabManager {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
             return;
         };
-        if interstitial.kind != InterstitialKind::MaliciousSite && tab.url == target {
+        let live_main_frame = tab
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.main_frame())
+            .is_some();
+        if interstitial.kind == InterstitialKind::UnsupportedChromePage
+            && live_main_frame
+            && chrome_urls_match(&tab.url, &target)
+        {
             // The live page was never navigated away from; clear only the
             // explanation instead of reloading and creating a new visit.
             if let Some(previous) = previous.as_ref() {
@@ -6669,7 +6705,12 @@ impl TabManager {
             return;
         }
         tab.url = target.clone();
-        if let Some(previous) = previous.as_ref() {
+        if interstitial.kind == InterstitialKind::MaliciousSite {
+            tab.title = previous
+                .as_ref()
+                .map(|previous| previous.title.clone())
+                .unwrap_or_default();
+        } else if let Some(previous) = previous.as_ref() {
             tab.title = previous.title.clone();
         }
         self.handle_ui_action(UiAction::Navigate {
@@ -7554,8 +7595,8 @@ impl TabManager {
                     // about:blank/address update or record history.
                     return;
                 }
-                self.pending_chrome_navigations.remove(&tab_id);
                 if !is_blank_navigation_url(&url) {
+                    self.pending_chrome_navigations.remove(&tab_id);
                     self.pending_navigation_returns.remove(&tab_id);
                 }
                 self.find_auth.remove(&tab_id);
@@ -7706,6 +7747,7 @@ impl TabManager {
                 if !self.event_matches_live_generation(tab_id, generation) {
                     return;
                 }
+                let url = chrome_pages::bounded_chrome_url(&url);
                 if !chrome_pages::is_unsupported_chrome_url(&url) {
                     return;
                 }
@@ -7727,6 +7769,7 @@ impl TabManager {
                 if !self.event_matches_live_generation(tab_id, generation) {
                     return;
                 }
+                let url = chrome_pages::bounded_chrome_url(&url);
                 if !chrome_pages::is_supported_chrome_url(&url) {
                     return;
                 }
@@ -7744,6 +7787,7 @@ impl TabManager {
                 if !self.event_matches_live_generation(tab_id, generation) {
                     return;
                 }
+                let url = chrome_pages::bounded_chrome_url(&url);
                 if !chrome_pages::is_supported_chrome_url(&url) {
                     return;
                 }
@@ -7770,7 +7814,10 @@ impl TabManager {
                 if !matches_target {
                     return;
                 }
-                let return_target = pending_target.and_then(|pending| pending.return_target);
+                let (display_url, return_target) = match pending_target {
+                    Some(pending) => (pending.url, pending.return_target),
+                    None => (url, None),
+                };
                 self.pending_chrome_navigations.remove(&tab_id);
                 if let Some(previous) = return_target {
                     self.pending_navigation_returns
@@ -7779,7 +7826,7 @@ impl TabManager {
                 }
                 self.show_chrome_page_interstitial(
                     tab_id,
-                    url,
+                    display_url,
                     InterstitialKind::ChromePageLoadFailed,
                     Some(&error_text),
                 );
@@ -8379,6 +8426,9 @@ impl TabManager {
                 else {
                     return;
                 };
+                if Self::is_bank_workspace(source_workspace) && chrome_pages::is_chrome_url(&url) {
+                    return;
+                }
                 if Self::is_private_workspace(source_workspace) {
                     self.ensure_private_workspace();
                 } else if Self::is_bank_workspace(source_workspace) {
@@ -9276,6 +9326,28 @@ impl TabManager {
                 self.focus_tab(tab_id);
             }
             UiAction::Navigate { tab_id, url } => {
+                if chrome_pages::is_chrome_url(&url) && self.tab_is_bank_workspace(tab_id) {
+                    self.clear_pending_chrome_navigation(tab_id, false);
+                    let (_, event) = banking::banking_navigation_outcome(
+                        true,
+                        true,
+                        tab_id,
+                        Some(("GET", url.as_str())),
+                    );
+                    if let Some(BrowserEvent::BankingConnectionBlocked {
+                        url: blocked_url,
+                        reason,
+                        ..
+                    }) = event
+                    {
+                        banking::log_banking_navigation_blocked(tab_id, &blocked_url, &reason);
+                        self.queue_bank_toast(ToastKind::Error, "Banking", reason);
+                    }
+                    return;
+                }
+                if !chrome_pages::is_chrome_url(&url) {
+                    self.clear_pending_chrome_navigation(tab_id, false);
+                }
                 if chrome_pages::is_unsupported_chrome_url(&url)
                     && !self.tab_is_bank_workspace(tab_id)
                 {
@@ -9341,6 +9413,7 @@ impl TabManager {
                 }
             }
             UiAction::GoBack { tab_id } => {
+                self.clear_pending_chrome_navigation(tab_id, true);
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     if let Some(ref browser) = tab.browser {
                         browser.go_back();
@@ -9348,6 +9421,7 @@ impl TabManager {
                 }
             }
             UiAction::GoForward { tab_id } => {
+                self.clear_pending_chrome_navigation(tab_id, true);
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     if let Some(ref browser) = tab.browser {
                         browser.go_forward();
@@ -9358,6 +9432,7 @@ impl TabManager {
                 tab_id,
                 ignore_cache,
             } => {
+                self.clear_pending_chrome_navigation(tab_id, true);
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     if let Some(ref browser) = tab.browser {
                         if ignore_cache {
@@ -9369,6 +9444,7 @@ impl TabManager {
                 }
             }
             UiAction::Stop { tab_id } => {
+                self.clear_pending_chrome_navigation(tab_id, true);
                 self.cancel_pending_reputation_for_tab(tab_id);
                 self.pending_navigation_checks.remove(&tab_id);
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {

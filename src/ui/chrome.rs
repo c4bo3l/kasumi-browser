@@ -4409,34 +4409,14 @@ impl ChromeRenderer {
                             );
                             let ephemeral_active = active_tab_is_ephemeral(state);
                             if bookmark_response.clicked() {
-                                if ephemeral_active {
-                                    state.show_toast(
-                                        ToastKind::Error,
-                                        if active_tab_is_bank(state) {
-                                            "Banking"
-                                        } else {
-                                            "Incognito"
-                                        },
-                                        "Bookmarks are unavailable in a private or Banking space",
-                                    );
-                                } else if let Some((workspace_id, url)) = bookmark_key.clone() {
-                                    actions.push(UiAction::DeleteBookmark { workspace_id, url });
-                                    state.show_toast(
-                                        ToastKind::Success,
-                                        "Bookmark removed",
-                                        "Removed from this workspace",
-                                    );
-                                } else if let Some(tab_id) = state.active_tab_id {
-                                    actions.push(UiAction::AddBookmark { tab_id });
-                                    state.show_toast(
-                                        ToastKind::Success,
-                                        "Bookmark saved",
-                                        "Added to this workspace",
-                                    );
-                                }
+                                toggle_active_tab_bookmark(state, actions);
                             }
+                            let unsupported_chrome_bookmark =
+                                active_tab_has_unsupported_chrome_url(state);
                             let bookmark_tooltip = if ephemeral_active {
                                 "Bookmarks are unavailable in Incognito or Banking".to_string()
+                            } else if unsupported_chrome_bookmark {
+                                "Unsupported chrome:// pages cannot be bookmarked".to_string()
                             } else if is_bookmarked {
                                 "Remove bookmark".to_string()
                             } else {
@@ -4868,10 +4848,12 @@ impl ChromeRenderer {
         let screen = ctx.viewport_rect();
         let url_text = sanitize_interstitial_field(&interstitial.url, 180);
         let source_text = sanitize_interstitial_field(&interstitial.source, 120);
-        let reason_text = sanitize_interstitial_field(
-            &interstitial.reason,
-            crate::browser::chrome_pages::INTERSTITIAL_REASON_RENDER_LIMIT,
-        );
+        let reason_limit = if interstitial.kind == InterstitialKind::MaliciousSite {
+            220
+        } else {
+            crate::browser::chrome_pages::INTERSTITIAL_REASON_RENDER_LIMIT
+        };
+        let reason_text = sanitize_interstitial_field(&interstitial.reason, reason_limit);
         let (title, intro, url_heading, action_label) = match interstitial.kind {
             InterstitialKind::MaliciousSite => (
                 "Dangerous site blocked",
@@ -10866,6 +10848,8 @@ pub fn command_palette_items(
 
     let needle = trimmed.to_lowercase();
     let url = resolve_omnibox_with_search(trimmed, preferences.search_url_prefix());
+    let suppress_chrome_navigation =
+        active_tab_in_bank && crate::browser::chrome_pages::is_chrome_url(&url);
     let looks_like_address = url::Url::parse(trimmed).is_ok()
         || trimmed.contains('.')
         || trimmed.contains("://")
@@ -10874,34 +10858,33 @@ pub fn command_palette_items(
 
     // Put the navigation choices first. A typed query is most often a search,
     // and the new-tab variant must be visible without scrolling past matches.
-    if let Some(tab_id) = active_tab_id {
+    if !suppress_chrome_navigation {
+        if let Some(tab_id) = active_tab_id {
+            items.push(CommandPaletteItem {
+                icon: ICON_OPEN_IN_NEW.into(),
+                label: if looks_like_address {
+                    "Open in this tab".to_string()
+                } else {
+                    "Search in this tab".to_string()
+                },
+                subtitle: url.clone(),
+                action: CommandAction::Navigate {
+                    tab_id,
+                    url: url.clone(),
+                },
+            });
+        }
         items.push(CommandPaletteItem {
-            icon: ICON_OPEN_IN_NEW.into(),
+            icon: ICON_ADD.into(),
             label: if looks_like_address {
-                "Open in this tab".to_string()
+                "Open in a new tab".to_string()
             } else {
-                "Search in this tab".to_string()
+                "Search in a new tab".to_string()
             },
             subtitle: url.clone(),
-            action: CommandAction::Navigate {
-                tab_id,
-                url: url.clone(),
-            },
+            action: CommandAction::NewTab(Some(url)),
         });
     }
-    items.push(CommandPaletteItem {
-        icon: ICON_ADD.into(),
-        label: if looks_like_address {
-            "Open in a new tab".to_string()
-        } else {
-            "Search in a new tab".to_string()
-        },
-        subtitle: url,
-        action: CommandAction::NewTab(Some(resolve_omnibox_with_search(
-            trimmed,
-            preferences.search_url_prefix(),
-        ))),
-    });
 
     for tab in tabs {
         if tab.title.to_lowercase().contains(&needle) || tab.url.to_lowercase().contains(&needle) {
@@ -11061,35 +11044,44 @@ fn apply_command_item(
         CommandAction::OpenDownloads => state.open_downloads(),
         CommandAction::OpenHistory => actions.push(UiAction::OpenHistory),
         CommandAction::OpenBookmarkManager => state.open_bookmark_manager(),
-        CommandAction::BookmarkActiveTab => {
-            if active_tab_is_ephemeral(state) {
-                state.show_toast(
-                    ToastKind::Error,
-                    if active_tab_is_bank(state) {
-                        "Banking"
-                    } else {
-                        "Incognito"
-                    },
-                    "Bookmarks are unavailable in a private or Banking space",
-                );
-            } else if let Some((workspace_id, url)) = active_bookmark_key(state) {
-                actions.push(UiAction::DeleteBookmark { workspace_id, url });
-                state.show_toast(
-                    ToastKind::Success,
-                    "Bookmark removed",
-                    "Removed from this workspace",
-                );
-            } else if let Some(tab_id) = state.active_tab_id {
-                actions.push(UiAction::AddBookmark { tab_id });
-                state.show_toast(
-                    ToastKind::Success,
-                    "Bookmark saved",
-                    "Added to this workspace",
-                );
-            }
-        }
+        CommandAction::BookmarkActiveTab => toggle_active_tab_bookmark(state, actions),
     }
     state.close_command_palette();
+}
+
+/// Shared top-HUD and command-palette bookmark toggle for the active tab.
+fn toggle_active_tab_bookmark(state: &mut ChromeState, actions: &mut Vec<UiAction>) {
+    if active_tab_is_ephemeral(state) {
+        state.show_toast(
+            ToastKind::Error,
+            if active_tab_is_bank(state) {
+                "Banking"
+            } else {
+                "Incognito"
+            },
+            "Bookmarks are unavailable in a private or Banking space",
+        );
+    } else if active_tab_has_unsupported_chrome_url(state) {
+        state.show_toast(
+            ToastKind::Error,
+            "Bookmark unavailable",
+            "Unsupported chrome:// pages cannot be bookmarked",
+        );
+    } else if let Some((workspace_id, url)) = active_bookmark_key(state) {
+        actions.push(UiAction::DeleteBookmark { workspace_id, url });
+        state.show_toast(
+            ToastKind::Success,
+            "Bookmark removed",
+            "Removed from this workspace",
+        );
+    } else if let Some(tab_id) = state.active_tab_id {
+        actions.push(UiAction::AddBookmark { tab_id });
+        state.show_toast(
+            ToastKind::Success,
+            "Bookmark saved",
+            "Added to this workspace",
+        );
+    }
 }
 
 /// Apply one context-menu command. `CopyUrl` is handled here because it needs
@@ -11146,6 +11138,11 @@ pub fn active_tab_is_bank(state: &ChromeState) -> bool {
 /// whose persisted surfaces (bookmarks, history, downloads) are disabled.
 pub fn active_tab_is_ephemeral(state: &ChromeState) -> bool {
     active_tab_is_private(state) || active_tab_is_bank(state)
+}
+
+fn active_tab_has_unsupported_chrome_url(state: &ChromeState) -> bool {
+    active_tab(state)
+        .is_some_and(|tab| crate::browser::chrome_pages::is_unsupported_chrome_url(&tab.url))
 }
 
 /// Shared lookup for helpers that need the active tab's metadata.

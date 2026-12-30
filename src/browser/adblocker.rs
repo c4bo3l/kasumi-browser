@@ -548,6 +548,7 @@ pub fn route_open_url(url: &str, disposition: WindowOpenDisposition) -> Option<(
 fn route_open_urlfrom_tab_request(
     tab_id: u64,
     generation: u64,
+    is_bank: bool,
     target_url: Option<&str>,
     disposition: WindowOpenDisposition,
     event_sender: &BrowserEventSender,
@@ -555,6 +556,18 @@ fn route_open_urlfrom_tab_request(
     let Some(target_url) = target_url else {
         return 0;
     };
+    if is_bank && crate::browser::chrome_pages::is_chrome_url(target_url) {
+        let trimmed = target_url.trim();
+        if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\0') {
+            return 0;
+        }
+        let (code, event) =
+            banking::banking_navigation_outcome(true, true, tab_id, Some(("GET", trimmed)));
+        if let Some(event) = event {
+            let _ = event_sender.send(event);
+        }
+        return code;
+    }
     let Some((url, background)) = route_open_url(target_url, disposition) else {
         if crate::browser::chrome_pages::is_unsupported_chrome_url(target_url) {
             let trimmed = target_url.trim();
@@ -638,6 +651,7 @@ wrap_request_handler! {
             route_open_urlfrom_tab_request(
                 self.tab_id,
                 self.generation,
+                self.is_bank,
                 target_url.as_deref(),
                 target_disposition,
                 &self.event_sender,
@@ -680,21 +694,27 @@ impl TabRequestHandler {
         if !self.is_bank && is_main_frame {
             if let Some((_, url)) = request {
                 if crate::browser::chrome_pages::is_unsupported_chrome_url(url) {
-                    let _ = self.event_sender.send(BrowserEvent::ChromePageUnsupported {
-                        tab_id: self.tab_id,
-                        url: url.to_string(),
-                        generation: self.generation,
-                    });
+                    let bounded = crate::browser::chrome_pages::bounded_chrome_url(url);
+                    if !bounded.is_empty() {
+                        let _ = self.event_sender.send(BrowserEvent::ChromePageUnsupported {
+                            tab_id: self.tab_id,
+                            url: bounded,
+                            generation: self.generation,
+                        });
+                    }
                     return 1;
                 }
                 if crate::browser::chrome_pages::is_supported_chrome_url(url) {
-                    let _ = self
-                        .event_sender
-                        .send(BrowserEvent::ChromePageNavigationStarted {
-                            tab_id: self.tab_id,
-                            url: url.to_string(),
-                            generation: self.generation,
-                        });
+                    let bounded = crate::browser::chrome_pages::bounded_chrome_url(url);
+                    if !bounded.is_empty() {
+                        let _ = self
+                            .event_sender
+                            .send(BrowserEvent::ChromePageNavigationStarted {
+                                tab_id: self.tab_id,
+                                url: bounded,
+                                generation: self.generation,
+                            });
+                    }
                 }
             }
         }
@@ -771,11 +791,6 @@ impl TabRequestHandler {
 fn request_handler_bank_flag_recorder() -> &'static Mutex<Vec<(u64, u64, bool)>> {
     static RECORDER: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
     &RECORDER
-}
-
-#[cfg(test)]
-pub(crate) fn take_created_request_handler_bank_flag(tab_id: u64) -> Option<bool> {
-    take_created_request_handler_wiring(tab_id).map(|(_, _, is_bank)| is_bank)
 }
 
 #[cfg(test)]

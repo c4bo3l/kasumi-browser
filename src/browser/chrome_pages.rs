@@ -97,21 +97,45 @@ pub const SUPPORTED_CHROME_PAGES: &[ChromePage] = &[
 /// helpers below bound their URL/error budgets so their complete output always
 /// fits inside this UI limit.
 pub const INTERSTITIAL_REASON_RENDER_LIMIT: usize = 480;
+/// Maximum characters stored for chrome-page URLs in pending/interstitial state.
+pub const MAX_CHROME_URL_CHARS: usize = 4096;
+const MAX_VIEW_SOURCE_LAYERS: usize = 8;
 const REASON_URL_BUDGET: usize = 96;
 const REASON_ERROR_BUDGET: usize = 160;
 
-/// True when `raw` uses the `chrome:` URL scheme (including malformed
-/// `chrome://` inputs and `view-source:` wrappers around chrome URLs that must
-/// be explained instead of sent to CEF).
-pub fn is_chrome_url(raw: &str) -> bool {
+/// Bound a chrome-page URL for storage, trimming surrounding whitespace and
+/// truncating on a UTF-8 character boundary.
+pub fn bounded_chrome_url(raw: &str) -> String {
+    raw.trim().chars().take(MAX_CHROME_URL_CHARS).collect()
+}
+
+/// Strip one case-insensitive `view-source:` prefix and return the trimmed
+/// inner URL.
+pub fn strip_view_source_prefix(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if let Some(inner) = trimmed
+    trimmed
         .get(.."view-source:".len())
         .filter(|prefix| prefix.eq_ignore_ascii_case("view-source:"))
         .and_then(|_| trimmed.get("view-source:".len()..))
-    {
-        return is_chrome_url(inner.trim());
+        .map(str::trim)
+}
+
+fn strip_view_source_layers(raw: &str) -> &str {
+    let mut current = raw.trim();
+    for _ in 0..MAX_VIEW_SOURCE_LAYERS {
+        match strip_view_source_prefix(current) {
+            Some(inner) => current = inner,
+            None => break,
+        }
     }
+    current
+}
+
+/// True when `raw` uses the `chrome:` URL scheme (including malformed
+/// `chrome://` inputs and bounded `view-source:` wrappers around chrome URLs
+/// that must be explained instead of sent to CEF).
+pub fn is_chrome_url(raw: &str) -> bool {
+    let trimmed = strip_view_source_layers(raw);
     let has_chrome_scheme = trimmed
         .get(.."chrome:".len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("chrome:"));
@@ -206,13 +230,7 @@ pub fn unsupported_reason(raw: &str) -> String {
     } else {
         requested
     };
-    let host_source = raw
-        .trim()
-        .get(.."view-source:".len())
-        .filter(|prefix| prefix.eq_ignore_ascii_case("view-source:"))
-        .and_then(|_| raw.trim().get("view-source:".len()..))
-        .map(str::trim)
-        .unwrap_or(raw.trim());
+    let host_source = strip_view_source_layers(raw);
     match chrome_host(host_source).as_deref() {
         Some("settings") => format!(
             "Kasumi cannot open {requested} because CEF does not implement Chromium's WebUI settings page. Use Kasumi's native Settings (Cmd/Ctrl+,) instead; no Chrome profile was read."

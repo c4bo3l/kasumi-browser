@@ -689,7 +689,25 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
             if let Some(url) = target_url {
-                let Some(url_str) = validate_popup_route_url(&cef_string_to_string(url)) else {
+                let target_url = cef_string_to_string(url);
+                if matches!(self.context_bucket, ContextBucket::Bank)
+                    && crate::browser::chrome_pages::is_chrome_url(&target_url)
+                {
+                    let trimmed = target_url.trim();
+                    if !trimmed.is_empty() && trimmed.len() <= 4096 && !trimmed.contains('\0') {
+                        let (_, event) = banking::banking_navigation_outcome(
+                            true,
+                            true,
+                            self.tab_id,
+                            Some(("GET", trimmed)),
+                        );
+                        if let Some(event) = event {
+                            let _ = self.event_sender.send(event);
+                        }
+                    }
+                    return 1;
+                }
+                let Some(url_str) = validate_popup_route_url(&target_url) else {
                     tracing::warn!(
                         "Blocked popup for tab {} with disallowed target scheme",
                         self.tab_id
@@ -1998,9 +2016,10 @@ pub fn create_tab_client(
 pub(crate) fn life_span_handler_for_test(
     tab_id: u64,
     generation: u64,
+    context_bucket: ContextBucket,
     event_sender: BrowserEventSender,
 ) -> LifeSpanHandler {
-    TabLifeSpanHandler::new(tab_id, generation, ContextBucket::Shared, event_sender)
+    TabLifeSpanHandler::new(tab_id, generation, context_bucket, event_sender)
 }
 
 #[cfg(test)]

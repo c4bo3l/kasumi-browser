@@ -1,7 +1,8 @@
 use super::{
     chrome_url_key, is_chrome_url, is_supported_chrome_url, is_unsupported_chrome_url,
-    load_failure_reason, load_failure_source, supported_chrome_page, unsupported_reason,
-    unsupported_source, INTERSTITIAL_REASON_RENDER_LIMIT, SUPPORTED_CHROME_PAGES,
+    load_failure_reason, load_failure_source, strip_view_source_prefix, supported_chrome_page,
+    unsupported_reason, unsupported_source, INTERSTITIAL_REASON_RENDER_LIMIT,
+    SUPPORTED_CHROME_PAGES,
 };
 
 #[test]
@@ -109,6 +110,40 @@ fn settings_access_explanation_helpers_name_requested_url_and_error() {
     let fallback = load_failure_reason("chrome://gpu/", "   ");
     assert!(fallback.contains("unknown load error"));
     assert!(!load_failure_source().is_empty());
+}
+
+#[test]
+fn settings_access_view_source_chrome_layers_are_bounded_and_classified() {
+    assert_eq!(
+        strip_view_source_prefix("VIEW-SOURCE:https://example.com/"),
+        Some("https://example.com/")
+    );
+    assert_eq!(strip_view_source_prefix("https://example.com/"), None);
+
+    for prefix in [
+        "view-source:",
+        "VIEW-SOURCE:",
+        "view-source:view-source:",
+        "view-source:VIEW-SOURCE:view-source:",
+    ] {
+        let url = format!("{prefix}chrome://settings");
+        assert!(is_chrome_url(&url), "{url}");
+        assert!(!is_supported_chrome_url(&url), "{url}");
+        assert!(is_unsupported_chrome_url(&url), "{url}");
+        let reason = unsupported_reason(&url);
+        assert!(reason.contains("native Settings"), "{reason}");
+    }
+
+    assert!(is_chrome_url("VIEW-SOURCE:chrome://gpu/"));
+    assert!(!is_supported_chrome_url("view-source:chrome://gpu/"));
+    assert!(is_unsupported_chrome_url("view-source:chrome://gpu/"));
+
+    let eight_layers = format!("{}chrome://settings", "view-source:".repeat(8));
+    assert!(is_chrome_url(&eight_layers));
+    let nine_layers = format!("{}chrome://settings", "view-source:".repeat(9));
+    assert!(!is_chrome_url(&nine_layers));
+    let deep = format!("{}chrome://settings", "view-source:".repeat(20_000));
+    assert!(!is_chrome_url(&deep));
 }
 
 #[test]

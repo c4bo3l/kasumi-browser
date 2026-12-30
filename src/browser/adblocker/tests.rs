@@ -2,8 +2,8 @@ use super::{
     adblock_applies_to, begin_reputation_check_request, create_adblock_engine,
     create_tab_request_handler, effective_tab_adblock_enabled, filter_list_candidates,
     filter_list_hash_matches, load_filter_list_from_candidates, map_resource_type,
-    read_filter_list_limited, route_open_url, should_defer_main_frame_to_reputation,
-    take_created_request_handler_wiring, FirstPartyUrl, TabRequestHandler, MAX_FILTER_LIST_BYTES,
+    read_filter_list_limited, route_open_url, route_open_urlfrom_tab_request,
+    should_defer_main_frame_to_reputation, FirstPartyUrl, TabRequestHandler, MAX_FILTER_LIST_BYTES,
     STARTER_RULES,
 };
 use crate::events::{
@@ -468,8 +468,8 @@ fn settings_access_unsupported_chrome_popup_targets_route_or_explain() {
 
 #[test]
 fn settings_access_create_tab_request_handler_records_distinct_wiring() {
-    let (sender, _rx) = handler_test_sender();
-    let _handler = create_tab_request_handler(
+    let (sender, rx) = handler_test_sender();
+    let handler = create_tab_request_handler(
         71,
         72,
         sender,
@@ -479,11 +479,107 @@ fn settings_access_create_tab_request_handler_records_distinct_wiring() {
         FirstPartyUrl::new("https://example.test/"),
         false,
     );
-    assert_eq!(
-        take_created_request_handler_wiring(71),
-        Some((71, 72, false)),
-        "create_tab_request_handler must keep tab_id and generation distinct"
+    let mut settings_buf = Vec::new();
+    let settings = borrowed_cef_string("chrome://settings", &mut settings_buf);
+    let code = handler.on_open_urlfrom_tab(
+        None,
+        None,
+        Some(&settings),
+        WindowOpenDisposition::CURRENT_TAB,
+        1,
     );
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            BrowserEvent::ChromePageUnsupported {
+                tab_id: 71,
+                url,
+                generation: 72,
+            } if url == "chrome://settings"
+        )),
+        "constructed handler must emit its own tab_id/generation: {events:?}"
+    );
+}
+
+#[test]
+fn settings_access_banking_popup_routes_emit_banking_block_not_tabs() {
+    let (sender, rx) = handler_test_sender();
+    let handler = TabRequestHandler::for_test_with_generation(34, 49, sender, true);
+    let mut gpu_buf = Vec::new();
+    let gpu = borrowed_cef_string("chrome://gpu/", &mut gpu_buf);
+    for disposition in [
+        WindowOpenDisposition::NEW_FOREGROUND_TAB,
+        WindowOpenDisposition::NEW_BACKGROUND_TAB,
+        WindowOpenDisposition::CURRENT_TAB,
+    ] {
+        let code = handler.on_open_urlfrom_tab(None, None, Some(&gpu), disposition, 1);
+        assert_eq!(code, 1);
+        let events = drain_handler_events(&rx);
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, BrowserEvent::OpenUrlFromTab { .. })),
+            "Banking popup must not create a tab for {disposition:?}: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                BrowserEvent::BankingConnectionBlocked { tab_id: 34, url, reason }
+                    if url == "chrome://gpu/" && reason.contains("unapproved scheme")
+            )),
+            "Banking popup must emit BankingConnectionBlocked for {disposition:?}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn settings_access_oversized_unsupported_chrome_events_are_bounded() {
+    let (sender, rx) = handler_test_sender();
+    let handler = TabRequestHandler::for_test_with_generation(35, 50, sender, false);
+    let huge = format!("chrome://{}", "u".repeat(10_000));
+    let code = handler.decide_before_browse(Some(true), Some(("GET", &huge)));
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrowserEvent::ChromePageUnsupported { url, .. } => {
+            assert!(url.chars().count() <= crate::browser::chrome_pages::MAX_CHROME_URL_CHARS);
+            assert!(url.starts_with("chrome://"));
+        }
+        other => panic!("expected bounded ChromePageUnsupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn settings_access_current_tab_fallback_rejects_oversized_and_nul_chrome_urls() {
+    let (sender, rx) = handler_test_sender();
+    let oversized = format!("chrome://settings/{}", "a".repeat(5000));
+    assert_eq!(
+        route_open_urlfrom_tab_request(
+            36,
+            51,
+            false,
+            Some(&oversized),
+            WindowOpenDisposition::CURRENT_TAB,
+            &sender,
+        ),
+        0
+    );
+    let nul = "chrome://settings\0x";
+    assert_eq!(
+        route_open_urlfrom_tab_request(
+            36,
+            51,
+            false,
+            Some(nul),
+            WindowOpenDisposition::CURRENT_TAB,
+            &sender,
+        ),
+        0
+    );
+    assert!(drain_handler_events(&rx).is_empty());
 }
 
 #[test]
