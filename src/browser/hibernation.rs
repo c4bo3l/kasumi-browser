@@ -5136,7 +5136,22 @@ impl TabManager {
 
     /// Open a bookmark in whichever workspace is currently visible.
     pub fn open_bookmark(&mut self, url: String) {
+        if self.reject_bank_chrome_target(&url) {
+            return;
+        }
         self.create_tab(Some(url), true);
+    }
+
+    fn reject_bank_chrome_target(&mut self, url: &str) -> bool {
+        if Self::is_bank_workspace(self.active_workspace_id) && chrome_pages::is_chrome_url(url) {
+            self.queue_bank_toast(
+                ToastKind::Error,
+                "Banking",
+                "Banking blocked a navigation with an unapproved scheme (chrome)".to_string(),
+            );
+            return true;
+        }
+        false
     }
 
     /// Resize the page content rect and adjust the active page view.
@@ -6701,6 +6716,13 @@ impl TabManager {
             // explanation instead of reloading and creating a new visit.
             if let Some(previous) = previous.as_ref() {
                 tab.title = previous.title.clone();
+            }
+            let restored_security = tab
+                .browser
+                .as_mut()
+                .map(|browser| client::connection_security_from_browser(Some(browser)));
+            if let Some(status) = restored_security {
+                tab.connection_security = status;
             }
             return;
         }
@@ -9248,6 +9270,12 @@ impl TabManager {
     pub fn handle_ui_action(&mut self, action: UiAction) {
         match action {
             UiAction::NewTab { url } => {
+                if url
+                    .as_deref()
+                    .is_some_and(|url| self.reject_bank_chrome_target(url))
+                {
+                    return;
+                }
                 self.create_tab(url, true);
             }
             UiAction::NewPrivateWindow => self.new_private_window(),
@@ -9372,7 +9400,15 @@ impl TabManager {
                 }
                 let mut live_navigation = false;
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
-                    if tab.url != url && !is_blank_navigation_url(&tab.url) {
+                    if chrome_urls_match(&tab.url, &url) {
+                        if self
+                            .pending_navigation_returns
+                            .get(&tab_id)
+                            .is_some_and(|previous| chrome_urls_match(&previous.url, &url))
+                        {
+                            self.pending_navigation_returns.remove(&tab_id);
+                        }
+                    } else if !is_blank_navigation_url(&tab.url) {
                         self.pending_navigation_returns.entry(tab_id).or_insert(
                             InterstitialReturnTarget {
                                 url: tab.url.clone(),
@@ -9475,6 +9511,9 @@ impl TabManager {
                 self.request_history_refresh();
             }
             UiAction::OpenHistoryUrl { url } => {
+                if self.reject_bank_chrome_target(&url) {
+                    return;
+                }
                 self.create_tab(Some(url), true);
             }
             UiAction::DeleteHistory { url } => {

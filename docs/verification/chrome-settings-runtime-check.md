@@ -118,5 +118,7 @@ automated tests.
   interstitial/history/restore logic, palette listing/actions, or the native
   interstitial UI.
 - Epic [#35](https://github.com/c4bo3l/kasumi-browser/issues/35) completion gate
-  remains open until the owner executes/records the live checks above and the
-  epic-wide review/security-audit gate is completed.
+  is recorded (source-only whole-codebase 3-lens `bmad-review` plus
+  source-only `security-audit`, with remediation and explicit deferred
+  decisions); it does not substitute for the owner live checks above, which
+  remain unrun/owner-required.

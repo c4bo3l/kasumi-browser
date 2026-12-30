@@ -136,6 +136,11 @@ fn strip_view_source_layers(raw: &str) -> &str {
 /// that must be explained instead of sent to CEF).
 pub fn is_chrome_url(raw: &str) -> bool {
     let trimmed = strip_view_source_layers(raw);
+    // Exhausting the bounded layer cap with another view-source: prefix must
+    // fail closed as chrome-derived instead of letting deep wrappers reach CEF.
+    if strip_view_source_prefix(trimmed).is_some() {
+        return true;
+    }
     let has_chrome_scheme = trimmed
         .get(.."chrome:".len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("chrome:"));
@@ -193,7 +198,14 @@ fn page_host(page: &ChromePage) -> &'static str {
 /// so paths, queries, hashes, trailing slashes, and host case are accepted
 /// while only allowlisted hosts resolve.
 pub fn supported_chrome_page(raw: &str) -> Option<&'static ChromePage> {
-    let host = chrome_host(raw)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_CHROME_URL_CHARS
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
+    let host = chrome_host(trimmed)?;
     SUPPORTED_CHROME_PAGES
         .iter()
         .find(|page| page_host(page).eq_ignore_ascii_case(&host))

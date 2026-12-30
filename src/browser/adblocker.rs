@@ -559,7 +559,12 @@ fn route_open_urlfrom_tab_request(
     if is_bank && crate::browser::chrome_pages::is_chrome_url(target_url) {
         let trimmed = target_url.trim();
         if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\0') {
-            return 0;
+            let _ = event_sender.send(BrowserEvent::BankingConnectionBlocked {
+                tab_id,
+                url: String::new(),
+                reason: "Banking blocked a malformed chrome:// popup target".to_string(),
+            });
+            return 1;
         }
         let (code, event) =
             banking::banking_navigation_outcome(true, true, tab_id, Some(("GET", trimmed)));

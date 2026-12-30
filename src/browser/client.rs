@@ -704,6 +704,12 @@ wrap_life_span_handler! {
                         if let Some(event) = event {
                             let _ = self.event_sender.send(event);
                         }
+                    } else {
+                        let _ = self.event_sender.send(BrowserEvent::BankingConnectionBlocked {
+                            tab_id: self.tab_id,
+                            url: String::new(),
+                            reason: "Banking blocked a malformed chrome:// popup target".to_string(),
+                        });
                     }
                     return 1;
                 }

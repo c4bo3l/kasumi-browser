@@ -141,9 +141,14 @@ fn settings_access_view_source_chrome_layers_are_bounded_and_classified() {
     let eight_layers = format!("{}chrome://settings", "view-source:".repeat(8));
     assert!(is_chrome_url(&eight_layers));
     let nine_layers = format!("{}chrome://settings", "view-source:".repeat(9));
-    assert!(!is_chrome_url(&nine_layers));
+    assert!(is_chrome_url(&nine_layers));
+    assert!(is_unsupported_chrome_url(&nine_layers));
     let deep = format!("{}chrome://settings", "view-source:".repeat(20_000));
-    assert!(!is_chrome_url(&deep));
+    assert!(is_chrome_url(&deep));
+    assert!(is_unsupported_chrome_url(&deep));
+    let oversized_supported = format!("chrome://gpu/{}", "a".repeat(5000));
+    assert!(!is_supported_chrome_url(&oversized_supported));
+    assert!(is_unsupported_chrome_url(&oversized_supported));
 }
 
 #[test]

@@ -1750,7 +1750,7 @@ fn chrome_settings_docs_and_roadmap_couple_to_release() {
     assert!(!roadmap.contains("| Pending | P1 | Chrome settings access |"));
     assert!(!roadmap.contains("| Chrome settings access | v0.29.0 (in progress) |"));
     assert!(roadmap.contains(
-        "Epic [#35](https://github.com/c4bo3l/kasumi-browser/issues/35) completion gate open"
+        "Epic [#35](https://github.com/c4bo3l/kasumi-browser/issues/35) done (completion gate recorded)"
     ));
     let done_section = roadmap
         .split("## Done")
@@ -1764,7 +1764,8 @@ fn chrome_settings_docs_and_roadmap_couple_to_release() {
     assert!(done_row.contains("Story [#53]"));
     assert!(done_row.contains("done"));
     assert!(done_row.contains("Epic [#35]"));
-    assert!(done_row.contains("completion gate open"));
+    assert!(done_row.contains("done (completion gate recorded)"));
+    assert!(done_row.contains("PR [#112]"));
     assert!(done_row.contains("unrun/owner-required"));
     assert!(done_row.contains("source-level"));
     assert!(done_row.contains("chrome-settings-runtime-check.md"));

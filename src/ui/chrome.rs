@@ -4415,10 +4415,10 @@ impl ChromeRenderer {
                                 active_tab_has_unsupported_chrome_url(state);
                             let bookmark_tooltip = if ephemeral_active {
                                 "Bookmarks are unavailable in Incognito or Banking".to_string()
-                            } else if unsupported_chrome_bookmark {
-                                "Unsupported chrome:// pages cannot be bookmarked".to_string()
                             } else if is_bookmarked {
                                 "Remove bookmark".to_string()
+                            } else if unsupported_chrome_bookmark {
+                                "Unsupported chrome:// pages cannot be bookmarked".to_string()
                             } else {
                                 "Bookmark this page".to_string()
                             };
@@ -8420,7 +8420,9 @@ impl ChromeRenderer {
             .cloned()
             .collect();
         let active_tab_id = state.active_tab_id;
-        let can_add_bookmarks = active_tab_id.is_some() && !active_tab_is_ephemeral(state);
+        let can_add_bookmarks = active_tab_id.is_some()
+            && !active_tab_is_ephemeral(state)
+            && !active_tab_has_unsupported_chrome_url(state);
         let mut bookmark_search = state.bookmark_search_query.clone();
         let mut selected_bookmark_key = state.selected_bookmark_key.clone();
         let mut bookmark_title = state.bookmark_title_draft.clone();
@@ -11061,18 +11063,18 @@ fn toggle_active_tab_bookmark(state: &mut ChromeState, actions: &mut Vec<UiActio
             },
             "Bookmarks are unavailable in a private or Banking space",
         );
-    } else if active_tab_has_unsupported_chrome_url(state) {
-        state.show_toast(
-            ToastKind::Error,
-            "Bookmark unavailable",
-            "Unsupported chrome:// pages cannot be bookmarked",
-        );
     } else if let Some((workspace_id, url)) = active_bookmark_key(state) {
         actions.push(UiAction::DeleteBookmark { workspace_id, url });
         state.show_toast(
             ToastKind::Success,
             "Bookmark removed",
             "Removed from this workspace",
+        );
+    } else if active_tab_has_unsupported_chrome_url(state) {
+        state.show_toast(
+            ToastKind::Error,
+            "Bookmark unavailable",
+            "Unsupported chrome:// pages cannot be bookmarked",
         );
     } else if let Some(tab_id) = state.active_tab_id {
         actions.push(UiAction::AddBookmark { tab_id });
@@ -11141,8 +11143,15 @@ pub fn active_tab_is_ephemeral(state: &ChromeState) -> bool {
 }
 
 fn active_tab_has_unsupported_chrome_url(state: &ChromeState) -> bool {
-    active_tab(state)
-        .is_some_and(|tab| crate::browser::chrome_pages::is_unsupported_chrome_url(&tab.url))
+    let interstitial_matches = state.active_tab_id.is_some_and(|tab_id| {
+        state.interstitial.as_ref().is_some_and(|interstitial| {
+            interstitial.tab_id == tab_id
+                && interstitial.kind == InterstitialKind::UnsupportedChromePage
+        })
+    });
+    interstitial_matches
+        || active_tab(state)
+            .is_some_and(|tab| crate::browser::chrome_pages::is_unsupported_chrome_url(&tab.url))
 }
 
 /// Shared lookup for helpers that need the active tab's metadata.
