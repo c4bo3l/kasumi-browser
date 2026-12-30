@@ -93,6 +93,36 @@ fn main_frame_or_missing(is_main: Option<bool>) -> bool {
     is_main.unwrap_or(true)
 }
 
+/// Build a native load-failure event only for main-frame failures of supported
+/// `chrome://` pages. Kept pure so CEF handler-seam tests can cover it without
+/// constructing live CEF objects.
+pub(crate) fn chrome_page_load_failure_event(
+    tab_id: u64,
+    generation: u64,
+    frame_is_main: Option<bool>,
+    error_code: Errorcode,
+    failed_url: Option<&str>,
+    error_text: Option<&str>,
+) -> Option<BrowserEvent> {
+    if !main_frame_or_missing(frame_is_main) || error_code == Errorcode::ABORTED {
+        return None;
+    }
+    let url = failed_url?.trim();
+    if !crate::browser::chrome_pages::is_supported_chrome_url(url) {
+        return None;
+    }
+    let detail = error_text
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("Load failed");
+    Some(BrowserEvent::ChromePageLoadFailed {
+        tab_id,
+        url: url.to_string(),
+        generation,
+        error_text: detail.to_string(),
+    })
+}
+
 /// Read the active page's HTTPS/TLS connection status from CEF's visible
 /// navigation entry. Called only from UI-thread CEF callbacks with a borrowed
 /// browser handle; returns `Unknown` when the entry or SSL status is absent.
@@ -245,6 +275,20 @@ pub(crate) fn validate_popup_url(url: &str) -> Option<String> {
         Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Some(trimmed.to_string()),
         _ => None,
     }
+}
+
+/// Popup routing allows ordinary web URLs plus unsupported `chrome://` targets
+/// so TabManager can open a tab carrying the native explanation without ever
+/// sending the URL to CEF as a page load.
+pub(crate) fn validate_popup_route_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\0') {
+        return None;
+    }
+    if crate::browser::chrome_pages::is_unsupported_chrome_url(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    validate_popup_url(trimmed)
 }
 
 /// Whether a bridge payload echoed the currently installed per-load token.
@@ -636,7 +680,7 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
             if let Some(url) = target_url {
-                let Some(url_str) = validate_popup_url(&url.to_string()) else {
+                let Some(url_str) = validate_popup_route_url(&url.to_string()) else {
                     tracing::warn!(
                         "Blocked popup for tab {} with disallowed target scheme",
                         self.tab_id
@@ -1134,14 +1178,31 @@ wrap_load_handler! {
             if !is_main {
                 return;
             }
+            let error_text_string = error_text.map(|text| text.to_string());
+            let failed_url_string = failed_url.map(|url| url.to_string());
             tracing::info!(
                 "CEF main-frame load error for tab {}: {:?} {:?} {:?}",
                 self.tab_id,
                 error_code,
-                error_text.map(|text| text.to_string()),
-                failed_url.map(|url| loggable_connection_url(&url.to_string(), self.is_bank))
+                error_text_string,
+                failed_url
+                    .map(|url| loggable_connection_url(&url.to_string(), self.is_bank))
             );
             send_connection_status_reset(self.tab_id, self.generation, &self.event_sender);
+            let error_detail = match error_text_string.as_deref().map(str::trim) {
+                Some(text) if !text.is_empty() => text.to_string(),
+                _ => format!("{error_code:?}"),
+            };
+            if let Some(event) = chrome_page_load_failure_event(
+                self.tab_id,
+                self.generation,
+                Some(is_main),
+                error_code,
+                failed_url_string.as_deref(),
+                Some(&error_detail),
+            ) {
+                let _ = self.event_sender.send(event);
+            }
         }
     }
 }

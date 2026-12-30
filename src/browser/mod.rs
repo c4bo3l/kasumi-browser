@@ -1,4 +1,5 @@
 pub mod adblocker;
+pub mod chrome_pages;
 pub mod client;
 pub mod display_capture;
 pub mod download_scan;

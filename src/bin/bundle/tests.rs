@@ -1214,7 +1214,7 @@ fn connection_safety_threat_model_docs_and_links_couple_to_release() {
     let roadmap = repo_file("ROADMAP.md");
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
     assert!(roadmap.contains(
-        "**Latest:** v0.28.0 delivers story [#65 Malicious main-frame navigations show an interstitial from cached threat feeds](https://github.com/c4bo3l/kasumi-browser/issues/65)"
+        "**Latest:** v0.29.0 delivers story [#53 Chromium settings and diagnostics pages open inside Kasumi](https://github.com/c4bo3l/kasumi-browser/issues/53)"
     ));
     assert!(roadmap.contains(
         "v0.26.10 adds source-level handling for the Windows native chrome blank-out report"
@@ -1629,7 +1629,7 @@ fn url_reputation_docs_and_roadmap_couple_to_release() {
     assert!(roadmap.contains(&format!("Current release line: **{version}**")));
     assert!(roadmap.contains("**In progress:** None."));
     assert!(roadmap.contains(
-        "**Latest:** v0.28.0 delivers story [#65 Malicious main-frame navigations show an interstitial from cached threat feeds](https://github.com/c4bo3l/kasumi-browser/issues/65)"
+        "**Latest:** v0.29.0 delivers story [#53 Chromium settings and diagnostics pages open inside Kasumi](https://github.com/c4bo3l/kasumi-browser/issues/53)"
     ));
     assert!(roadmap.contains("url-reputation-runtime-check.md"));
     assert!(!roadmap.contains("| Pending | P1 | URL reputation and malicious-domain blocking |"));
@@ -1678,6 +1678,124 @@ fn url_reputation_docs_and_roadmap_couple_to_release() {
     let connection_checklist = repo_file("docs/verification/connection-safety-runtime-check.md");
     assert!(connection_checklist.contains(&format!("v{version}")));
     assert!(connection_checklist.contains("url-reputation-runtime-check.md"));
+    assert!(connection_checklist.contains("unrun/owner-required"));
+
+    let agents = repo_file("AGENTS.md");
+    assert!(agents.contains(&format!("version = \"{version}\"")));
+    let installer = repo_file("installer/kasumi-browser.nsi");
+    assert!(installer.contains(&format!("!define APPVERSION \"{version}\"")));
+}
+
+#[test]
+fn chrome_settings_docs_and_roadmap_couple_to_release() {
+    // Source-string coupling checks only: these assertions pin documentation
+    // wording, links, and the source-level/unrun evidence boundary. They are
+    // not live CEF runtime verification.
+    let cargo_toml = repo_file("Cargo.toml");
+    let version = cargo_toml_package_version(&cargo_toml);
+    assert_eq!(version, PACKAGE_VERSION, "package version must be current");
+
+    let checklist = repo_file("docs/verification/chrome-settings-runtime-check.md");
+    for needle in [
+        "Chrome settings and diagnostics runtime check",
+        "Unrun / owner-required",
+        "No PASS claim is recorded",
+        "source-level",
+        "settings_access",
+        "E07-REQ-01",
+        "E07-REQ-02",
+        "E07-REQ-03",
+        "E07-REQ-04",
+        "E07-REQ-05",
+        "E07-REQ-06",
+        "E07-REQ-07",
+        "E07-REQ-08",
+        "OKR-7",
+        "INV-8",
+        "chrome_pages.rs",
+        "chrome://gpu",
+        "chrome://settings",
+        "chrome://extensions",
+        "palette",
+        "private",
+        "Chrome profile",
+        "Back",
+        "chrome-settings-runtime-check.md",
+        "v0.29.0",
+    ] {
+        assert!(
+            checklist.contains(needle),
+            "chrome settings runtime checklist missing {needle:?}"
+        );
+    }
+    for row in 1..=9 {
+        let prefix = format!("| {row} |");
+        let line = checklist
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("chrome settings checklist missing row {row}"));
+        assert!(
+            line.contains("Unrun / owner-required"),
+            "chrome settings row {row} must stay unrun/owner-required: {line}"
+        );
+    }
+
+    let roadmap = repo_file("ROADMAP.md");
+    assert!(roadmap.contains(&format!("Current release line: **{version}**")));
+    assert!(roadmap.contains("**In progress:** None."));
+    assert!(roadmap.contains(
+        "**Latest:** v0.29.0 delivers story [#53 Chromium settings and diagnostics pages open inside Kasumi](https://github.com/c4bo3l/kasumi-browser/issues/53)"
+    ));
+    assert!(roadmap.contains("chrome-settings-runtime-check.md"));
+    assert!(!roadmap.contains("| Pending | P1 | Chrome settings access |"));
+    assert!(!roadmap.contains("| Chrome settings access | v0.29.0 (in progress) |"));
+    assert!(roadmap.contains(
+        "Epic [#35](https://github.com/c4bo3l/kasumi-browser/issues/35) completion gate open"
+    ));
+    let done_section = roadmap
+        .split("## Done")
+        .nth(1)
+        .and_then(|rest| rest.split("## In progress").next())
+        .expect("ROADMAP missing Done section");
+    let done_row = done_section
+        .lines()
+        .find(|line| line.starts_with("| Chrome settings access | v0.29.0 |"))
+        .expect("ROADMAP missing chrome settings done row in Done");
+    assert!(done_row.contains("Story [#53]"));
+    assert!(done_row.contains("done"));
+    assert!(done_row.contains("Epic [#35]"));
+    assert!(done_row.contains("completion gate open"));
+    assert!(done_row.contains("unrun/owner-required"));
+    assert!(done_row.contains("source-level"));
+    assert!(done_row.contains("chrome-settings-runtime-check.md"));
+
+    let readme = repo_file("README.md");
+    assert!(readme.contains(&format!("Current version: **{version}**")));
+    assert!(readme.contains("Chromium `chrome://` diagnostic pages"));
+    assert!(readme.contains("docs/verification/chrome-settings-runtime-check.md"));
+    assert!(readme.contains("unrun/owner-required"));
+    assert!(readme.contains("source-level evidence only"));
+    assert!(readme.contains("no installed Chrome profile is read"));
+    assert!(readme.contains("chrome_pages.rs"));
+    assert!(readme.contains("settings_access"));
+
+    let notes = repo_file("RELEASE_NOTES.md");
+    assert!(notes.contains("## v0.29.0"));
+    assert!(notes.contains("chrome-settings-runtime-check.md"));
+    assert!(notes.contains("chrome_pages.rs"));
+    assert!(notes.contains("settings_access"));
+    assert!(notes.contains("source-level evidence only"));
+    assert!(notes.contains("unrun/owner-required"));
+
+    let threat_model = repo_file("docs/connection-safety-threat-model.md");
+    assert!(threat_model.contains(&format!("v{version}")));
+    assert!(threat_model.contains("Chrome internal pages"));
+    assert!(threat_model.contains("chrome-settings-runtime-check.md"));
+    assert!(threat_model.contains("chrome_pages.rs"));
+
+    let connection_checklist = repo_file("docs/verification/connection-safety-runtime-check.md");
+    assert!(connection_checklist.contains(&format!("v{version}")));
+    assert!(connection_checklist.contains("chrome-settings-runtime-check.md"));
     assert!(connection_checklist.contains("unrun/owner-required"));
 
     let agents = repo_file("AGENTS.md");

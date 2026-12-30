@@ -2,8 +2,8 @@ use super::{
     adblock_applies_to, begin_reputation_check_request, create_adblock_engine,
     effective_tab_adblock_enabled, filter_list_candidates, filter_list_hash_matches,
     load_filter_list_from_candidates, map_resource_type, read_filter_list_limited, route_open_url,
-    should_defer_main_frame_to_reputation, FirstPartyUrl, TabRequestHandler, MAX_FILTER_LIST_BYTES,
-    STARTER_RULES,
+    route_open_urlfrom_tab_request, should_defer_main_frame_to_reputation, FirstPartyUrl,
+    TabRequestHandler, MAX_FILTER_LIST_BYTES, STARTER_RULES,
 };
 use crate::events::{
     BrowserEvent, BrowserEventSender, QueuedBrowserEvent, ReputationCheckCallback,
@@ -204,6 +204,211 @@ fn tab_request_handler_callbacks_fail_closed_for_missing_cef_inputs() {
         }
         other => panic!("expected banking blocked event, got {other:?}"),
     }
+}
+
+#[test]
+fn settings_access_request_handler_cancels_unsupported_chrome_pages() {
+    let (sender, rx) = handler_test_sender();
+    let handler = TabRequestHandler::for_test_with_generation(27, 42, sender.clone(), false);
+
+    let code = handler.decide_before_browse(Some(true), Some(("GET", "chrome://settings")));
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrowserEvent::ChromePageUnsupported {
+            tab_id,
+            url,
+            generation,
+        } => {
+            assert_eq!(*tab_id, 27);
+            assert_eq!(url, "chrome://settings");
+            assert_eq!(*generation, 42);
+        }
+        other => panic!("expected ChromePageUnsupported event, got {other:?}"),
+    }
+
+    let code = handler.decide_before_browse(None, Some(("GET", "chrome://extensions/")));
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        BrowserEvent::ChromePageUnsupported { tab_id: 27, url, generation: 42 }
+            if url == "chrome://extensions/"
+    ));
+}
+
+#[test]
+fn settings_access_request_handler_allows_supported_chrome_pages_and_subframes() {
+    let (sender, rx) = handler_test_sender();
+    let handler = TabRequestHandler::for_test_with_generation(28, 43, sender, false);
+
+    for url in [
+        "chrome://gpu/",
+        "chrome://net-internals/#events",
+        "chrome://version/",
+    ] {
+        let code = handler.decide_before_browse(Some(true), Some(("GET", url)));
+        assert_eq!(code, 0, "supported chrome page must pass: {url}");
+        assert!(
+            drain_handler_events(&rx).is_empty(),
+            "supported chrome page must not emit an unsupported event: {url}"
+        );
+    }
+
+    // Subframe navigations are not top-level chrome:// page requests.
+    let code = handler.decide_before_browse(Some(false), Some(("GET", "chrome://settings")));
+    assert_eq!(code, 0);
+    assert!(drain_handler_events(&rx).is_empty());
+
+    // Ordinary web navigations and missing requests are unchanged.
+    let code = handler.decide_before_browse(Some(true), Some(("GET", "https://example.com/")));
+    assert_eq!(code, 0);
+    let code = handler.decide_before_browse(Some(true), None);
+    assert_eq!(code, 0);
+    assert!(drain_handler_events(&rx).is_empty());
+}
+
+#[test]
+fn settings_access_banking_outcome_precedes_chrome_page_interception() {
+    let (sender, rx) = handler_test_sender();
+    let banking = TabRequestHandler::for_test_with_generation(29, 44, sender, true);
+
+    // Banking plain-HTTP GET still upgrades first.
+    let code =
+        banking.decide_before_browse(Some(true), Some(("GET", "http://bank.example/account")));
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        BrowserEvent::BankingHttpsUpgrade { tab_id: 29, url }
+            if url == "https://bank.example/account"
+    ));
+
+    // Banking's unapproved-scheme block wins over the chrome-page event.
+    let code = banking.decide_before_browse(Some(true), Some(("GET", "chrome://settings")));
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        BrowserEvent::BankingConnectionBlocked { tab_id: 29, url, reason }
+            if url == "chrome://settings" && reason.contains("unapproved scheme")
+    ));
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, BrowserEvent::ChromePageUnsupported { .. })),
+        "Banking policy must return before chrome page classification"
+    );
+}
+
+#[test]
+fn settings_access_unsupported_chrome_popup_targets_route_or_explain() {
+    assert_eq!(
+        route_open_url(
+            "chrome://settings",
+            WindowOpenDisposition::NEW_FOREGROUND_TAB
+        ),
+        Some(("chrome://settings".to_string(), false))
+    );
+    assert_eq!(
+        route_open_url(
+            "chrome://extensions/",
+            WindowOpenDisposition::NEW_BACKGROUND_TAB
+        ),
+        Some(("chrome://extensions/".to_string(), true))
+    );
+    assert_eq!(
+        route_open_url("chrome://settings", WindowOpenDisposition::CURRENT_TAB),
+        None
+    );
+    assert_eq!(
+        route_open_url("chrome://gpu/", WindowOpenDisposition::NEW_FOREGROUND_TAB),
+        None
+    );
+
+    let (sender, rx) = handler_test_sender();
+
+    let code = route_open_urlfrom_tab_request(
+        30,
+        45,
+        Some("chrome://settings"),
+        WindowOpenDisposition::NEW_FOREGROUND_TAB,
+        &sender,
+    );
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        BrowserEvent::OpenUrlFromTab {
+            tab_id: 30,
+            url,
+            background: false,
+        } if url == "chrome://settings"
+    ));
+
+    let code = route_open_urlfrom_tab_request(
+        30,
+        45,
+        Some("chrome://extensions/"),
+        WindowOpenDisposition::NEW_BACKGROUND_TAB,
+        &sender,
+    );
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        BrowserEvent::OpenUrlFromTab {
+            tab_id: 30,
+            url,
+            background: true,
+        } if url == "chrome://extensions/"
+    ));
+
+    // A disposition without a new-tab mapping explains on the source tab.
+    let code = route_open_urlfrom_tab_request(
+        30,
+        45,
+        Some("chrome://settings"),
+        WindowOpenDisposition::CURRENT_TAB,
+        &sender,
+    );
+    assert_eq!(code, 1);
+    let events = drain_handler_events(&rx);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        BrowserEvent::ChromePageUnsupported {
+            tab_id: 30,
+            url,
+            generation: 45,
+        } if url == "chrome://settings"
+    ));
+
+    // Supported chrome URLs still do not bypass popup routing, and missing
+    // target URLs stay no-ops.
+    let code = route_open_urlfrom_tab_request(
+        30,
+        45,
+        Some("chrome://gpu/"),
+        WindowOpenDisposition::NEW_FOREGROUND_TAB,
+        &sender,
+    );
+    assert_eq!(code, 0);
+    let code = route_open_urlfrom_tab_request(
+        30,
+        45,
+        None,
+        WindowOpenDisposition::NEW_FOREGROUND_TAB,
+        &sender,
+    );
+    assert_eq!(code, 0);
+    assert!(drain_handler_events(&rx).is_empty());
 }
 
 #[test]

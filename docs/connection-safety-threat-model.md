@@ -1,6 +1,6 @@
 # Connection-safety threat model
 
-Applies to Kasumi Browser v0.28.1. This document consolidates trust boundaries,
+Applies to Kasumi Browser v0.29.0. This document consolidates trust boundaries,
 evidence scope, probe limits, log exposure, unrun runtime checks, and the
 security review record for connection safety: native HTTPS/TLS status, the
 Banking connection gate, Chromium hybrid post-quantum key exchange
@@ -69,6 +69,20 @@ no browser, CEF, navigation, TLS, log output, or redaction behavior.
   keep the local verdict and log a host-only target plus a key-redacted short
   error. A matched main-frame navigation is canceled into a native interstitial
   (never a visible `about:blank`) and does not record history (INV-5).
+- **Chrome internal pages.** `src/browser/chrome_pages.rs` owns a static CEF 158
+  allowlist/classifier for supported `chrome://` diagnostic pages and contains
+  no filesystem or browser-profile access; Kasumi never reads, discovers, or
+  imports an installed Chrome/Chromium/Edge profile for these pages. Supported
+  `chrome://` URLs pass through CEF after Banking policy checks, unsupported or
+  malformed `chrome://` navigations are canceled before CEF spawn/load into the
+  shared native explanation interstitial naming the requested URL
+  (`chrome://settings` points to Kasumi's native Settings rather than fabricated
+  WebUI), and supported main-frame load failures show the native explanation
+  with URL/error detail. `chrome://` pages never record history/title updates,
+  session restore accepts only supported `chrome://` URLs, and private tabs keep
+  their state in memory only (INV-8). Live checks remain documented unrun /
+  owner-required in
+  [docs/verification/chrome-settings-runtime-check.md](verification/chrome-settings-runtime-check.md).
 - **OS trust store.** CEF/Chromium certificate trust and revocation decisions
   use platform trust configuration (macOS Keychain, Windows certificate store,
   or a Linux CA bundle if Linux support is enabled later). Kasumi adds no
@@ -271,6 +285,14 @@ as passed:
   lookup, and thread/pump observation are recorded as **unrun / owner-required**
   in the [URL reputation runtime checklist](verification/url-reputation-runtime-check.md);
   automated tests are source-level evidence only.
+- **Chrome settings and diagnostics live CEF/runtime checks** — supported
+  `chrome://` pages from the omnibox/palette in normal and private tabs,
+  unsupported `chrome://settings`/`chrome://extensions` explanation and
+  in-page-link interception, forced supported-page load failure, private
+  restart, and no installed Chrome profile access are recorded as
+  **unrun / owner-required** in the
+  [chrome settings runtime checklist](verification/chrome-settings-runtime-check.md);
+  automated `settings_access_*` tests are source-level evidence only.
 - **Executed evidence that does exist:** the owner-executed macOS v0.26.8
   manual runtime checklist rows 1–13 (PASS, 2026-12-27; live Banking gate and
   native URL-bar/status checks), the macOS host OpenSSL endpoint probe (v0.25.0),
@@ -369,6 +391,15 @@ as passed:
   This is a roadmap/documentation change only and does not change
   connection-safety trust boundaries, Banking gating, probes, logging
   exposure, or the recorded runtime evidence.
+- **v0.29.0 version sync (2026-12-30, story #53):** added the static CEF 158
+  `chrome://` page allowlist/classifier (`src/browser/chrome_pages.rs`), native
+  command-palette rows, native explanations for unsupported pages and supported
+  load failures, history/restore/private handling, and the
+  [chrome settings runtime checklist](verification/chrome-settings-runtime-check.md).
+  No Chrome profile is read or imported; this does not change connection-safety
+  TLS, Banking gating, probes, logging exposure, or the executed v0.26.8 owner
+  checklist rows. Live CEF chrome-page checks remain unrun/owner-required and
+  automated `settings_access_*` tests are source-level evidence only.
 - **Security-owner sign-off:** accepted for epic closure by the project
   owner's recorded confirmation (2026-12-27) after reviewing the documented gaps
   — no Banking URL redaction at the listed trace sites, main-frame-only Banking

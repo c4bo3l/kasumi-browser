@@ -2509,6 +2509,7 @@ fn deleting_workspace_rehome_cancels_pending_reputation_and_clears_interstitial_
             url: "https://malware.fixture.test/".to_string(),
             source: "Cached threat feed".to_string(),
             reason: "fixture".to_string(),
+            kind: crate::ui::chrome::InterstitialKind::MaliciousSite,
         },
     );
     manager.interstitial_return_targets.insert(

@@ -35,6 +35,7 @@ use self::banking::{
     is_https_navigation_url, normalize_banking_https_target, normalize_banking_spawn_url,
     retarget_pending_http_target, MAX_BANKING_HTTPS_UPGRADE_ATTEMPTS,
 };
+use crate::browser::chrome_pages;
 use crate::browser::download_scan::{
     self, DownloadScanOutcome, DownloadScanPolicy, DownloadScanWorker, ScanJob,
 };
@@ -115,8 +116,9 @@ use crate::storage::db::{
 use crate::storage::export::export_data;
 use crate::storage::import::{read_profile, BrowserProfile, ImportReport, ImportedBrowserData};
 use crate::ui::chrome::{
-    BookmarkInfo, ChromeState, DisplayMediaPicker, Favicon, InterstitialState, PermissionPrompt,
-    PermissionPromptKind, PrintDialogState, TabDisplayState, TabInfo, ToastKind, WorkspaceInfo,
+    BookmarkInfo, ChromeState, DisplayMediaPicker, Favicon, InterstitialKind, InterstitialState,
+    PermissionPrompt, PermissionPromptKind, PrintDialogState, TabDisplayState, TabInfo, ToastKind,
+    WorkspaceInfo,
 };
 use crate::ui::platform_view::{self, ContentRect};
 
@@ -3941,6 +3943,9 @@ impl TabManager {
         if trimmed.eq_ignore_ascii_case("about:blank") {
             return "about:blank".to_string();
         }
+        if chrome_pages::is_supported_chrome_url(trimmed) {
+            return trimmed.to_string();
+        }
         if let Some(inner) = trimmed.strip_prefix("view-source:") {
             if let Ok(parsed) = url::Url::parse(inner.trim()) {
                 if matches!(parsed.scheme(), "http" | "https" | "file") {
@@ -4727,6 +4732,20 @@ impl TabManager {
         };
 
         if is_hibernated || !has_browser {
+            if chrome_pages::is_unsupported_chrome_url(&target_url) {
+                // Intercept unsupported internal pages before any CEF spawn;
+                // keep the tab URL/title while the native explanation owns it.
+                self.invalidate_tab_spawn(id);
+                self.tab_browser_generations.remove(&id);
+                self.show_chrome_page_interstitial(
+                    id,
+                    target_url,
+                    InterstitialKind::UnsupportedChromePage,
+                    None,
+                );
+                self.sync_session();
+                return;
+            }
             // Wake or spawn CEF browser instance. Any earlier accepted
             // creation for this tab is superseded so its late BrowserCreated
             // cannot win over this wake.
@@ -4740,6 +4759,16 @@ impl TabManager {
         } else {
             // Browser already running — make its view visible and resized
             self.show_active_tab_view();
+            if chrome_pages::is_unsupported_chrome_url(&target_url) {
+                self.show_chrome_page_interstitial(
+                    id,
+                    target_url,
+                    InterstitialKind::UnsupportedChromePage,
+                    None,
+                );
+                self.sync_session();
+                return;
+            }
         }
 
         self.sync_session();
@@ -5312,6 +5341,9 @@ impl TabManager {
             return false;
         };
         for (_, (url, title)) in pending {
+            if chrome_pages::is_chrome_url(&url) {
+                continue;
+            }
             storage.update_history_title(url, title);
         }
         true
@@ -5378,6 +5410,19 @@ impl TabManager {
                 .iter()
                 .find(|tab| tab.id == tab_id)
                 .is_some_and(|tab| Self::is_bank_workspace(tab.workspace_id));
+            if !is_bank && chrome_pages::is_unsupported_chrome_url(&url) {
+                tracing::info!(
+                    "Intercepting unsupported chrome:// browser spawn for tab {tab_id}: {url}"
+                );
+                self.show_chrome_page_interstitial(
+                    tab_id,
+                    url,
+                    InterstitialKind::UnsupportedChromePage,
+                    None,
+                );
+                spawned = true;
+                continue;
+            }
             if is_bank {
                 // Validate and normalize the Banking target before acquiring
                 // a context, writing the pending check/tab URL, or creating CEF.
@@ -6348,6 +6393,88 @@ impl TabManager {
         }
     }
 
+    /// True when an event for `tab_id` came from the currently installed CEF
+    /// browser generation or its active pending spawn, and the tab is still
+    /// live (not hibernated) while the app is not shutting down.
+    fn event_matches_live_generation(&self, tab_id: u64, generation: u64) -> bool {
+        if self.shutting_down {
+            return false;
+        }
+        let tab_live = self
+            .tabs
+            .iter()
+            .any(|tab| tab.id == tab_id && tab.state != TabState::Hibernated);
+        if !tab_live {
+            return false;
+        }
+        let installed = self.tab_browser_generations.get(&tab_id).copied();
+        let pending = self.tab_active_spawn_generation.get(&tab_id).copied();
+        installed == Some(generation) || pending == Some(generation)
+    }
+
+    /// Show the shared native interstitial for an unsupported `chrome://` page
+    /// or a supported `chrome://` main-frame load failure. The existing tab URL
+    /// and title stay untouched while the opaque overlay owns the content, and
+    /// dismissal returns to the remembered previous page or home.
+    fn show_chrome_page_interstitial(
+        &mut self,
+        tab_id: u64,
+        url: String,
+        kind: InterstitialKind,
+        error_text: Option<&str>,
+    ) {
+        if !self.tabs.iter().any(|tab| tab.id == tab_id) {
+            return;
+        }
+        let had_interstitial = self.interstitial_by_tab.contains_key(&tab_id);
+        if !had_interstitial {
+            let previous = self
+                .pending_navigation_returns
+                .remove(&tab_id)
+                .unwrap_or_else(|| {
+                    let tab = self.tabs.iter().find(|tab| tab.id == tab_id);
+                    InterstitialReturnTarget {
+                        url: tab.map(|tab| tab.url.clone()).unwrap_or_default(),
+                        title: tab.map(|tab| tab.title.clone()).unwrap_or_default(),
+                    }
+                });
+            if previous.url != url && !is_blank_navigation_url(&previous.url) {
+                self.interstitial_return_targets
+                    .entry(tab_id)
+                    .or_insert(previous);
+            }
+        }
+        self.cancel_pending_reputation_for_tab(tab_id);
+        self.pending_navigation_checks.remove(&tab_id);
+        let (source, reason) = match kind {
+            InterstitialKind::UnsupportedChromePage => (
+                chrome_pages::unsupported_source().to_string(),
+                chrome_pages::unsupported_reason(&url),
+            ),
+            InterstitialKind::ChromePageLoadFailed => (
+                chrome_pages::load_failure_source().to_string(),
+                chrome_pages::load_failure_reason(&url, error_text.unwrap_or("")),
+            ),
+            InterstitialKind::MaliciousSite => return,
+        };
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.is_loading = false;
+            tab.connection_security = ConnectionSecurity::Unknown;
+        }
+        self.status_event_sequences.remove(&tab_id);
+        self.interstitial_by_tab.insert(
+            tab_id,
+            InterstitialState {
+                tab_id,
+                url,
+                source,
+                reason,
+                kind,
+            },
+        );
+        self.session_sync_pending = true;
+    }
+
     fn apply_reputation_block(&mut self, tab_id: u64, url: String, verdict: ReputationVerdict) {
         let had_interstitial = self.interstitial_by_tab.contains_key(&tab_id);
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
@@ -6383,6 +6510,7 @@ impl TabManager {
                 url,
                 source: verdict.source,
                 reason: verdict.reason,
+                kind: InterstitialKind::MaliciousSite,
             },
         );
         self.session_sync_pending = true;
@@ -7307,7 +7435,7 @@ impl TabManager {
                 let mut history_update = None;
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.title = title.clone();
-                    if !ephemeral {
+                    if !ephemeral && !chrome_pages::is_chrome_url(&tab.url) {
                         history_update = Some((tab.url.clone(), title));
                     }
                 }
@@ -7364,7 +7492,7 @@ impl TabManager {
                 if let Some((pending_url, pending_title)) =
                     self.pending_history_titles.remove(&tab_id)
                 {
-                    if !ephemeral {
+                    if !ephemeral && !chrome_pages::is_chrome_url(&pending_url) {
                         if let Some(ref storage) = self.storage {
                             storage.update_history_title(pending_url, pending_title);
                         }
@@ -7388,7 +7516,7 @@ impl TabManager {
                     tab.url = url.clone();
                     reset_banking_upgrade_attempts =
                         Self::is_bank_workspace(tab.workspace_id) && is_https_navigation_url(&url);
-                    if !ephemeral {
+                    if !ephemeral && !chrome_pages::is_chrome_url(&url) {
                         if let Some(ref storage) = self.storage {
                             storage.record_visit(url, tab.title.clone());
                         }
@@ -7478,6 +7606,54 @@ impl TabManager {
                     }
                 }
                 self.queue_bank_toast(ToastKind::Error, "Banking", reason);
+            }
+            BrowserEvent::ChromePageUnsupported {
+                tab_id,
+                url,
+                generation,
+            } => {
+                if !self.event_matches_live_generation(tab_id, generation) {
+                    return;
+                }
+                if !chrome_pages::is_unsupported_chrome_url(&url) {
+                    return;
+                }
+                self.show_chrome_page_interstitial(
+                    tab_id,
+                    url,
+                    InterstitialKind::UnsupportedChromePage,
+                    None,
+                );
+            }
+            BrowserEvent::ChromePageLoadFailed {
+                tab_id,
+                url,
+                generation,
+                error_text,
+            } => {
+                if !self.event_matches_live_generation(tab_id, generation) {
+                    return;
+                }
+                let Some(failed_page) = chrome_pages::supported_chrome_page(&url) else {
+                    return;
+                };
+                let current_matches =
+                    self.tabs
+                        .iter()
+                        .find(|tab| tab.id == tab_id)
+                        .is_some_and(|tab| {
+                            chrome_pages::supported_chrome_page(&tab.url)
+                                .is_some_and(|current| current.url == failed_page.url)
+                        });
+                if !current_matches {
+                    return;
+                }
+                self.show_chrome_page_interstitial(
+                    tab_id,
+                    url,
+                    InterstitialKind::ChromePageLoadFailed,
+                    Some(&error_text),
+                );
             }
             BrowserEvent::RequestBlocked { tab_id } => {
                 // Re-check the effective gate when the event is handled so a
@@ -8049,7 +8225,7 @@ impl TabManager {
                 }
             }
             BrowserEvent::NewWindow { url } => {
-                if let Some(url) = client::validate_popup_url(&url) {
+                if let Some(url) = client::validate_popup_route_url(&url) {
                     self.create_tab(Some(url), true);
                 }
             }
@@ -8058,7 +8234,7 @@ impl TabManager {
                 url,
                 background,
             } => {
-                let Some(url) = client::validate_popup_url(&url) else {
+                let Some(url) = client::validate_popup_route_url(&url) else {
                     return;
                 };
                 // Popups and middle-clicks inherit the originating tab's
@@ -8971,6 +9147,26 @@ impl TabManager {
                 self.focus_tab(tab_id);
             }
             UiAction::Navigate { tab_id, url } => {
+                if chrome_pages::is_unsupported_chrome_url(&url) {
+                    if self.tabs.iter().any(|t| t.id == tab_id) {
+                        let has_live_browser = self
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .is_some_and(|tab| tab.browser.is_some());
+                        if !has_live_browser {
+                            self.invalidate_tab_spawn(tab_id);
+                            self.tab_browser_generations.remove(&tab_id);
+                        }
+                        self.show_chrome_page_interstitial(
+                            tab_id,
+                            url,
+                            InterstitialKind::UnsupportedChromePage,
+                            None,
+                        );
+                    }
+                    return;
+                }
                 let mut live_navigation = false;
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     if tab.url != url && !is_blank_navigation_url(&tab.url) {

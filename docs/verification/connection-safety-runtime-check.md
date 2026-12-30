@@ -269,3 +269,12 @@ Rows 1–13 are recorded as PASS from the owner-executed macOS v0.26.8 runtime c
 - v0.28.1 adds the planned P2 Tor-routed private workspace roadmap row
   (documentation only); connection-safety behavior, Banking gating, probes,
   logs, recorded evidence, and all unrun/owner-required rows are unchanged.
+- v0.29.0 adds Chromium `chrome://` settings and diagnostics page handling
+  (story #53): see [chrome-settings-runtime-check.md](chrome-settings-runtime-check.md).
+  Supported `chrome://` page navigation, palette listing/filtering/actions,
+  unsupported-page interception, load-failure explanations, history/restore
+  rules, private memory-only behavior, and no installed Chrome profile access
+  are covered by source-level `settings_access_*` tests only; connection-safety
+  TLS behavior, Banking gating, probes, logs, and the owner macOS v0.26.8 rows
+  1–13 evidence are unchanged, and live CEF chrome-page checks remain
+  unrun/owner-required.

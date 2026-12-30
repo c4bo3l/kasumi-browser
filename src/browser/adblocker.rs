@@ -536,11 +536,49 @@ fn emit_reputation_fail_closed(
 /// Translate an `on_open_urlfrom_tab` request into a Kasumi tab event.
 /// Chromium internal views (view-source/devtools) are routed through the same
 /// verified tab manager path as ordinary popups so no untracked CEF popup can
-/// inherit this tab's client.
+/// inherit this tab's client. Unsupported `chrome://` targets route to a new
+/// explanation tab, or explain on the source tab when the disposition has no
+/// new-tab mapping.
 pub fn route_open_url(url: &str, disposition: WindowOpenDisposition) -> Option<(String, bool)> {
-    let url = crate::browser::client::validate_popup_url(url)?;
     let background = new_tab_disposition(disposition)?;
+    let url = crate::browser::client::validate_popup_route_url(url)?;
     Some((url, background))
+}
+
+fn route_open_urlfrom_tab_request(
+    tab_id: u64,
+    generation: u64,
+    target_url: Option<&str>,
+    disposition: WindowOpenDisposition,
+    event_sender: &BrowserEventSender,
+) -> i32 {
+    let Some(target_url) = target_url else {
+        return 0;
+    };
+    let Some((url, background)) = route_open_url(target_url, disposition) else {
+        if crate::browser::chrome_pages::is_unsupported_chrome_url(target_url) {
+            let trimmed = target_url.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 4096 && !trimmed.contains('\0') {
+                let _ = event_sender.send(BrowserEvent::ChromePageUnsupported {
+                    tab_id,
+                    url: trimmed.to_string(),
+                    generation,
+                });
+                return 1;
+            }
+        }
+        return 0;
+    };
+
+    // Cancel the source-tab navigation. The main UI thread opens a real Kasumi
+    // tab instead, preserving middle-click's background behavior and Ctrl+click's
+    // foreground behavior.
+    let _ = event_sender.send(BrowserEvent::OpenUrlFromTab {
+        tab_id,
+        url,
+        background,
+    });
+    1
 }
 
 wrap_request_handler! {
@@ -548,6 +586,7 @@ wrap_request_handler! {
         resource_request_handler: ResourceRequestHandler,
         event_sender: BrowserEventSender,
         tab_id: u64,
+        generation: u64,
         is_bank: bool,
     }
 
@@ -595,23 +634,14 @@ wrap_request_handler! {
             target_disposition: WindowOpenDisposition,
             _user_gesture: i32,
         ) -> i32 {
-            let Some(url) = target_url else {
-                return 0;
-            };
-            let url = url.to_string();
-            let Some((url, background)) = route_open_url(&url, target_disposition) else {
-                return 0;
-            };
-
-            // Cancel the source-tab navigation. The main UI thread opens a
-            // real Kasumi tab instead, preserving middle-click's background
-            // behavior and Ctrl+click's foreground behavior.
-            let _ = self.event_sender.send(BrowserEvent::OpenUrlFromTab {
-                tab_id: self.tab_id,
-                url,
-                background,
-            });
-            1
+            let target_url = target_url.map(|url| url.to_string());
+            route_open_urlfrom_tab_request(
+                self.tab_id,
+                self.generation,
+                target_url.as_deref(),
+                target_disposition,
+                &self.event_sender,
+            )
         }
 
         fn resource_request_handler(
@@ -644,7 +674,22 @@ impl TabRequestHandler {
         if let Some(event) = event {
             let _ = self.event_sender.send(event);
         }
-        return_code
+        if return_code != 0 {
+            return return_code;
+        }
+        if !self.is_bank && is_main_frame {
+            if let Some((_, url)) = request {
+                if crate::browser::chrome_pages::is_unsupported_chrome_url(url) {
+                    let _ = self.event_sender.send(BrowserEvent::ChromePageUnsupported {
+                        tab_id: self.tab_id,
+                        url: url.to_string(),
+                        generation: self.generation,
+                    });
+                    return 1;
+                }
+            }
+        }
+        0
     }
 
     /// Decide and emit the Banking certificate-error outcome for a given
@@ -682,10 +727,19 @@ impl TabRequestHandler {
     /// Test-only constructor with a null `cef_object` so handler seams and
     /// missing-input fail-closed behavior can be exercised without live CEF.
     fn for_test(tab_id: u64, event_sender: BrowserEventSender, is_bank: bool) -> Self {
+        Self::for_test_with_generation(tab_id, 1, event_sender, is_bank)
+    }
+
+    fn for_test_with_generation(
+        tab_id: u64,
+        generation: u64,
+        event_sender: BrowserEventSender,
+        is_bank: bool,
+    ) -> Self {
         let engine = Arc::new(Engine::new_with_filter_set(FilterSet::default()));
         let resource_request_handler = TabResourceRequestHandler::new(
             tab_id,
-            1,
+            generation,
             event_sender.clone(),
             engine,
             Arc::new(AtomicBool::new(false)),
@@ -697,6 +751,7 @@ impl TabRequestHandler {
             resource_request_handler,
             event_sender,
             tab_id,
+            generation,
             is_bank,
             cef_object: std::ptr::null_mut(),
         }
@@ -747,7 +802,13 @@ pub fn create_tab_request_handler(
         first_party_url,
         is_bank,
     );
-    TabRequestHandler::new(res_handler.into(), event_sender, tab_id, is_bank)
+    TabRequestHandler::new(
+        res_handler.into(),
+        event_sender,
+        tab_id,
+        generation,
+        is_bank,
+    )
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ use crate::events::{
 };
 use crate::events::{FindSnippet, ParallelDownloadEvent};
 use crate::storage::db::{BookmarkItem, DbCommand, HistoryItem, SessionTabSnapshot};
-use crate::ui::chrome::{ChromeState, InterstitialState, PermissionPromptKind};
+use crate::ui::chrome::{ChromeState, InterstitialKind, InterstitialState, PermissionPromptKind};
 use crate::ui::platform_view::ContentRect;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -4256,6 +4256,7 @@ fn reputation_block_shows_interstitial_keeps_blocked_url_and_never_records_histo
             url: target.to_string(),
             source: interstitial.source.clone(),
             reason: interstitial.reason.clone(),
+            kind: InterstitialKind::MaliciousSite,
         })
     );
     assert!(chrome.has_modal_overlay());
@@ -4404,6 +4405,7 @@ fn rehoming_tab_across_buckets_cancels_pending_reputation_callback() {
             url: "https://stale.fixture.test/".to_string(),
             source: "stale".to_string(),
             reason: "stale".to_string(),
+            kind: InterstitialKind::MaliciousSite,
         },
     );
     let callback = send_reputation_request(
@@ -4863,4 +4865,574 @@ fn fail_closed_reputation_event_shows_interstitial_without_blank_navigation() {
         .expect("fail-closed interstitial");
     assert!(interstitial.reason.contains("no CEF callback"));
     assert_eq!(interstitial.url, tab.url);
+}
+
+#[test]
+fn settings_access_ui_navigate_unsupported_chrome_shows_explanation_without_spawn() {
+    let (mut manager, mut db_rx, tab_id) = test_manager_with_storage();
+    manager.pending_browser_spawns.clear();
+    manager.pending_navigation_checks.clear();
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.url = "https://previous.example/page".to_string();
+        tab.title = "Previous page".to_string();
+    }
+    // Simulate a new/restored active tab that already has a queued spawn and
+    // accepted-generation tracking before the unsupported navigation arrives.
+    manager.queue_browser_spawn(
+        tab_id,
+        "https://previous.example/page".to_string(),
+        BrowserSpawnMode::ActiveOnly,
+    );
+    manager.tab_active_spawn_generation.insert(tab_id, 41);
+    manager.tab_browser_generations.insert(tab_id, 40);
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == tab_id));
+    let _ = drain_db_commands(&mut db_rx);
+
+    manager.handle_ui_action(UiAction::Navigate {
+        tab_id,
+        url: "chrome://settings".to_string(),
+    });
+
+    let interstitial = manager
+        .interstitial_by_tab
+        .get(&tab_id)
+        .expect("unsupported chrome explanation");
+    assert_eq!(interstitial.kind, InterstitialKind::UnsupportedChromePage);
+    assert_eq!(interstitial.url, "chrome://settings");
+    assert!(interstitial.reason.contains("chrome://settings"));
+    assert!(interstitial.reason.contains("Settings"));
+    assert!(!interstitial.source.is_empty());
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("tab");
+    assert_eq!(tab.url, "https://previous.example/page");
+    assert_eq!(tab.title, "Previous page");
+    assert!(
+        !manager
+            .pending_browser_spawns
+            .iter()
+            .any(|(id, _, _)| *id == tab_id),
+        "unsupported chrome UI navigation must clear queued CEF spawns"
+    );
+    assert!(
+        !manager.tab_active_spawn_generation.contains_key(&tab_id),
+        "unsupported chrome UI navigation must clear accepted spawn generations"
+    );
+    assert!(
+        !manager.tab_browser_generations.contains_key(&tab_id),
+        "unsupported chrome UI navigation must clear installed browser generations"
+    );
+    assert!(!manager.pending_navigation_checks.contains_key(&tab_id));
+    let commands = drain_db_commands(&mut db_rx);
+    assert!(
+        commands.iter().all(|command| !matches!(
+            command,
+            DbCommand::RecordVisit { url, .. } if url.contains("chrome://")
+        )),
+        "unsupported chrome page must never enter history: {commands:?}"
+    );
+
+    let mut chrome = ChromeState::default();
+    manager.update_chrome_state(&mut chrome);
+    assert_eq!(
+        chrome.interstitial.as_ref().map(|state| state.kind),
+        Some(InterstitialKind::UnsupportedChromePage)
+    );
+    assert!(chrome.has_modal_overlay());
+
+    manager.handle_ui_action(UiAction::DismissInterstitial { tab_id });
+    assert!(manager.interstitial_by_tab.get(&tab_id).is_none());
+    let restored = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("tab");
+    assert_eq!(restored.url, "https://previous.example/page");
+    assert_eq!(restored.title, "Previous page");
+}
+
+#[test]
+fn settings_access_unsupported_chrome_event_uses_generation_and_keeps_previous_page() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 91, "https://previous.example/page");
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 91) {
+        tab.title = "Previous page".to_string();
+    }
+    seed_reputation_generation(&mut manager, 91, 31);
+
+    manager
+        .event_sender
+        .send(BrowserEvent::ChromePageUnsupported {
+            tab_id: 91,
+            url: "chrome://settings/".to_string(),
+            generation: 30,
+        })
+        .expect("send stale unsupported event");
+    manager.pump_events();
+    assert!(
+        manager.interstitial_by_tab.get(&91).is_none(),
+        "stale generation event must be ignored"
+    );
+
+    manager
+        .event_sender
+        .send(BrowserEvent::ChromePageUnsupported {
+            tab_id: 91,
+            url: "chrome://extensions/".to_string(),
+            generation: 31,
+        })
+        .expect("send unsupported event");
+    assert!(manager.pump_events());
+    let interstitial = manager
+        .interstitial_by_tab
+        .get(&91)
+        .expect("unsupported interstitial");
+    assert_eq!(interstitial.kind, InterstitialKind::UnsupportedChromePage);
+    assert_eq!(interstitial.url, "chrome://extensions/");
+    assert!(interstitial.reason.contains("chrome://extensions/"));
+    let tab = manager.tabs.iter().find(|tab| tab.id == 91).expect("tab");
+    assert_eq!(tab.url, "https://previous.example/page");
+    assert_eq!(tab.title, "Previous page");
+
+    manager.handle_ui_action(UiAction::DismissInterstitial { tab_id: 91 });
+    assert!(manager.interstitial_by_tab.get(&91).is_none());
+    let restored = manager.tabs.iter().find(|tab| tab.id == 91).expect("tab");
+    assert_eq!(restored.url, "https://previous.example/page");
+    assert_eq!(restored.title, "Previous page");
+}
+
+#[test]
+fn settings_access_supported_chrome_load_failure_shows_explanation_and_clears_retries() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 90, "https://previous.example/page");
+    if let Some(tab) = manager.tabs.iter_mut().find(|tab| tab.id == 90) {
+        tab.title = "Previous page".to_string();
+    }
+    manager.handle_ui_action(UiAction::Navigate {
+        tab_id: 90,
+        url: "chrome://gpu/".to_string(),
+    });
+    assert!(manager.interstitial_by_tab.get(&90).is_none());
+    seed_reputation_generation(&mut manager, 90, 32);
+    manager.pending_navigation_checks.insert(
+        90,
+        super::PendingNavigationCheck {
+            target_url: "chrome://gpu/".to_string(),
+            deadline: Instant::now() + Duration::from_secs(1),
+            attempt: 1,
+        },
+    );
+
+    manager
+        .event_sender
+        .send(BrowserEvent::ChromePageLoadFailed {
+            tab_id: 90,
+            url: "chrome://gpu/".to_string(),
+            generation: 31,
+            error_text: "stale".to_string(),
+        })
+        .expect("send stale load failure");
+    manager.pump_events();
+    assert!(manager.interstitial_by_tab.get(&90).is_none());
+    assert!(manager.pending_navigation_checks.contains_key(&90));
+
+    manager
+        .event_sender
+        .send(BrowserEvent::ChromePageLoadFailed {
+            tab_id: 90,
+            url: "chrome://gpu/".to_string(),
+            generation: 32,
+            error_text: "ERR_FAILED".to_string(),
+        })
+        .expect("send load failure");
+    assert!(manager.pump_events());
+    let interstitial = manager
+        .interstitial_by_tab
+        .get(&90)
+        .expect("load failure interstitial");
+    assert_eq!(interstitial.kind, InterstitialKind::ChromePageLoadFailed);
+    assert_eq!(interstitial.url, "chrome://gpu/");
+    assert!(interstitial.reason.contains("chrome://gpu/"));
+    assert!(interstitial.reason.contains("ERR_FAILED"));
+    assert!(
+        !manager.pending_navigation_checks.contains_key(&90),
+        "load failure must clear pending navigation retries"
+    );
+
+    manager.handle_ui_action(UiAction::DismissInterstitial { tab_id: 90 });
+    assert!(manager.interstitial_by_tab.get(&90).is_none());
+    let restored = manager.tabs.iter().find(|tab| tab.id == 90).expect("tab");
+    assert_eq!(restored.url, "https://previous.example/page");
+    assert_eq!(restored.title, "Previous page");
+}
+
+#[test]
+fn settings_access_chrome_load_failure_ignores_superseded_navigation() {
+    let mut manager = permission_test_manager();
+    add_reputation_test_tab(&mut manager, 94, "https://previous.example/page");
+    manager.handle_ui_action(UiAction::Navigate {
+        tab_id: 94,
+        url: "chrome://gpu/".to_string(),
+    });
+    manager.handle_ui_action(UiAction::Navigate {
+        tab_id: 94,
+        url: "chrome://version/".to_string(),
+    });
+    let tab = manager.tabs.iter().find(|tab| tab.id == 94).expect("tab");
+    assert_eq!(tab.url, "chrome://version/");
+    seed_reputation_generation(&mut manager, 94, 34);
+
+    manager
+        .event_sender
+        .send(BrowserEvent::ChromePageLoadFailed {
+            tab_id: 94,
+            url: "chrome://gpu/".to_string(),
+            generation: 34,
+            error_text: "ERR_FAILED".to_string(),
+        })
+        .expect("send superseded failure");
+    manager.pump_events();
+    assert!(
+        manager.interstitial_by_tab.get(&94).is_none(),
+        "a failure from an earlier chrome page must not cover the newer page"
+    );
+
+    manager
+        .event_sender
+        .send(BrowserEvent::ChromePageLoadFailed {
+            tab_id: 94,
+            url: "chrome://version/".to_string(),
+            generation: 34,
+            error_text: "ERR_FAILED".to_string(),
+        })
+        .expect("send current failure");
+    assert!(manager.pump_events());
+    assert_eq!(
+        manager
+            .interstitial_by_tab
+            .get(&94)
+            .map(|state| state.url.as_str()),
+        Some("chrome://version/")
+    );
+}
+
+#[test]
+fn settings_access_chrome_history_and_title_updates_are_suppressed() {
+    let (mut manager, mut db_rx, tab_id) = test_manager_with_storage();
+    manager.pending_browser_spawns.clear();
+    manager.pending_navigation_checks.clear();
+    let _ = drain_db_commands(&mut db_rx);
+
+    manager.handle_browser_event(BrowserEvent::AddressChange {
+        tab_id,
+        url: "chrome://gpu/".to_string(),
+        sequence: 0,
+    });
+    manager.handle_browser_event(BrowserEvent::TitleChange {
+        tab_id,
+        title: "GPU status".to_string(),
+        sequence: 0,
+    });
+    assert!(
+        manager.pending_history_titles.is_empty(),
+        "chrome:// title updates must not queue history writes"
+    );
+    manager.flush_pending_history_titles();
+    let commands = drain_db_commands(&mut db_rx);
+    assert!(
+        commands.iter().all(|command| !matches!(
+            command,
+            DbCommand::RecordVisit { url, .. } if url.starts_with("chrome://")
+        )),
+        "chrome:// pages must not record history: {commands:?}"
+    );
+    assert!(
+        commands.iter().all(|command| !matches!(
+            command,
+            DbCommand::UpdateHistoryTitle { url, .. } if url.starts_with("chrome://")
+        )),
+        "chrome:// titles must not update history: {commands:?}"
+    );
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("tab");
+    assert_eq!(tab.url, "chrome://gpu/");
+    assert_eq!(tab.title, "GPU status");
+
+    // Normal web navigation still records history and title updates.
+    manager.handle_browser_event(BrowserEvent::AddressChange {
+        tab_id,
+        url: "https://after-chrome.example/page".to_string(),
+        sequence: 0,
+    });
+    manager.handle_browser_event(BrowserEvent::TitleChange {
+        tab_id,
+        title: "After Chrome".to_string(),
+        sequence: 0,
+    });
+    manager.flush_pending_history_titles();
+    let commands = drain_db_commands(&mut db_rx);
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        DbCommand::RecordVisit { url, .. } if url == "https://after-chrome.example/page"
+    )));
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        DbCommand::UpdateHistoryTitle { url, title }
+            if url == "https://after-chrome.example/page" && title == "After Chrome"
+    )));
+}
+
+#[test]
+fn settings_access_private_supported_chrome_page_stays_memory_only() {
+    let (mut manager, mut db_rx, _normal_tab_id) = test_manager_with_storage();
+    manager.new_private_window();
+    let private_id = private_tab_id(&manager);
+    manager.pending_browser_spawns.clear();
+    let _ = drain_db_commands(&mut db_rx);
+
+    manager.handle_browser_event(BrowserEvent::AddressChange {
+        tab_id: private_id,
+        url: "chrome://gpu/".to_string(),
+        sequence: 0,
+    });
+    manager.handle_browser_event(BrowserEvent::TitleChange {
+        tab_id: private_id,
+        title: "Private GPU".to_string(),
+        sequence: 0,
+    });
+    manager.flush_pending_history_titles();
+    manager.session_sync_pending = true;
+    manager.sync_session();
+
+    let commands = drain_db_commands(&mut db_rx);
+    assert!(
+        commands.iter().all(|command| !matches!(
+            command,
+            DbCommand::RecordVisit { .. } | DbCommand::UpdateHistoryTitle { .. }
+        )),
+        "private chrome:// pages must not write history: {commands:?}"
+    );
+    assert_public_snapshots(&commands);
+    let private_tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == private_id)
+        .expect("private tab");
+    assert_eq!(private_tab.url, "chrome://gpu/");
+    assert_eq!(private_tab.title, "Private GPU");
+    assert!(manager
+        .session_snapshots()
+        .iter()
+        .all(|snapshot| snapshot.url != "chrome://gpu/"));
+
+    // Unsupported pages are explained natively in private spaces too.
+    manager.handle_ui_action(UiAction::Navigate {
+        tab_id: private_id,
+        url: "chrome://settings".to_string(),
+    });
+    let interstitial = manager
+        .interstitial_by_tab
+        .get(&private_id)
+        .expect("private unsupported explanation");
+    assert_eq!(interstitial.kind, InterstitialKind::UnsupportedChromePage);
+    assert!(interstitial.reason.contains("chrome://settings"));
+    assert!(!manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == private_id));
+    let commands = drain_db_commands(&mut db_rx);
+    assert!(commands.iter().all(|command| !matches!(
+        command,
+        DbCommand::RecordVisit { .. } | DbCommand::UpdateHistoryTitle { .. }
+    )));
+    assert_public_snapshots(&commands);
+}
+
+#[test]
+fn settings_access_chrome_restore_accepts_supported_and_rejects_unsupported() {
+    assert_eq!(
+        TabManager::sanitize_restored_url("chrome://gpu/"),
+        "chrome://gpu/"
+    );
+    assert_eq!(
+        TabManager::sanitize_restored_url("chrome://version"),
+        "chrome://version"
+    );
+    assert_eq!(
+        TabManager::sanitize_restored_url("chrome://net-internals/#events"),
+        "chrome://net-internals/#events"
+    );
+    assert_eq!(
+        TabManager::sanitize_restored_url("chrome://settings"),
+        crate::config::DEFAULT_HOME_URL
+    );
+    assert_eq!(
+        TabManager::sanitize_restored_url("chrome://extensions/"),
+        crate::config::DEFAULT_HOME_URL
+    );
+
+    let mut manager = permission_test_manager();
+    manager.restore_session(vec![SessionTabSnapshot {
+        workspace_id: Workspace::DEFAULT_ID,
+        url: "chrome://gpu/".to_string(),
+        title: "GPU".to_string(),
+        is_active: true,
+        is_hibernated: true,
+        is_pinned: false,
+    }]);
+    let tab = manager.tabs.first().expect("restored tab");
+    assert_eq!(tab.url, "chrome://gpu/");
+    assert!(
+        manager
+            .pending_browser_spawns
+            .iter()
+            .any(|(id, url, _)| *id == tab.id && url == "chrome://gpu/"),
+        "supported chrome restore should spawn through the CEF path"
+    );
+    assert!(manager.interstitial_by_tab.is_empty());
+}
+
+#[test]
+fn settings_access_focus_and_drain_intercept_unsupported_chrome_without_spawn() {
+    let mut manager = permission_test_manager();
+    let active_id = manager.create_tab(Some("chrome://settings".to_string()), true);
+    assert!(
+        manager.pending_browser_spawns.is_empty(),
+        "focus_tab must intercept unsupported chrome before queueing a spawn"
+    );
+    assert_eq!(
+        manager
+            .interstitial_by_tab
+            .get(&active_id)
+            .map(|state| state.kind),
+        Some(InterstitialKind::UnsupportedChromePage)
+    );
+
+    let background_id = manager.create_background_tab("chrome://extensions/".to_string());
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == background_id));
+    assert!(manager.drain_browser_spawns());
+    assert!(
+        manager.pending_browser_spawns.is_empty(),
+        "drain_browser_spawns must not spawn unsupported chrome:// URLs"
+    );
+    assert!(!manager
+        .pending_navigation_checks
+        .contains_key(&background_id));
+    let interstitial = manager
+        .interstitial_by_tab
+        .get(&background_id)
+        .expect("background unsupported explanation");
+    assert_eq!(interstitial.kind, InterstitialKind::UnsupportedChromePage);
+    assert_eq!(interstitial.url, "chrome://extensions/");
+
+    manager.focus_tab(background_id);
+    assert_eq!(manager.active_tab_id, Some(background_id));
+    assert!(manager.pending_browser_spawns.is_empty());
+    assert!(manager.interstitial_by_tab.contains_key(&background_id));
+}
+
+#[test]
+fn settings_access_supported_chrome_ui_navigation_uses_cef_spawn_path() {
+    let mut manager = permission_test_manager();
+    let tab_id = manager.create_tab(Some("https://start.example/".to_string()), true);
+    manager.pending_browser_spawns.clear();
+    manager.pending_navigation_checks.clear();
+
+    manager.handle_ui_action(UiAction::Navigate {
+        tab_id,
+        url: "chrome://gpu/".to_string(),
+    });
+
+    assert!(manager.interstitial_by_tab.get(&tab_id).is_none());
+    let tab = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("tab");
+    assert_eq!(tab.url, "chrome://gpu/");
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, url, _)| *id == tab_id && url == "chrome://gpu/"));
+}
+
+#[test]
+fn settings_access_unsupported_chrome_popup_routes_to_explanation_tab() {
+    let mut manager = permission_test_manager();
+    let source_id = manager.create_tab(Some("https://example.com/".to_string()), true);
+    manager.pending_browser_spawns.clear();
+    manager.pending_navigation_checks.clear();
+
+    manager.handle_browser_event(BrowserEvent::OpenUrlFromTab {
+        tab_id: source_id,
+        url: "chrome://settings".to_string(),
+        background: false,
+    });
+    let foreground_id = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.id != source_id && tab.url == "chrome://settings")
+        .map(|tab| tab.id)
+        .expect("foreground explanation tab");
+    assert_eq!(manager.active_tab_id, Some(foreground_id));
+    assert_eq!(
+        manager
+            .interstitial_by_tab
+            .get(&foreground_id)
+            .map(|state| state.kind),
+        Some(InterstitialKind::UnsupportedChromePage)
+    );
+    assert!(!manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == foreground_id));
+
+    let before = manager.tabs.len();
+    manager.handle_browser_event(BrowserEvent::OpenUrlFromTab {
+        tab_id: source_id,
+        url: "chrome://extensions/".to_string(),
+        background: true,
+    });
+    assert_eq!(manager.tabs.len(), before + 1);
+    let background_id = manager
+        .tabs
+        .iter()
+        .find(|tab| tab.url == "chrome://extensions/")
+        .map(|tab| tab.id)
+        .expect("background explanation tab");
+    assert_eq!(
+        manager
+            .tabs
+            .iter()
+            .find(|tab| tab.id == background_id)
+            .map(|tab| tab.workspace_id),
+        Some(Workspace::DEFAULT_ID)
+    );
+    assert!(manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == background_id));
+    assert!(manager.drain_browser_spawns());
+    assert!(!manager
+        .pending_browser_spawns
+        .iter()
+        .any(|(id, _, _)| *id == background_id));
+    assert_eq!(
+        manager
+            .interstitial_by_tab
+            .get(&background_id)
+            .map(|state| state.kind),
+        Some(InterstitialKind::UnsupportedChromePage)
+    );
 }

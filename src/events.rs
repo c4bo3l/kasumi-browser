@@ -750,6 +750,22 @@ pub enum BrowserEvent {
         url: String,
         reason: String,
     },
+    /// CEF canceled a main-frame navigation to a `chrome://` page that is not
+    /// in Kasumi's CEF-supported diagnostic allowlist. `generation` identifies
+    /// the browser instance that requested the navigation.
+    ChromePageUnsupported {
+        tab_id: u64,
+        url: String,
+        generation: u64,
+    },
+    /// A supported `chrome://` main-frame page failed to load in CEF. The
+    /// native explanation shows the requested URL and bounded error detail.
+    ChromePageLoadFailed {
+        tab_id: u64,
+        url: String,
+        generation: u64,
+        error_text: String,
+    },
     RequestBlocked {
         tab_id: u64,
     },
@@ -1186,6 +1202,28 @@ impl std::fmt::Debug for BrowserEvent {
                 .field("tab_id", tab_id)
                 .field("url", url)
                 .field("reason", reason)
+                .finish(),
+            Self::ChromePageUnsupported {
+                tab_id,
+                url,
+                generation,
+            } => f
+                .debug_struct("ChromePageUnsupported")
+                .field("tab_id", tab_id)
+                .field("url", url)
+                .field("generation", generation)
+                .finish(),
+            Self::ChromePageLoadFailed {
+                tab_id,
+                url,
+                generation,
+                error_text,
+            } => f
+                .debug_struct("ChromePageLoadFailed")
+                .field("tab_id", tab_id)
+                .field("url", url)
+                .field("generation", generation)
+                .field("error_text", error_text)
                 .finish(),
             Self::RequestBlocked { tab_id } => f
                 .debug_struct("RequestBlocked")

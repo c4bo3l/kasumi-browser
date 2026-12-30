@@ -2,9 +2,9 @@ use super::download_target_path;
 use super::media_permissions_for_prompt_types;
 use super::new_tab_disposition;
 use super::{
-    bridge_token_matches, connection_security_for_entry, console_source_matches_main,
-    desktop_capture_frame_allowed, handle_internal_console_message, main_frame_or_missing,
-    rotate_load_bridge_token, validate_popup_url,
+    bridge_token_matches, chrome_page_load_failure_event, connection_security_for_entry,
+    console_source_matches_main, desktop_capture_frame_allowed, handle_internal_console_message,
+    main_frame_or_missing, rotate_load_bridge_token, validate_popup_route_url, validate_popup_url,
 };
 use super::{
     browser_shortcut, browser_shortcut_from_char, trusted_notification_origin, ConsoleRateLimiter,
@@ -14,7 +14,7 @@ use crate::events::{BrowserEvent, BrowserEventSender};
 use crate::events::{
     BrowserShortcut, ConnectionSecurity, MediaAccessPermissions, MixedContent, TlsVersion,
 };
-use cef::{PermissionRequestTypes, WindowOpenDisposition};
+use cef::{Errorcode, PermissionRequestTypes, WindowOpenDisposition};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -78,6 +78,130 @@ fn download_target_keeps_suggested_filename_and_extension() {
     assert_eq!(
         download_target_path(Path::new("relative/dir"), "report.pdf"),
         None
+    );
+}
+
+#[test]
+fn settings_access_chrome_load_failure_event_only_for_supported_main_frame() {
+    let event = chrome_page_load_failure_event(
+        7,
+        3,
+        Some(true),
+        Errorcode::FAILED,
+        Some("chrome://gpu/"),
+        Some("ERR_FAILED"),
+    );
+    match event {
+        Some(BrowserEvent::ChromePageLoadFailed {
+            tab_id,
+            url,
+            generation,
+            error_text,
+        }) => {
+            assert_eq!(tab_id, 7);
+            assert_eq!(url, "chrome://gpu/");
+            assert_eq!(generation, 3);
+            assert_eq!(error_text, "ERR_FAILED");
+        }
+        other => panic!("expected ChromePageLoadFailed event, got {other:?}"),
+    }
+
+    // ERR_ABORTED is an ordinary navigation cancellation, not a failure.
+    assert!(chrome_page_load_failure_event(
+        7,
+        3,
+        Some(true),
+        Errorcode::ABORTED,
+        Some("chrome://gpu/"),
+        Some("ERR_ABORTED"),
+    )
+    .is_none());
+
+    let missing_frame = chrome_page_load_failure_event(
+        8,
+        4,
+        None,
+        Errorcode::FAILED,
+        Some("chrome://version"),
+        Some("ERR_FAILED"),
+    );
+    assert!(matches!(
+        missing_frame,
+        Some(BrowserEvent::ChromePageLoadFailed { tab_id: 8, .. })
+    ));
+    let fallback = chrome_page_load_failure_event(
+        9,
+        5,
+        Some(true),
+        Errorcode::FAILED,
+        Some("chrome://histograms/"),
+        Some("  "),
+    );
+    assert!(matches!(
+        fallback,
+        Some(BrowserEvent::ChromePageLoadFailed { error_text, .. }) if error_text == "Load failed"
+    ));
+
+    assert!(chrome_page_load_failure_event(
+        7,
+        3,
+        Some(false),
+        Errorcode::FAILED,
+        Some("chrome://gpu/"),
+        Some("ERR_FAILED")
+    )
+    .is_none());
+    assert!(chrome_page_load_failure_event(
+        7,
+        3,
+        Some(true),
+        Errorcode::FAILED,
+        Some("chrome://settings/"),
+        Some("ERR_FAILED")
+    )
+    .is_none());
+    assert!(chrome_page_load_failure_event(
+        7,
+        3,
+        Some(true),
+        Errorcode::FAILED,
+        Some("https://example.com/"),
+        Some("ERR_FAILED")
+    )
+    .is_none());
+    assert!(chrome_page_load_failure_event(
+        7,
+        3,
+        Some(true),
+        Errorcode::FAILED,
+        None,
+        Some("ERR_FAILED")
+    )
+    .is_none());
+}
+
+#[test]
+fn settings_access_popup_route_allows_only_unsupported_chrome_explanations() {
+    assert!(validate_popup_url("chrome://settings").is_none());
+    assert_eq!(
+        validate_popup_route_url("chrome://settings"),
+        Some("chrome://settings".to_string())
+    );
+    assert_eq!(
+        validate_popup_route_url("  chrome://extensions/  "),
+        Some("chrome://extensions/".to_string())
+    );
+    assert!(validate_popup_route_url("chrome://gpu/").is_none());
+    assert!(
+        validate_popup_route_url("chrome-devtools://devtools/bundled/inspector.html").is_none()
+    );
+    assert!(validate_popup_route_url("javascript:alert(1)").is_none());
+    assert!(validate_popup_route_url("").is_none());
+    assert!(validate_popup_route_url(&format!("chrome://{}", "a".repeat(4096))).is_none());
+    assert!(validate_popup_route_url("chrome://settings\0x").is_none());
+    assert_eq!(
+        validate_popup_route_url("https://example.com/"),
+        Some("https://example.com/".to_string())
     );
 }
 

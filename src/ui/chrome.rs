@@ -26,6 +26,7 @@ use egui::{
 };
 use egui_wgpu::ScreenDescriptor;
 
+use crate::browser::chrome_pages::{ChromePage, SUPPORTED_CHROME_PAGES};
 use crate::config::{
     clamp_devtools_height, rail_width, BrowserPreferences, SearchEngine, Workspace, WorkspaceColor,
     WorkspaceIcon, WorkspaceStartupBehavior, WorkspaceStorageMode, COMMAND_PALETTE_TOP_OFFSET,
@@ -948,6 +949,7 @@ pub enum CommandAction {
     NewPrivateWindow,
     NewBankingWorkspace,
     Navigate { tab_id: u64, url: String },
+    OpenChromePage { url: String },
     TogglePinTab(u64),
     HibernateAll,
     ToggleRail,
@@ -1097,15 +1099,27 @@ pub enum RailMenuOutcome {
     Action(UiAction),
 }
 
-/// State for the native malicious-navigation interstitial. One tab at a time
-/// shows its blocked target, verdict source, and reason; the tab's URL stays on
-/// the blocked target until the user chooses Back to safety.
+/// Which native page-level explanation the shared interstitial is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterstitialKind {
+    /// A main-frame navigation blocked by URL reputation.
+    MaliciousSite,
+    /// A requested `chrome://` page not supported by CEF 158.
+    UnsupportedChromePage,
+    /// A supported `chrome://` page whose main-frame load failed in CEF.
+    ChromePageLoadFailed,
+}
+
+/// State for the native page interstitial. One tab at a time shows its target,
+/// verdict/explanation source, and reason; dismissal returns the tab to its
+/// previous page or home.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterstitialState {
     pub tab_id: u64,
     pub url: String,
     pub source: String,
     pub reason: String,
+    pub kind: InterstitialKind,
 }
 
 const INTERSTITIAL_WIDTH: f32 = 560.0;
@@ -4855,6 +4869,26 @@ impl ChromeRenderer {
         let url_text = sanitize_interstitial_field(&interstitial.url, 180);
         let source_text = sanitize_interstitial_field(&interstitial.source, 120);
         let reason_text = sanitize_interstitial_field(&interstitial.reason, 220);
+        let (title, intro, url_heading, action_label) = match interstitial.kind {
+            InterstitialKind::MaliciousSite => (
+                "Dangerous site blocked",
+                "Kasumi blocked this page based on its URL reputation.",
+                "BLOCKED URL",
+                "Back to safety",
+            ),
+            InterstitialKind::UnsupportedChromePage => (
+                "Internal page not available",
+                "Kasumi does not implement this Chromium chrome:// page. Supported diagnostics pages open inside Kasumi; unsupported pages are explained here instead of showing a blank page, and no Chrome profile was read.",
+                "REQUESTED URL",
+                "Back to previous page",
+            ),
+            InterstitialKind::ChromePageLoadFailed => (
+                "Internal page failed to load",
+                "Kasumi could not load this supported chrome:// page. The requested URL and error detail are shown below.",
+                "FAILED URL",
+                "Back to previous page",
+            ),
+        };
         let width = INTERSTITIAL_WIDTH.min((screen.width() - 24.0).max(280.0));
 
         egui::Area::new(egui::Id::new("kasumi_interstitial_backdrop"))
@@ -4902,21 +4936,17 @@ impl ChromeRenderer {
                         visuals.override_text_color = Some(palette.text_strong);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Dangerous site blocked")
+                                RichText::new(title)
                                     .size(19.0)
                                     .strong()
                                     .color(palette.text_strong),
                             );
                         });
                         ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Kasumi blocked this page based on its URL reputation.")
-                                .size(13.5)
-                                .color(palette.text),
-                        );
+                        ui.label(RichText::new(intro).size(13.5).color(palette.text));
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new("BLOCKED URL")
+                            RichText::new(url_heading)
                                 .size(11.5)
                                 .strong()
                                 .color(palette.rail_accent),
@@ -4959,7 +4989,7 @@ impl ChromeRenderer {
                                 back_clicked = material_button(
                                     ui,
                                     RailIcon::ArrowBack,
-                                    "Back to safety",
+                                    action_label,
                                     MaterialButtonStyle::Filled,
                                     &palette,
                                     true,
@@ -10717,6 +10747,14 @@ pub fn command_palette_items(
         subtitle: "Save all visited pages with Unix and UTC timestamps".to_string(),
         action: CommandAction::ExportHistory,
     };
+    let chrome_page_item = |page: &ChromePage| CommandPaletteItem {
+        icon: ICON_SETTINGS.into(),
+        label: page.label.to_string(),
+        subtitle: format!("{} · {}", page.description, page.url),
+        action: CommandAction::OpenChromePage {
+            url: page.url.to_string(),
+        },
+    };
 
     if trimmed.is_empty() {
         items.push(CommandPaletteItem {
@@ -10780,6 +10818,7 @@ pub fn command_palette_items(
                 .to_string(),
             action: CommandAction::NewBankingWorkspace,
         });
+        items.extend(SUPPORTED_CHROME_PAGES.iter().map(chrome_page_item));
         return items;
     }
 
@@ -10912,6 +10951,15 @@ pub fn command_palette_items(
         });
     }
 
+    for page in SUPPORTED_CHROME_PAGES {
+        if page.label.to_lowercase().contains(&needle)
+            || page.url.to_lowercase().contains(&needle)
+            || page.description.to_lowercase().contains(&needle)
+        {
+            items.push(chrome_page_item(page));
+        }
+    }
+
     items
 }
 
@@ -10929,6 +10977,18 @@ fn apply_command_item(
             tab_id: *tab_id,
             url: url.clone(),
         }),
+        CommandAction::OpenChromePage { url } => {
+            if let Some(tab_id) = state.active_tab_id {
+                actions.push(UiAction::Navigate {
+                    tab_id,
+                    url: url.clone(),
+                });
+            } else {
+                actions.push(UiAction::NewTab {
+                    url: Some(url.clone()),
+                });
+            }
+        }
         CommandAction::TogglePinTab(tab_id) => {
             actions.push(UiAction::TogglePinTab { tab_id: *tab_id })
         }
@@ -11164,6 +11224,9 @@ pub fn resolve_omnibox_with_search(input: &str, search_url_prefix: &str) -> Stri
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return crate::config::DEFAULT_HOME_URL.to_string();
+    }
+    if crate::browser::chrome_pages::is_chrome_url(trimmed) {
+        return trimmed.to_string();
     }
 
     let search = || {

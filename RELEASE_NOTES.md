@@ -4,6 +4,30 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.29.0 — Unreleased
+
+### Added
+
+- Chromium `chrome://` settings and diagnostics page handling (story [#53](https://github.com/c4bo3l/kasumi-browser/issues/53), epic [#35](https://github.com/c4bo3l/kasumi-browser/issues/35), E07-REQ-01 through E07-REQ-08, OKR-7, INV-8): a new pure `src/browser/chrome_pages.rs` module owns the static CEF 158 allowlist (`chrome://version`, `chrome://gpu`, `chrome://net-internals`, `chrome://net-export`, `chrome://webrtc-internals`, `chrome://media-internals`, `chrome://histograms`, `chrome://tracing`, `chrome://accessibility`, `chrome://serviceworker-internals`, `chrome://indexeddb-internals`, `chrome://blob-internals`, `chrome://system`, `chrome://license`, `chrome://webui-hosts`) with native labels and descriptions, `ChromePage`, URL classification helpers, and native explanation reason helpers. The module has no filesystem or browser-profile access and never reads or imports an installed Chrome profile.
+- Native command palette rows for every supported `chrome://` page in both the empty-query list and filtered results (matching label, URL, or description), with `CommandAction::OpenChromePage { url }` navigating the active tab or opening a new tab when none is active. Omnibox entry leaves `chrome://` URLs unchanged.
+- Native explanation interstitials reusing the existing shared interstitial with `InterstitialKind { MaliciousSite, UnsupportedChromePage, ChromePageLoadFailed }`: unsupported or malformed `chrome://` URLs (`chrome://settings`, `chrome://extensions`, unknown hosts, in-page chrome links) are intercepted before CEF spawn/load and explained natively while naming the requested URL, with `chrome://settings` pointing to Kasumi's native Settings instead of fabricated WebUI; supported-page main-frame load failures emit `BrowserEvent::ChromePageLoadFailed` with URL/error detail and clear pending retries. Dismissal returns to the previous page or home, and the existing malicious-site interstitial copy is preserved.
+- Generation-checked `BrowserEvent::ChromePageUnsupported` and `ChromePageLoadFailed` handling in `TabManager`, UI navigation/focus/spawn interception at `UiAction::Navigate`, `focus_tab`, and `drain_browser_spawns` before any CEF spawn, history/title suppression for `chrome://` pages, supported-`chrome://`-only session restore (`sanitize_restored_url`), and memory-only private-space behavior.
+
+### Changed
+
+- `TabRequestHandler` now carries its browser `generation` and `decide_before_browse` keeps Banking policy first before canceling non-Banking main-frame unsupported `chrome://` navigations; supported `chrome://` URLs pass through to CEF. `TabLoadHandler::on_load_error` emits load-failure events only for main-frame supported `chrome://` pages via a pure testable helper.
+- Added `docs/verification/chrome-settings-runtime-check.md` with the automated source-level evidence inventory and manual live-CEF rows (supported pages from omnibox/palette in normal and private tabs, unsupported `chrome://settings`/`chrome://extensions` explanation and in-page link, forced load failure, private restart, no Chrome profile access) all explicitly **Unrun / owner-required**; updated README, ROADMAP (Latest/Done story #53, removed Pending row, Epic #35 completion gate left open), the connection-safety threat model and runtime checklist, and bumped package, canonical `AGENTS.md` snippet, README, release notes, installer default, lockfile, threat-model applies-to version, and connection-safety checklist note from `0.28.1` to `0.29.0`. Added `chrome_settings_docs_and_roadmap_couple_to_release` coupling test and `settings_access_*` source-level tests.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+### Verification
+
+- `cargo fmt --all -- --check` — clean.
+- `cargo test --lib --offline settings_access` — **25 passed, 0 failed** source-level suite covering allowlist/classification/explanation helpers/no-profile module purity, CEF request-handler and load-handler seams, TabManager interception/history/restore/private/generation/load-failure behavior, palette listing/filtering/actions, omnibox resolution, and interstitial copy per kind.
+- `cargo test --all-targets --offline` — **800 lib tests and 40 bundle tests passed, 0 failed**, including `chrome_settings_docs_and_roadmap_couple_to_release`.
+- Manual live-CEF checks remain explicitly unrun/owner-required in [docs/verification/chrome-settings-runtime-check.md](docs/verification/chrome-settings-runtime-check.md); automated settings-access tests are source-level evidence only and no PASS claim is recorded for live runtime behavior. Epic [#35](https://github.com/c4bo3l/kasumi-browser/issues/35) completion gate remains open.
+
+---
+
 ## v0.28.1 — Unreleased
 
 ### Changed
