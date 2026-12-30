@@ -1,6 +1,6 @@
 # Connection-safety threat model
 
-Applies to Kasumi Browser v0.28.0. This document consolidates trust boundaries,
+Applies to Kasumi Browser v0.28.1. This document consolidates trust boundaries,
 evidence scope, probe limits, log exposure, unrun runtime checks, and the
 security review record for connection safety: native HTTPS/TLS status, the
 Banking connection gate, Chromium hybrid post-quantum key exchange
@@ -364,6 +364,11 @@ as passed:
   [docs/verification/url-reputation-runtime-check.md](verification/url-reputation-runtime-check.md)
   and automated tests are source-level evidence only. No shared API key is
   embedded; user keys are redacted from Debug/logs and never placed in argv.
+- **v0.28.1 version sync (2026-12-30, roadmap):** added the planned P2
+  Tor-routed private workspace roadmap row (epic #107, stories #108/#109).
+  This is a roadmap/documentation change only and does not change
+  connection-safety trust boundaries, Banking gating, probes, logging
+  exposure, or the recorded runtime evidence.
 - **Security-owner sign-off:** accepted for epic closure by the project
   owner's recorded confirmation (2026-12-27) after reviewing the documented gaps
   — no Banking URL redaction at the listed trace sites, main-frame-only Banking

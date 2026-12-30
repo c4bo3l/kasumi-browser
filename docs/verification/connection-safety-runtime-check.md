@@ -266,3 +266,6 @@ Rows 1–13 are recorded as PASS from the owner-executed macOS v0.26.8 runtime c
   interstitial, feed reload, optional hashed-prefix lookup, and thread/pump
   checks remain unrun/owner-required and automated reputation tests are
   source-level evidence only.
+- v0.28.1 adds the planned P2 Tor-routed private workspace roadmap row
+  (documentation only); connection-safety behavior, Banking gating, probes,
+  logs, recorded evidence, and all unrun/owner-required rows are unchanged.

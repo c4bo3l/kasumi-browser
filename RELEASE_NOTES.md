@@ -4,6 +4,21 @@ All notable changes to Kasumi Browser are documented here. The project follows S
 
 ---
 
+## v0.28.1 — Unreleased
+
+### Changed
+
+- Added the planned P2 **Tor-routed private workspace** roadmap row (epic [#107](https://github.com/c4bo3l/kasumi-browser/issues/107), stories [#108](https://github.com/c4bo3l/kasumi-browser/issues/108)/[#109](https://github.com/c4bo3l/kasumi-browser/issues/109)): an ephemeral Tor workspace using an embedded Tor SOCKS5 proxy with `.onion` access, a fail-closed kill switch, connecting/circuit-ready status with queued navigations, non-proxied WebRTC UDP/geolocation/display-capture/persistent-storage/Service-Worker restrictions, memory-only data, New Identity, and explicit Tor-routed (not Tor-Browser-grade anonymity) labelling.
+- Bumped package, canonical `AGENTS.md` snippet, README, release notes, installer default, lockfile, threat-model applies-to version, and connection-safety checklist note from `0.28.0` to `0.28.1`. Documentation-only change; no runtime behavior changed.
+- Linux support is not available yet: launches remain blocked behind the fail-closed support-unavailable gate before CEF initializes; the deferred `chrome-sandbox` (`root:root` mode `4755`), X11/XWayland groundwork, and staging documentation remain unchanged.
+
+### Verification
+
+- `cargo test --all-targets --offline` — version/documentation coupling tests refreshed for v0.28.1.
+- Manual runtime checks remain unchanged and explicitly unrun/owner-required in [docs/verification/url-reputation-runtime-check.md](docs/verification/url-reputation-runtime-check.md).
+
+---
+
 ## v0.28.0 — Unreleased
 
 ### Added
